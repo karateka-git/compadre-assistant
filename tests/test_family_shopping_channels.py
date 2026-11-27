@@ -604,9 +604,6 @@ class VkFamilyShoppingTest(unittest.TestCase):
         if method == "messages.send":
             if not self.confirm_sends:
                 return BytesIO(b'{"response":null}')
-            if (serialized := params.get("keyboard")) and not (keyboard := json.loads(serialized))["inline"]:
-                self.delivered_menu = {button["action"]["label"]: button["action"].get("payload")
-                                       for row in keyboard["buttons"] for button in row}
             self.last_cmid = next(self.messages)
             message_id = 9000 + self.last_cmid
             self.sent_messages[self.last_cmid] = {"id": message_id, "text": params["message"]}
@@ -626,6 +623,11 @@ class VkFamilyShoppingTest(unittest.TestCase):
             response = 1
         else:
             self.fail(f"Неожиданный метод VK API {method}")
+        if method in {"messages.send", "messages.edit"} and (serialized := params.get("keyboard")):
+            keyboard = json.loads(serialized)
+            if not keyboard["inline"]:
+                self.delivered_menu = {button["action"]["label"]: button["action"].get("payload")
+                                       for row in keyboard["buttons"] for button in row}
         return BytesIO(json.dumps({"response": response}).encode())
 
     def _handle(self, update: dict) -> None:
@@ -654,7 +656,12 @@ class VkFamilyShoppingTest(unittest.TestCase):
         return self.delivered_menu
 
     def _menu_press(self, label: str) -> None:
-        self._send(label, payload=self._visible_menu()[label])
+        payload = self._visible_menu()[label]
+        data = json.loads(payload) if payload else {}
+        if "token" in data:
+            self._press(data["token"], 0)
+        else:
+            self._send(label, payload=payload)
 
     def _single_reply(self, action, text: str, *, labels: list[str] | None = None) -> dict[str, str]:
         previous = len(self.calls)
@@ -696,7 +703,7 @@ class VkFamilyShoppingTest(unittest.TestCase):
         category_id = next(cmid for cmid, msg in self.sent_messages.items() if msg["text"] == categories["message"])
         self._single_reply(lambda: self._press(self._actions(categories)["Транспорт"], category_id), "Такси",
                            labels=["Сохранить", "Исправить", "Отменить", "Помощь"])
-        old_save = self._visible_menu()["Сохранить"]
+        old_save = json.loads(self._visible_menu()["Сохранить"])["token"]
         with connect_database(self.database) as db, db:
             db.execute("UPDATE family_expense_categories SET hidden=1, revision=revision+1 WHERE name='Транспорт'")
         before = len(self.calls)
@@ -705,7 +712,7 @@ class VkFamilyShoppingTest(unittest.TestCase):
                         and "Категория позиции 1 недоступна" in p.get("message", ""))
         conflict_id = next(cmid for cmid, msg in self.sent_messages.items() if msg["text"] == conflict["message"])
         self.assertNotIn("Транспорт", self._actions(conflict))
-        self._send("Сохранить", payload=old_save)
+        self._press(old_save, 0)
         with connect_database(self.database) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM family_expenses").fetchone()[0], 0)
         self._press(self._actions(conflict)["Дом и быт"], conflict_id)
@@ -721,9 +728,10 @@ class VkFamilyShoppingTest(unittest.TestCase):
         from threading import Event
         from compadre_assistant.capabilities.family.domain.expenses import ExpenseItem, ExpensePurchase, ExpenseSource
 
-        items = tuple(ExpenseItem("Продукты", f"Товар {index}", 10000) for index in range(8))
-        receipt = ExpensePurchase(date(2026, 11, 24), ExpenseSource.TEXT, items)
-        self.enterContext(patch("compadre_assistant.bootstrap.ReceiptRecognizer.recognize", return_value=receipt))
+        receipts = [ExpensePurchase(date(2026, 11, 24), ExpenseSource.TEXT,
+                    tuple(ExpenseItem("Продукты", f"Товар {index}", 10000) for index in range(size)))
+                    for size in (8, 15)]
+        self.enterContext(patch("compadre_assistant.bootstrap.ReceiptRecognizer.recognize", side_effect=receipts))
         ready = Event()
         deliver = self.processor.deliver_response_menu
 
@@ -747,22 +755,32 @@ class VkFamilyShoppingTest(unittest.TestCase):
             self.assertTrue(ready.wait(5))
             sent = [p for m, p in self.calls[before:] if m == "messages.send"]
             self.assertEqual(len(sent), 2)  # Статус распознавания и сам чек.
-            self.assertIn("Страница 1 из 2", sent[-1]["message"])
+            pages = attempt + 2
+            self.assertIn(f"Страница 1 из {pages}", sent[-1]["message"])
             self.assertFalse(json.loads(sent[-1]["keyboard"])["inline"])
-            self.assertEqual(set(self._visible_menu()), {"Сохранить", "Исправить", "Отменить", "Помощь",
-                                                        "← Ранее", "Далее →"})
+            base_menu = {"Сохранить", "Исправить", "Отменить", "Помощь"}
+            self.assertEqual(set(self._visible_menu()), base_menu | {"Далее"})
             cmid = self.last_cmid
-            for button, page in (("Далее →", 2), ("← Ранее", 1)):
+            route = [("Далее", i) for i in range(2, pages + 1)] + [("Ранее", i) for i in reversed(range(1, pages))]
+            for button, page in route:
+                before = len(self.calls)
                 self._menu_press(button)
+                self.assertEqual([m for m, _ in self.calls[before:]], ["messages.sendMessageEventAnswer", "messages.edit"])
                 self.assertEqual(self.last_cmid, cmid)
-                self.assertIn(f"Страница {page} из 2", self.sent_messages[cmid]["text"])
+                self.assertEqual(self._latest_edit()["cmid"], str(cmid))
+                self.assertIn(f"Страница {page} из {pages}", self.sent_messages[cmid]["text"])
+                self.assertIn(f"Товар {(page - 1) * 7}", self.sent_messages[cmid]["text"])
+                nav = (["Ранее"] if page > 1 else []) + (["Далее"] if page < pages else [])
+                self.assertEqual(set(self._visible_menu()), base_menu | set(nav))
+                first_row = json.loads(self._latest_edit()["keyboard"])["buttons"][0]
+                self.assertEqual([item["action"]["label"] for item in first_row], nav)
             if attempt == 0:
-                old_save = self._visible_menu()["Сохранить"]
+                old_save = json.loads(self._visible_menu()["Сохранить"])["token"]
                 self._menu_press("Исправить")
                 self.assertIn("Что исправить?", self.sent_messages[cmid]["text"])
                 self._single_reply(lambda: self._menu_press("Отменить"), "Ввод расхода отменён")
             else:
-                self._single_reply(lambda: self._send("Сохранить", payload=old_save), "устарела")
+                self._single_reply(lambda: self._press(old_save, 0), "больше недоступна")
                 self._single_reply(lambda: self._menu_press("Сохранить"), "Расход сохранён")
             self.assertIn("Расходы", self._visible_menu())
             self.assertNotIn("Сохранить", self._visible_menu())

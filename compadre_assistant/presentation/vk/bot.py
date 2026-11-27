@@ -747,9 +747,10 @@ def _handle_message_event(
     if not callable(select_action):
         return
     cmid = data.get("conversation_message_id")
-    if cmid is not None and (type(cmid) is not int or cmid <= 0):
+    if cmid is not None and (type(cmid) is not int or cmid < 0):
         return
-    source_id = str(cmid) if cmid is not None else None
+    # Нулевой cmid у нижней кнопки не адресует сообщение. Ядро проверяет токен меню.
+    source_id = str(cmid) if cmid else None
     event = IncomingEvent(
         channel="vk", chat_id=str(peer_id), message_id=event_id,
         text=token, external_user_id=str(user_id), callback_message_id=source_id,

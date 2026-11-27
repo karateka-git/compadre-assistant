@@ -16,6 +16,7 @@ from ..domain.expense_categories import InvalidCategory, StaleCategory, category
 from ..domain.recognition import ExpenseRecognitionError, ExpenseRecognizer
 from compadre_assistant.core.presentation.incoming.action_contracts import ActionPurpose, ActionScope, ScreenDestination
 from compadre_assistant.core.presentation.incoming.events import ImageLoadError, IncomingEvent, ReplyAddress
+from compadre_assistant.core.presentation.incoming.menu import HELP_SECTION_ACTION
 from compadre_assistant.core.presentation.incoming.pending_input import PendingInput
 from compadre_assistant.core.presentation.incoming.ports import (
     CANCEL_SECTION_ACTION, HandlerContext, IncomingResponse, PendingInputOutcome, PendingInputResult, ReplyAction,
@@ -79,7 +80,7 @@ class _Session:
     token: str
     address: ReplyAddress
     review_page: int = 0
-    review_page_count: int = 1
+    review_in_menu: bool = False
     draft: _Draft | None = None
     deadline: float = 0
     request: str | None = None
@@ -93,11 +94,22 @@ class _Session:
         """Возвращает покупку открытой редакции на экране проверки."""
         return self.draft.purchase if self.draft else None
 
-    def screen(self, response: IncomingResponse, *, update: bool = False) -> IncomingResponse:
-        """Привязывает текст и кнопки к сообщению этой сессии расходов."""
+    def screen(self, response: IncomingResponse, *, update: bool = False, review_in_menu: bool = False) -> IncomingResponse:
+        """Привязывает текст и кнопки к сообщению этой сессии расходов.
+
+        Args:
+            response: Содержимое и действия текущего шага.
+            update: Обновить доставленное сообщение этой сессии.
+            review_in_menu: Показать адресные кнопки проверки в нижнем меню.
+
+        Returns:
+            Ответ с параметрами публикации или обновления карточки.
+        """
+        self.review_in_menu = review_in_menu
         return replace(response, view=ResponseView(
             f"family-expenses:{self.token}", update=update, cleanup_previous=True,
             action_scope=ActionScope.SCREEN, allow_multiple_messages=True,
+            screen_actions_in_menu=review_in_menu,
             unavailable=text_content("Не удалось обновить экран. Открой «Расходы» заново."),
         ))
 
@@ -152,7 +164,11 @@ class ExpenseEntry:
             if (address.channel != "vk" or session is None or session.purchase is None or session.request or session.picker
                     or session.access != access or session.mode != mode or self._clock() >= session.deadline):
                 return ()
-            return self._review_actions(session)
+            if session.review_in_menu:
+                return ()
+            revision = f"{session.token}.{session.draft.revision}"
+            return tuple(replace(action, scope=ActionScope.SECTION, menu_revision=revision)
+                         for action in self._review_actions(session))
 
     def _current(self, event: IncomingEvent, context: HandlerContext, access: ExpenseAccess) -> _Session | None:
         session = self._sessions.get(event.reply_address)
@@ -211,7 +227,7 @@ class ExpenseEntry:
                     session.draft = draft
                     session.deadline = draft.deadline
                     session.browser = None
-                    return session.screen(self._review(session), update=session.address.channel != "vk")
+                    return self._review(session, update=session.address.channel != "vk")
                 session.deadline = self._clock() + _TTL
                 if target.kind in ("create_category", "rename_category"):
                     browser.targets.clear()
@@ -293,7 +309,7 @@ class ExpenseEntry:
             summary = f"{name} — {_money(total)}" if name else f"Всего {_money(total)}"
             return _reply(f"Расход сохранён.\n{summary}", expenses_action(session.access.family_id), close_screen=True)
         if verb == "view":
-            return session.screen(self._review(session, int(args[0]) if args else 0), update=True)
+            return self._review(session, int(args[0]) if args else 0, update=True)
         if verb == "edit":
             options = [self._button(session, label, cmd) for label, cmd in (
                 ("Позиции", "positions"), ("Дата", "date"), ("Магазин", "shop"),
@@ -349,11 +365,11 @@ class ExpenseEntry:
     def _button(session, label, verb, argument=""):
         return _action(label, f"{verb} {session.token} {session.draft.revision} {argument}".strip())
 
-    def _page_buttons(self, session, page, count, verb):
+    def _page_buttons(self, session, page, count, verb, *, labels=("← Ранее", "Далее →")):
         if not 0 <= page < count:
             raise ValueError
         actions = []
-        for target, label in ((page - 1, "← Ранее"), (page + 1, "Далее →")):
+        for target, label in ((page - 1, labels[0]), (page + 1, labels[1])):
             if 0 <= target < count:
                 actions.append(replace(self._button(session, label, verb, str(target)), row=0))
         return actions
@@ -376,7 +392,7 @@ class ExpenseEntry:
             lines.extend(("", f"Страница {page + 1} из {pages}"))
         return _reply("\n".join(lines), *actions)
 
-    def _review(self, session, page=0):
+    def _review(self, session, page=0, *, update=False):
         purchase = session.purchase
         header = receipt_header(purchase.description or "Расход", purchase.purchase_date,
                                sum(item.amount for item in purchase.items), purchase.receipt_total, "К оплате")
@@ -385,31 +401,22 @@ class ExpenseEntry:
             title = f"{i}. {item.product or 'Без детализации'} — {_money(item.amount)}"
             rows.append((None, "\n".join(("", title, *item_details(item, show_category=True)))))
         pages = receipt_pages(header, rows)
-        nav = self._page_buttons(session, page, len(pages), "view")
+        in_menu = session.address.channel == "vk"
+        labels = ("Ранее", "Далее") if in_menu else ("← Ранее", "Далее →")
+        nav = self._page_buttons(session, page, len(pages), "view", labels=labels)
         session.review_page = page
-        session.review_page_count = len(pages)
         text = pages[page]
         if len(pages) > 1:
             text += f"\nСтраница {page + 1} из {len(pages)}"
         actions = self._review_actions(session)
-        if session.address.channel != "vk":
-            actions = (*nav, *actions)
-        return _reply(text, *actions)
+        if in_menu:
+            actions = tuple(replace(action, row=1) for action in actions)
+            actions = (*actions, replace(HELP_SECTION_ACTION, row=2, scope=ActionScope.SCREEN))
+        return session.screen(_reply(text, *nav, *actions), update=update, review_in_menu=in_menu)
 
     def _review_actions(self, session):
-        actions = (self._button(session, "Сохранить", "save"), self._button(session, "Исправить", "edit"),
-                   self._button(session, "Отменить", "cancel"))
-        if session.address.channel != "vk":
-            return actions
-        pages = session.review_page_count
-        if pages > 1:
-            # Одинаковая пара подписей листает по кругу без повторной публикации нижней клавиатуры.
-            previous = (session.review_page - 1) % pages
-            following = (session.review_page + 1) % pages
-            actions = (self._button(session, "← Ранее", "view", str(previous)),
-                       self._button(session, "Далее →", "view", str(following)), *actions)
-        revision = f"{session.token}.{session.draft.revision}"
-        return tuple(replace(action, scope=ActionScope.SECTION, menu_revision=revision) for action in actions)
+        return (self._button(session, "Сохранить", "save"), self._button(session, "Исправить", "edit"),
+                self._button(session, "Отменить", "cancel"))
 
     def _categories(self, session, *, notice="", update=False):
         picker = session.picker
@@ -453,7 +460,7 @@ class ExpenseEntry:
         if operation == "back":
             session.picker = None
             if session.purchase:
-                return session.screen(self._review(session, session.review_page), update=session.address.channel != "vk")
+                return self._review(session, session.review_page, update=session.address.channel != "vk")
             self._sessions.pop(session.address)
             return _reply("Ввод расхода отменён.", expenses_action(session.access.family_id), close_screen=True)
         if operation in ("previous", "next", "return"):
@@ -487,7 +494,7 @@ class ExpenseEntry:
         self._drafts[session.address] = session.draft
         session.request = None
         # В VK обновлённую нижнюю клавиатуру доставляет новое сообщение с исправленным чеком.
-        return session.screen(self._review(session), update=update_screen and session.address.channel != "vk")
+        return self._review(session, update=update_screen and session.address.channel != "vk")
 
     def continue_input(self, context: HandlerContext, event: IncomingEvent, access: ExpenseAccess,
                        pending: PendingInput) -> PendingInputResult:
