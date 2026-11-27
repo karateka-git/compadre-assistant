@@ -98,7 +98,7 @@ class _Session:
     edit_return_command: str | None = None
     draft: _Draft | None = None
     deadline: float = 0
-    request: str | None = None
+    request: PendingInput | None = None
     manual_available: bool = False
     recognizing: bool = False  # До готовности результата срок черновика ещё не начался.
     manual_date: date | None = None
@@ -207,7 +207,7 @@ class ExpenseEntry:
             session = self._sessions.get(address)
             if (session is None or session.mode != mode or session.access != access
                     or self._clock() >= session.deadline or session.displayed is None
-                    or session.request != (pending.request_id if pending else None)):
+                    or session.request != pending):
                 return None
             if arguments:
                 if arguments != session.help_return:
@@ -269,18 +269,10 @@ class ExpenseEntry:
         with self._lock:
             session = self._sessions.get(address)
             if (address.channel != "vk" or session is None
-                    or session.access != access or session.mode != mode or self._clock() >= session.deadline):
+                    or session.access != access or session.mode != mode or self._clock() >= session.deadline
+                    or session.request is None or session.request.cancel_return_action is None):
                 return ()
-            if session.browser is not None and session.request is not None:
-                return (ReplyAction("Вернуться", self._report_return_command(session), scope=ActionScope.SECTION,
-                                    callback_in_menu=True, menu_revision=str(session.browser.revision)), HELP_SECTION_ACTION)
-            if session.picker is not None and session.picker.allowed == ("return",) and session.request is not None:
-                return (ReplyAction("Вернуться", self._picker_return_command(session), scope=ActionScope.SECTION,
-                                    callback_in_menu=True, menu_revision=session.picker.revision), HELP_SECTION_ACTION)
-            if session.edit_return_command and session.request is not None:
-                return (ReplyAction("Вернуться", session.edit_return_command, scope=ActionScope.SECTION,
-                                    callback_in_menu=True, menu_revision=str(session.screen_revision)), HELP_SECTION_ACTION)
-            return ()
+            return session.request.cancel_return_action, HELP_SECTION_ACTION
 
     def _current(self, event: IncomingEvent, context: HandlerContext, access: ExpenseAccess) -> _Session | None:
         session = self._sessions.get(event.reply_address)
@@ -309,11 +301,16 @@ class ExpenseEntry:
         if context.pending_inputs is None:
             return self._expired(session.access, session.address)
         menu_actions = (self._manual_action(session),) if images else ()
-        waiting = context.pending_inputs.begin(event.reply_address, "family", "expense:" + kind,
+        return_action = None
+        if session.address.channel != "vk":
+            return_action = ReplyAction("Вернуться", return_command)
+        elif return_command != EXPENSES:
+            return_action = ReplyAction("Вернуться", return_command, scope=ActionScope.SECTION,
+                                        callback_in_menu=True, menu_revision=uuid4().hex)
+        session.request = context.pending_inputs.begin(event.reply_address, "family", "expense:" + kind,
             app_user_id=context.app_user.id, required_mode="family", value_label=prompt, retry_command=EXPENSES,
-            accepts_images=images, cancel_only_menu=True, cancel_return_command=return_command,
+            accepts_images=images, cancel_only_menu=True, cancel_return_action=return_action,
             external_user_id=event.external_user_id, menu_actions=menu_actions)
-        session.request = waiting.request_id
         session.manual_available = images
         if session.draft is None:
             session.deadline = self._clock() + _TTL
@@ -711,7 +708,7 @@ class ExpenseEntry:
         """Принимает ответ на запрос или запускает распознавание вне блокировки."""
         with self._lock:
             session = self._current(event, context, access)
-            if session is None or session.request != pending.request_id:
+            if session is None or session.request != pending:
                 return PendingInputResult(self._expired(access, event.reply_address), PendingInputOutcome.COMPLETE)
             kind = pending.input_kind.removeprefix("expense:")
             if kind == "new_draft_category" and session.picker:

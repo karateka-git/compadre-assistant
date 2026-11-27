@@ -905,13 +905,10 @@ class IncomingMessageDispatcher:
                 return IncomingResponse(text_content("Чтобы закончить ввод, выбери «Отмена»."),
                                         suggested_actions=(CANCEL_SECTION_ACTION, HELP_SECTION_ACTION))
             cleared = pending is not None and self._pending_inputs.clear(event.reply_address, pending.request_id)
-            if cleared and pending is not None and pending.cancel_return_command is not None:
-                back = next((action for action in self._reply_section_actions(event) or ()
-                             if action.command == pending.cancel_return_command),
-                            ReplyAction("Вернуться", pending.cancel_return_command, scope=ActionScope.SECTION))
+            if cleared and pending is not None and pending.cancel_return_action is not None:
                 return IncomingResponse(
                     text_content("Ввод отменён. Можно вернуться к предыдущему экрану."),
-                    suggested_actions=(back,), close_managed_views=True,
+                    suggested_actions=(pending.cancel_return_action,), close_managed_views=True,
                 )
             return IncomingResponse(text_content(
                 "Ввод отменён. Можно продолжить в текущем разделе." if cleared else

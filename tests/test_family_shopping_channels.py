@@ -259,6 +259,44 @@ class TelegramFamilyShoppingTest(unittest.IsolatedAsyncioTestCase):
         await self._send("/family_shopping")
         self.assertEqual(self._menu(), {"/help"})
 
+    async def test_expense_cancel_returns_to_the_original_review_page(self) -> None:
+        """Возвращает из отменённого поля к редактированию чека и прежней странице."""
+        receipt = ExpensePurchase(date(2026, 11, 24), ExpenseSource.TEXT, tuple(
+            ExpenseItem("Продукты", f"Товар {number}", 10000) for number in range(1, 9)
+        ))
+        self.enterContext(patch("compadre_assistant.bootstrap.ReceiptRecognizer.recognize", return_value=receipt))
+        ready = asyncio.Event()
+
+        def send_message(**kwargs):
+            message = self._send_message(**kwargs)
+            if "Страница 1 из 2" in kwargs["text"]:
+                ready.set()
+            return message
+
+        self.bot.send_message.side_effect = send_message
+        await self._send("/family")
+        await self._send("/family_create")
+        await self._send("Дом")
+        await self._send("/family_expenses")
+        await self._press(self._actions(self.bot.send_message.await_args)["Добавить расход"], self.last_sent)
+        await self._send("Чек из восьми позиций")
+        await asyncio.wait_for(ready.wait(), timeout=5)
+        review_id = self.last_sent
+        await self._press(self._actions(self.bot.send_message.await_args)["Далее →"], review_id)
+        page = self.bot.edit_message_text.await_args
+        self.assertIn("Страница 2 из 2", page.kwargs["text"])
+        await self._press(self._actions(page)["Исправить"], review_id)
+        edit = self.bot.edit_message_text.await_args
+        await self._press(self._actions(edit)["Дата"], review_id)
+        await self._press(self._actions(self.bot.send_message.await_args)["Отмена"], self.last_sent)
+        notice = self.bot.send_message.await_args
+        self.assertIn("Ввод отменён", notice.kwargs["text"])
+        await self._press(self._actions(notice)["Вернуться"], self.last_sent)
+        returned = self.bot.send_message.await_args
+        self.assertEqual(returned.kwargs["text"], edit.kwargs["text"])
+        await self._press(self._actions(returned)["Назад"], self.last_sent)
+        self.assertEqual(self.bot.edit_message_text.await_args.kwargs["text"], page.kwargs["text"])
+
     async def test_menu_help_without_text_duplicates_preserves_pending_add(self) -> None:
         """Telegram публикует /help, а вызов справки сохраняет ожидание ввода."""
         await self._open()
@@ -1261,6 +1299,9 @@ class VkFamilyShoppingTest(unittest.TestCase):
         self._send("/family_create")
         self._send("Дом")
         self._menu_press("Расходы")
+        self._expense_menu_edit("Добавить расход", self.last_cmid, "одно фото чека")
+        self._single_reply(lambda: self._menu_press("Отмена"), "Ввод отменён")
+        self._single_reply(lambda: self._menu_press("Расходы"), "Расходы семьи")
         cmid = self.last_cmid
         self._expense_menu_edit("Добавить расход", cmid, "одно фото чека")
         self.assertEqual(list(self._visible_menu()), ["Ввести пошагово", "Отмена", "Помощь"])
@@ -1537,11 +1578,15 @@ class VkFamilyShoppingTest(unittest.TestCase):
         cmid = self.last_cmid
         self._expense_menu_edit("Исправить", cmid, "Что исправить?")
         self._expense_menu_edit("Позиции", cmid, "Страница 1 из 2")
-        self._expense_menu_edit(first_button, cmid, "До скидки 125 ₽ · скидка 25 ₽")
+        original_row = self._expense_menu_edit(first_button, cmid, "До скидки 125 ₽ · скидка 25 ₽")
         self._expense_menu_edit("Сумма", cmid, "Введи сумму за всю позицию")
         self._single_reply(lambda: self._send("-1"), "Введи сумму за всю позицию")
         self._single_reply(lambda: self._menu_press("Отмена"), "Ввод отменён", labels=["Вернуться", "Помощь"])
-        self._single_reply(lambda: self._menu_press("Вернуться"), f"1. {first} — 100 ₽")
+        self.assertIn("token", json.loads(self._visible_menu()["Вернуться"]))
+        before = len(self.calls)
+        returned = self._single_reply(lambda: self._menu_press("Вернуться"), f"1. {first} — 100 ₽")
+        self.assertEqual(self.calls[before][0], "messages.sendMessageEventAnswer")
+        self.assertEqual(returned["message"], original_row["message"])
         cmid = self.last_cmid
         self._expense_menu_edit("Сумма", cmid, "Введи сумму за всю позицию")
         self._single_reply(lambda: self._send("112"), "Страница 2 из 2")

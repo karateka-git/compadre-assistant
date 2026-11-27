@@ -586,7 +586,7 @@ class FamilyCapability(
         context.pending_inputs.begin(
             event.reply_address, FamilyCapability.descriptor.capability_id, command, app_user_id=context.app_user.id,
             required_mode=FamilyCapability.descriptor.capability_id, value_label=label, retry_command=command,
-            cancel_only_menu=True, cancel_return_command="/family",
+            cancel_only_menu=True, cancel_return_action=ReplyAction("Вернуться", "/family", scope=ActionScope.SECTION),
         )
         return IncomingResponse(compose_content(
             f"Пришли {label}. На ввод 10 минут. Отменить ввод можно кнопкой «Отмена».",
@@ -786,7 +786,7 @@ class FamilyCapability(
                 pending = pending_inputs.begin(
                     address, self.descriptor.capability_id, command, app_user_id=app_user_id,
                     required_mode=self.descriptor.capability_id, value_label="номер покупки", retry_command=command,
-                    cancel_return_command=SHOPPING_COMMAND,
+                    cancel_return_action=ReplyAction("Вернуться", SHOPPING_COMMAND, scope=ActionScope.SECTION),
                 )
                 choice = ShoppingChoice(pending.request_id, selection, snapshot.number,
                                         tuple((position, item.number) for position, item in snapshot.visible))
@@ -871,7 +871,8 @@ class FamilyCapability(
             pending = context.pending_inputs.begin(
                 address, self.descriptor.capability_id, ADD_COMMAND, app_user_id=app_user_id,
                 required_mode=self.descriptor.capability_id, value_label="список покупок", retry_command=ADD_COMMAND,
-                cancel_only_menu=True, cancel_return_command=SHOPPING_COMMAND,
+                cancel_only_menu=True,
+                cancel_return_action=ReplyAction("Вернуться", SHOPPING_COMMAND, scope=ActionScope.SECTION),
             )
             self._shopping_sections.replace(
                 app_user_id, address, current,

@@ -136,11 +136,12 @@ class AdminCapability(IncomingCapabilityPort, PendingConfirmationQueryPort, Sect
             if context.pending_inputs is None:
                 return CapabilityResult(IncomingResponse(text_content("Ввод часового пояса сейчас недоступен. Попробуй позже."),
                                                          suggested_actions=_admin_actions(timezone)))
+            return_command = " ".join(part for part in (_COSTS, period, timezone) if part is not None)
             context.pending_inputs.begin(
                 event.reply_address, "admin", "report_timezone", app_user_id=context.app_user.id,
                 required_mode="admin", value_label="часовой пояс IANA", retry_command=_TIMEZONE,
                 cancel_only_menu=True, external_user_id=event.external_user_id,
-                cancel_return_command=f"{_COSTS} {timezone}" if timezone else _COSTS,
+                cancel_return_action=ReplyAction("Вернуться", return_command),
             )
             return CapabilityResult(IncomingResponse(text_content(
                 "Введи часовой пояс IANA, например Europe/Moscow или Asia/Omsk. Ожидание действует 10 минут."
