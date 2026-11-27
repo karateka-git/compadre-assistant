@@ -31,11 +31,6 @@ EXPENSES = "/family_expenses"  # Один вход и адресные дейс�
 _TTL = 600  # Десять минут после показа редакции.
 _PAGE = 4  # Страница выбора с отдельной кнопкой для каждого варианта.
 _MONTH_PROMPT = "Введи месяц и год цифрами, например 11.2026."
-# Экраны отчёта, чьи действия VK доставляет вместе с редактируемой карточкой.
-_REPORT_MENU_SCREENS = frozenset((
-    "home", "period", "zone", "groups", "products", "search", "history", "card",
-    "catalog", "hidden_catalog", "category_settings", "saved_positions", "saved_categories",
-))
 _REPORT_MENU_HELP = replace(HELP_SECTION_ACTION, scope=ActionScope.SCREEN)
 _REPORT_MENU_CANCEL = replace(CANCEL_SECTION_ACTION, scope=ActionScope.SCREEN)
 
@@ -158,7 +153,7 @@ class ExpenseEntry:
         return draft
 
     def _report(self, session, repo, notice="", *, update=False):
-        in_menu = session.address.channel == "vk" and session.browser.stack[-1].kind in _REPORT_MENU_SCREENS
+        in_menu = session.address.channel == "vk"
         response = session.browser.render(
             repo, session.access, session.token, can_resume=self._available_draft(session) is not None, in_menu=in_menu,
         )
@@ -331,7 +326,8 @@ class ExpenseEntry:
                         browser.select_month(month)
                     else:
                         browser.navigate(target)
-                    return self._report(session, repo, update=target.kind != "chart")
+                    update = target.kind != "chart" or session.address.channel == "vk"
+                    return self._report(session, repo, update=update)
             if args[0] == "manual" and session.purchase is None:
                 session = self._fresh(event.reply_address, access, context.mode_revision)
                 with self._repository() as repo:

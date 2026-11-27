@@ -393,8 +393,31 @@ class VkApiClient:
     def send_png(self, peer_id: int, image: bytes) -> None:
         """Загружает PNG из памяти и публикует его в заданном диалоге.
 
+        Args:
+            peer_id: ID диалога-получателя.
+            image: Байты готового PNG.
+
         Raises:
             VkBotError: Один из шагов загрузки или отправки завершился ошибкой.
+        """
+        attachment = self.upload_png(peer_id, image)
+        result = self._send_message({"peer_id": str(peer_id), "attachment": attachment},
+                                    text="", random_id=None, keyboard=None)
+        if type(result) is not int or result <= 0:
+            raise VkBotError("VK photo delivery unconfirmed")
+
+    def upload_png(self, peer_id: int, image: bytes) -> str:
+        """Загружает PNG для вложения в сообщение VK.
+
+        Args:
+            peer_id: ID диалога, для которого запрашивается загрузка.
+            image: Байты готового PNG.
+
+        Returns:
+            Идентификатор сохранённого вложения с ключом доступа, если он выдан.
+
+        Raises:
+            VkBotError: Загрузка или сохранение вложения завершились ошибкой.
         """
         server = self._api_call("photos.getMessagesUploadServer", {"peer_id": str(peer_id)}).get("response")
         try:
@@ -412,13 +435,11 @@ class VkApiClient:
                 attachment += "_" + saved["access_key"]
         except (httpx.HTTPError, KeyError, IndexError, ValueError, AttributeError, TypeError):
             raise VkBotError("VK photo upload failed") from None
-        result = self._send_message({"peer_id": str(peer_id), "attachment": attachment},
-                                    text="", random_id=None, keyboard=None)
-        if type(result) is not int or result <= 0:
-            raise VkBotError("VK photo delivery unconfirmed")
+        return attachment
 
     def send_editable_message(
         self, *, peer_id: int, text: str, random_id: int, keyboard: str | None, format_data: str | None = None,
+        attachment: str | None = None,
     ) -> int:
         """Публикует обычный текст и получает ID сообщения внутри одного диалога.
 
@@ -428,6 +449,7 @@ class VkApiClient:
             random_id: Стабильный ID retry-серии.
             keyboard: Необязательная клавиатура сообщения.
             format_data: Форматирование сообщения с нижним меню или без клавиатуры.
+            attachment: Необязательный идентификатор вложения.
 
         Returns:
             Положительный conversation_message_id из результата для этого peer.
@@ -439,6 +461,8 @@ class VkApiClient:
         params = {"peer_ids": str(peer_id)}
         if format_data is not None:
             params["format_data"] = format_data
+        if attachment is not None:
+            params["attachment"] = attachment
         result = self._send_message(params, text=text, random_id=random_id, keyboard=keyboard)
         item = result[0] if isinstance(result, list) and len(result) == 1 else None
         if isinstance(item, dict) and type(item.get("peer_id")) is int and item["peer_id"] == peer_id:
@@ -447,7 +471,7 @@ class VkApiClient:
                 code = error.get("error_code") if isinstance(error, dict) else None
                 if type(code) is int and code in VK_TRANSIENT_API_ERROR_CODES:
                     raise VkTransientError(f"VK individual send error (code {code})")
-                raise VkBotError("VK did not send editable message to its recipient")
+                raise VkApiRejection("VK did not send editable message to its recipient")
             cmid = item.get("conversation_message_id")
             if type(cmid) is int and cmid > 0:
                 self._remember_managed_keyboard(peer_id, cmid, keyboard)
@@ -466,22 +490,28 @@ class VkApiClient:
 
     def edit_message(
         self, *, peer_id: int, conversation_message_id: int, text: str, keyboard: str | None,
+        attachment: str | None = None,
     ) -> None:
-        """За один вызов заменяет текст сообщения и переданную клавиатуру.
+        """За один вызов заменяет текст сообщения, клавиатуру и вложение.
 
         Args:
             peer_id: Диалог, в котором был доставлен редактируемый ответ.
             conversation_message_id: ID сообщения внутри этого диалога.
             text: Новый текст без format_data.
             keyboard: Новая клавиатура сообщения или меню, либо None для снятия кнопок.
+            attachment: Новое вложение. Пустая строка задаёт список без вложений.
+                При None параметр не передаётся.
 
         Raises:
             VkBotError: VK не подтвердил изменение сообщения.
         """
-        result = self._api_call("messages.edit", {
+        params = {
             "peer_id": str(peer_id), "cmid": str(conversation_message_id),
             "message": text, "keyboard": keyboard if keyboard is not None else VK_EMPTY_INLINE_KEYBOARD,
-        }).get("response")
+        }
+        if attachment is not None:
+            params["attachment"] = attachment
+        result = self._api_call("messages.edit", params).get("response")
         if type(result) is not int or result != 1:
             raise VkBotError("VK did not confirm message edit")
         self._remember_managed_keyboard(peer_id, conversation_message_id, keyboard)
@@ -952,13 +982,9 @@ def _safe_send_vk_message(
         )
 
     try:
-        if response.png_image is not None:
-            try:
-                client.send_png(peer_id, response.png_image)
-            except VkBotError as error:
-                logger.warning("VK image delivery failed: %s", type(error).__name__)
-                response = response.image_unavailable()
         has_screen_menu = response.view_delivery is not None and response.view_delivery.screen_actions_in_menu
+        if not has_screen_menu:
+            response = _send_vk_png(client, peer_id, response, logger)
         reconcile_menu = deliver_menu is not None and (has_screen_menu or response.command_menu_delivery is SectionMenuDelivery.RECONCILE)
         delivered = deliver_menu(send) if reconcile_menu else send(None)[0]
         if replacement_confirmed and response.retire_views_after_delivery is not None:
@@ -967,6 +993,16 @@ def _safe_send_vk_message(
         if response.after_delivery is not None:
             response.after_delivery(delivered)
     return delivered
+
+
+def _send_vk_png(client: Any, peer_id: int, response: IncomingResponse, logger: logging.Logger) -> IncomingResponse:
+    if response.png_image is not None:
+        try:
+            client.send_png(peer_id, response.png_image)
+        except VkBotError as error:
+            logger.warning("VK image delivery failed: %s", type(error).__name__)
+            return response.image_unavailable()
+    return response
 
 
 def _clear_vk_managed_keyboards(client: Any, peer_id: int, message_ids: tuple[str, ...], logger: logging.Logger) -> None:
@@ -993,6 +1029,8 @@ def _send_vk_view(
     if delivery.start():
         try:
             chunks = render_vk_content(response.content, limit=limit)
+            attachment = ""
+            image_fallback: tuple[VkChunk, ...] = ()
             if delivery.screen_actions_in_menu:
                 try:
                     enabled = VK_INLINE_ACTIONS_ENABLED if include_bound_actions is None else include_bound_actions
@@ -1000,13 +1038,27 @@ def _send_vk_view(
                 except ValueError:
                     logger.warning("VK screen menu omitted: invalid action layout")
                     # Сохраняем ручной путь; finish(None) не активирует эти токены.
-                    return _send_vk_message(client, peer_id=peer_id, response=response, logger=logger,
+                    plain_response = _send_vk_png(client, peer_id, response, logger)
+                    return _send_vk_message(client, peer_id=peer_id, response=plain_response, logger=logger,
                                             sleeper=sleeper, limit=limit, include_bound_actions=False,
                                             menu_keyboard=None, plain=True)
                 keyboard = json.dumps({"one_time": False, "inline": False, "buttons": rows},
                                       ensure_ascii=False, separators=(",", ":"))
                 # Это меню занимает место обычных действий раздела на последней части.
                 menu_keyboard = None
+                if response.png_image is not None:
+                    image_fallback = render_vk_content(response.image_unavailable().content, limit=limit)
+                    can_write_card = not (delivery.target_has_multiple_messages or delivery.section_transition)
+                    if can_write_card and len(chunks) == len(image_fallback) == 1:
+                        try:
+                            attachment = client.upload_png(peer_id, response.png_image)
+                        except VkBotError as error:
+                            logger.warning("VK image delivery failed: %s", type(error).__name__)
+                            chunks = image_fallback
+                    else:
+                        # Длинный текст и подпись ошибки должны целиком уложиться в сообщения.
+                        response = _send_vk_png(client, peer_id, response, logger)
+                        chunks = render_vk_content(response.content, limit=limit)
             else:
                 keyboard = _optional_vk_inline_keyboard(response, logger, include_bound_actions)
             multipart = len(chunks) > 1
@@ -1021,7 +1073,6 @@ def _send_vk_view(
                     sleeper=sleeper, keyboard=keyboard, menu_keyboard=menu_keyboard,
                 )
             elif len(chunks) == 1:
-                text = chunks[0].text
                 random_id = randint(1, 2_147_483_647)
                 attached_menu = keyboard is None and menu_keyboard is not None
                 message_keyboard = menu_keyboard if attached_menu else keyboard
@@ -1029,9 +1080,10 @@ def _send_vk_view(
                 def publish() -> None:
                     nonlocal confirmed_id, menu_delivered
                     formatting = {"format_data": chunks[0].format_data} if keyboard is None and chunks[0].format_data else {}
+                    media = {"attachment": attachment} if attachment else {}
                     cmid = client.send_editable_message(
-                        peer_id=peer_id, text=text, keyboard=message_keyboard, random_id=random_id,
-                        **formatting,
+                        peer_id=peer_id, text=chunks[0].text, keyboard=message_keyboard, random_id=random_id,
+                        **formatting, **media,
                     )
                     if type(cmid) is not int or cmid <= 0:
                         raise VkBotError("VK send returned no confirmed conversation message ID")
@@ -1041,15 +1093,32 @@ def _send_vk_view(
 
                 def edit() -> None:
                     nonlocal confirmed_id, menu_delivered
+                    # Переход на другой экран снимает прежнее вложение той же карточки.
+                    media = {"attachment": attachment} if delivery.screen_actions_in_menu else {}
                     client.edit_message(
-                        peer_id=peer_id, conversation_message_id=int(target), text=text, keyboard=message_keyboard,
+                        peer_id=peer_id, conversation_message_id=int(target), text=chunks[0].text,
+                        keyboard=message_keyboard, **media,
                     )
                     confirmed_id = target
                     if attached_menu:
                         menu_delivered = True
 
+                write = publish if target is None else edit
+
+                def write_with_image_fallback() -> None:
+                    nonlocal attachment, chunks
+                    try:
+                        write()
+                    except VkApiRejection as error:
+                        if not attachment:
+                            raise
+                        # Повторяем редакцию без вложения только после явного отказа запроса с ним.
+                        logger.warning("VK image delivery failed: %s", type(error).__name__)
+                        attachment, chunks = "", image_fallback
+                        write()
+
                 safe_send(
-                    publish if target is None else edit,
+                    write_with_image_fallback if attachment else write,
                     logger=logger, channel="VK", target_id=str(peer_id),
                     retry_delay_resolver=_vk_retry_delay, sleeper=sleeper,
                 )

@@ -286,7 +286,7 @@ class IncomingResponse:
     command_menu_delivery: SectionMenuDelivery = SectionMenuDelivery.RECONCILE
     close_managed_views: bool = False  # Ответ заменяет отслеживаемый экран без редактирования.
     retire_views_after_delivery: Callable[[], tuple[str, ...]] | None = field(default=None, repr=False, compare=False)
-    # Изображение публикуется отдельно перед текстом, чтобы сохранить обычную навигацию.
+    # Канал доставляет PNG, сохраняя содержательный текст и действия ответа.
     png_image: bytes | None = field(default=None, repr=False)
 
     def image_unavailable(self) -> IncomingResponse:

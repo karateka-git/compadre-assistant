@@ -11,6 +11,8 @@ from threading import Barrier
 import unittest
 from unittest.mock import patch
 
+import aiogram
+
 from compadre_assistant.bootstrap import ChannelMessageProcessor, create_channel_message_processor, create_user_identity_service
 from compadre_assistant.capabilities.family.data.sqlite_family_repository import SQLiteFamilyRepository
 from compadre_assistant.capabilities.family.domain.invitations import ManageInvitations
@@ -22,7 +24,7 @@ from compadre_assistant.core.presentation.incoming.action_contracts import Actio
 from compadre_assistant.core.presentation.incoming.events import IncomingEvent
 from compadre_assistant.core.presentation.incoming.menu import HELP_SECTION_ACTION
 from compadre_assistant.core.presentation.incoming.ports import IncomingResponse
-from compadre_assistant.presentation.telegram.bot import TELEGRAM_ACTION_LAYOUT
+from compadre_assistant.presentation.telegram.bot import TELEGRAM_ACTION_LAYOUT, _serialize_telegram_inline_keyboard
 from compadre_assistant.presentation.vk.bot import VK_ACTION_LAYOUT
 from tests.response_assertions import response_text
 
@@ -413,6 +415,20 @@ class FamilyChannelsTest(unittest.TestCase):
                 self.assertIn("Всего 1139 ₽", response_text(chart))
                 self.assertIn("Продукты — 249 ₽", response_text(chart))
                 self.assertIn("Остальные — 0 ₽", response_text(chart))
+                if who.channel == "telegram":
+                    self.assertFalse(chart.view_delivery.screen_actions_in_menu)
+                    self.assertIsNone(chart.view_delivery.target_message_id)
+                    keyboard = _serialize_telegram_inline_keyboard(chart, aiogram)
+                    self.assertEqual([button.text for row in keyboard.inline_keyboard for button in row],
+                                     ["По категориям", "Назад"])
+                else:
+                    self.assertTrue(chart.view_delivery.screen_actions_in_menu)
+                    self.assertIsNotNone(chart.view_delivery.target_message_id)
+                from_chart = choose(who, chart, "По категориям")
+                self.assertIsNone(from_chart.png_image)
+                self.assertIn("Категории · ноябрь 2026", response_text(from_chart))
+                chart = choose(who, from_chart, "Назад")
+                self.assertIsNotNone(chart.png_image)
                 home = choose(who, chart, "Назад")
                 self.assertIn("ноябрь 2026", response_text(home))
                 self.assertIn("Найти товар", [a.label for a in home.suggested_actions])

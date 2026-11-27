@@ -16,6 +16,8 @@ import unittest
 from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs
 
+import httpx
+
 from compadre_assistant.bootstrap import (
     ChannelMessageProcessor, create_channel_message_processor, create_user_identity_service,
 )
@@ -601,11 +603,13 @@ class VkFamilyShoppingTest(unittest.TestCase):
         self.delivered_menu: dict[str, str | None] | None = None
         self.reject_edits: set[int] = set()
         self.confirm_sends = True
+        self.reject_photo_edits = False
+        self.confirm_photo_edits = True
         self.enterContext(patch("compadre_assistant.presentation.vk.bot.urlopen", side_effect=self._fake_api))
 
     def _fake_api(self, request, *, timeout):
         method = request.full_url.rsplit("/", 1)[-1]
-        params = {key: value[0] for key, value in parse_qs(request.data.decode()).items()}
+        params = {key: value[0] for key, value in parse_qs(request.data.decode(), keep_blank_values=True).items()}
         self.calls.append((method, params))
         if method == "messages.send":
             if not self.confirm_sends:
@@ -623,10 +627,21 @@ class VkFamilyShoppingTest(unittest.TestCase):
             cmid = int(params["cmid"])
             if cmid in self.reject_edits:
                 return BytesIO(json.dumps({"error": {"error_code": 909, "error_msg": "Cannot edit"}}).encode())
+            if params.get("attachment"):
+                if self.reject_photo_edits:
+                    return BytesIO(b'{"error":{"error_code":100,"error_msg":"Invalid attachment"}}')
+                if not self.confirm_photo_edits:
+                    return BytesIO(b'{"response":null}')
             self.sent_messages[cmid]["text"] = params["message"]
+            if "attachment" in params:
+                self.sent_messages[cmid]["attachment"] = params["attachment"]
             response = 1
         elif method == "messages.sendMessageEventAnswer":
             response = 1
+        elif method == "photos.getMessagesUploadServer":
+            response = {"upload_url": "https://upload.example/chart"}
+        elif method == "photos.saveMessagesPhoto":
+            response = [{"owner_id": -2, "id": 3, "access_key": "key"}]
         else:
             self.fail(f"Неожиданный метод VK API {method}")
         if method in {"messages.send", "messages.edit"} and (serialized := params.get("keyboard")):
@@ -701,6 +716,131 @@ class VkFamilyShoppingTest(unittest.TestCase):
         self.assertIn(text, edit["message"])
         self.assertFalse(json.loads(edit["keyboard"])["inline"])
         return edit
+
+    def _open_month_with_chart_data(self) -> int:
+        self._send("/family")
+        self._send("/family_create")
+        self._send("Дом")
+        self._menu_press("Расходы")
+        with connect_database(self.database) as db:
+            member = db.execute("SELECT * FROM family_members").fetchone()
+            access = ExpenseAccess(member["family_id"], member["app_user_id"], datetime.fromisoformat(member["joined_at"]))
+            SQLiteExpenseRepository(db).save(access, "chart-data", 1, ExpensePurchase(
+                date(2026, 11, 12), ExpenseSource.MANUAL, (ExpenseItem("Продукты", "Молоко", 10000),), "Магазин",
+            ))
+        self._menu_press("Выбрать период")
+        self._menu_press("Другой месяц")
+        self._send("11.2026")
+        return self.last_cmid
+
+    def _check_chart_menu(self) -> None:
+        menu = self._visible_menu()
+        self.assertEqual(list(menu), ["По категориям", "Назад", "Помощь"])
+        self.assertTrue(all(set(json.loads(payload)) == {"token"} for payload in menu.values()))
+
+    def test_expense_empty_chart_keeps_menu_and_skips_upload(self) -> None:
+        """В пустом месяце меню диаграммы открывает категории и возвращает к сводке."""
+        self._send("/family")
+        self._send("/family_create")
+        self._send("Дом")
+        self._menu_press("Расходы")
+        cmid = self.last_cmid
+        empty = self._expense_menu_edit("Диаграмма", cmid, "За этот месяц расходов пока нет.")
+        self.assertEqual(empty["attachment"], "")
+        self._check_chart_menu()
+        self._expense_menu_edit("По категориям", cmid, "За этот месяц покупок нет.")
+        self._expense_menu_edit("Назад", cmid, "За этот месяц расходов пока нет.")
+        self._check_chart_menu()
+        self._expense_menu_edit("Назад", cmid, "Расходы семьи")
+        self.assertIn("История покупок", self._visible_menu())
+
+    def test_expense_chart_edits_attachment_and_clears_it_on_returns(self) -> None:
+        """PNG, суммы и меню приходят одной редакцией и сбрасываются при переходе."""
+        cmid = self._open_month_with_chart_data()
+        with patch("compadre_assistant.presentation.vk.bot.httpx.post") as upload:
+            upload.return_value.json.return_value = {"server": 1, "photo": "saved", "hash": "hash"}
+            for action in ("Диаграмма", "Назад"):
+                before = len(self.calls)
+                self._menu_press(action)
+                self.assertEqual([method for method, _ in self.calls[before:]], [
+                    "messages.sendMessageEventAnswer", "photos.getMessagesUploadServer",
+                    "photos.saveMessagesPhoto", "messages.edit",
+                ])
+                png = upload.call_args.kwargs["files"]["photo"][1]
+                self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+                chart = self._latest_edit()
+                self.assertEqual(chart["cmid"], str(cmid))
+                self.assertIn("Всего 100 ₽\n\nПродукты — 100 ₽", chart["message"])
+                self.assertEqual(self.sent_messages[cmid]["attachment"], "photo-2_3_key")
+                self._check_chart_menu()
+                if action == "Диаграмма":
+                    groups = self._expense_menu_edit("По категориям", cmid, "Продукты — 100 ₽")
+                    self.assertEqual(groups["attachment"], "")
+                    self.assertEqual(self.sent_messages[cmid]["attachment"], "")
+        summary = self._expense_menu_edit("Назад", cmid, "Расходы семьи · ноябрь 2026")
+        self.assertEqual(summary["attachment"], "")
+        self.assertEqual(self.sent_messages[cmid]["attachment"], "")
+
+    def test_expense_chart_keeps_text_and_menu_on_build_or_upload_failure(self) -> None:
+        """При сбое построения и загрузки сохраняются суммы и доступный путь к категориям."""
+        cmid = self._open_month_with_chart_data()
+        with patch("compadre_assistant.capabilities.family.presentation.expense_browser.render_chart",
+                   side_effect=OSError("fake render failure")):
+            broken = self._expense_menu_edit("Диаграмма", cmid, "Не удалось построить изображение.")
+        self.assertIn("Всего 100 ₽", broken["message"])
+        self._check_chart_menu()
+        self._expense_menu_edit("Назад", cmid, "Расходы семьи")
+
+        before = len(self.calls)
+        with (
+            patch("compadre_assistant.presentation.vk.bot.httpx.post", side_effect=httpx.TransportError("fake upload")),
+            self.assertLogs(self.logger, level="WARNING"),
+        ):
+            self._menu_press("Диаграмма")
+        self.assertEqual([method for method, _ in self.calls[before:]], [
+            "messages.sendMessageEventAnswer", "photos.getMessagesUploadServer", "messages.edit",
+        ])
+        edit = self._latest_edit()
+        self.assertEqual(edit["cmid"], str(cmid))
+        self.assertEqual(edit["attachment"], "")
+        self.assertIn("Всего 100 ₽", edit["message"])
+        self.assertIn("Изображение не удалось доставить.", edit["message"])
+        self._check_chart_menu()
+        self._expense_menu_edit("По категориям", cmid, "Продукты — 100 ₽")
+
+    def test_expense_chart_retries_without_image_only_on_definite_edit_rejection(self) -> None:
+        """Явный отказ допускает повтор редакции, неопределённый исход не дублирует диаграмму."""
+        cmid = self._open_month_with_chart_data()
+        with patch("compadre_assistant.presentation.vk.bot.httpx.post") as upload:
+            upload.return_value.json.return_value = {"server": 1, "photo": "saved", "hash": "hash"}
+            before = len(self.calls)
+            self.reject_photo_edits = True
+            with self.assertLogs(self.logger, level="WARNING"):
+                self._menu_press("Диаграмма")
+            self.assertEqual([method for method, _ in self.calls[before:]], [
+                "messages.sendMessageEventAnswer", "photos.getMessagesUploadServer",
+                "photos.saveMessagesPhoto", "messages.edit", "messages.edit",
+            ])
+            first, fallback = (params for method, params in self.calls[before:] if method == "messages.edit")
+            self.assertEqual(first["cmid"], fallback["cmid"])
+            self.assertEqual(fallback["cmid"], str(cmid))
+            self.assertEqual((first["attachment"], fallback["attachment"]), ("photo-2_3_key", ""))
+            self.assertIn("Изображение не удалось доставить.", fallback["message"])
+            self._check_chart_menu()
+            self._expense_menu_edit("Назад", cmid, "Расходы семьи")
+
+            before = len(self.calls)
+            self.reject_photo_edits = False
+            self.confirm_photo_edits = False
+            with self.assertLogs(self.logger, level="ERROR"):
+                self._menu_press("Диаграмма")
+        self.assertEqual([method for method, _ in self.calls[before:]], [
+            "messages.sendMessageEventAnswer", "photos.getMessagesUploadServer",
+            "photos.saveMessagesPhoto", "messages.edit", "messages.send",
+        ])
+        retry_notice = self.calls[-1][1]
+        self.assertNotIn("attachment", retry_notice)
+        self.assertIn("Не удалось обновить экран.", retry_notice["message"])
 
     def test_expense_menu_entry_rejects_replay_and_checks_current_family_and_mode(self) -> None:
         """Семейная кнопка действует один раз и только в исходном личном чате с доступом."""

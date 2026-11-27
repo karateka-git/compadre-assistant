@@ -129,7 +129,7 @@ class ProjectionClient(FakeVkClient):
         """Возвращает cmid сообщения в том же журнале доставки."""
         return self.send_message(**kwargs)
 
-    def edit_message(self, *, peer_id, conversation_message_id, text, keyboard):
+    def edit_message(self, *, peer_id, conversation_message_id, text, keyboard, attachment=None):
         """Фиксирует обновление существующего сообщения."""
         self.events.append(("edit", conversation_message_id, json.loads(keyboard) if keyboard else None))
 
