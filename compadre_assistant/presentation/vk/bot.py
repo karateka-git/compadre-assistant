@@ -1020,13 +1020,14 @@ def _send_vk_view(
             elif len(chunks) == 1:
                 text = chunks[0].text
                 random_id = randint(1, 2_147_483_647)
+                attached_menu = keyboard is None and menu_keyboard is not None
+                message_keyboard = menu_keyboard if attached_menu else keyboard
 
                 def publish() -> None:
                     nonlocal confirmed_id, menu_delivered
-                    attached_menu = keyboard is None and menu_keyboard is not None
                     formatting = {"format_data": chunks[0].format_data} if keyboard is None and chunks[0].format_data else {}
                     cmid = client.send_editable_message(
-                        peer_id=peer_id, text=text, keyboard=menu_keyboard if attached_menu else keyboard, random_id=random_id,
+                        peer_id=peer_id, text=text, keyboard=message_keyboard, random_id=random_id,
                         **formatting,
                     )
                     if type(cmid) is not int or cmid <= 0:
@@ -1036,11 +1037,13 @@ def _send_vk_view(
                         menu_delivered = True
 
                 def edit() -> None:
-                    nonlocal confirmed_id
+                    nonlocal confirmed_id, menu_delivered
                     client.edit_message(
-                        peer_id=peer_id, conversation_message_id=int(target), text=text, keyboard=keyboard,
+                        peer_id=peer_id, conversation_message_id=int(target), text=text, keyboard=message_keyboard,
                     )
                     confirmed_id = target
+                    if attached_menu:
+                        menu_delivered = True
 
                 safe_send(
                     publish if target is None else edit,

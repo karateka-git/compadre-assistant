@@ -1,7 +1,7 @@
 """Проверяет общий список через обработчики Telegram и VK с локальными fake API."""
 
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from functools import partial
 from html import unescape
 from io import BytesIO
@@ -18,7 +18,9 @@ from urllib.parse import parse_qs
 from compadre_assistant.bootstrap import (
     ChannelMessageProcessor, create_channel_message_processor, create_user_identity_service,
 )
+from compadre_assistant.capabilities.family.data.sqlite_expenses import SQLiteExpenseRepository
 from compadre_assistant.capabilities.family.data.sqlite_family_repository import SQLiteFamilyRepository
+from compadre_assistant.capabilities.family.domain.expenses import ExpenseAccess, ExpenseItem, ExpensePurchase, ExpenseSource
 from compadre_assistant.capabilities.family.domain.shopping import ManageShopping, ShoppingItem, ShoppingItemStatus
 from compadre_assistant.capabilities.family.presentation.shopping import (
     ShoppingSection, choice_page_for_list, selection_page_size, shopping_list, shopping_page, shopping_section_actions,
@@ -641,11 +643,14 @@ class VkFamilyShoppingTest(unittest.TestCase):
             "peer_id": peer_id, "from_id": 201, "id": next(self.updates), "text": text, "payload": payload,
         }}})
 
-    def _press(self, token: str, cmid: int) -> None:
-        self._handle({"type": "message_event", "object": {
+    def _press(self, token: str, cmid: int | None) -> None:
+        event = {
             "peer_id": 201, "user_id": 201, "event_id": str(next(self.updates)),
-            "conversation_message_id": cmid, "payload": {"token": token},
-        }})
+            "payload": {"token": token},
+        }
+        if cmid is not None:
+            event["conversation_message_id"] = cmid
+        self._handle({"type": "message_event", "object": event})
 
     def _latest_edit(self) -> dict[str, str]:
         return next(params for method, params in reversed(self.calls) if method == "messages.edit")
@@ -659,7 +664,7 @@ class VkFamilyShoppingTest(unittest.TestCase):
         payload = self._visible_menu()[label]
         data = json.loads(payload) if payload else {}
         if "token" in data:
-            self._press(data["token"], 0)
+            self._press(data["token"], None)
         else:
             self._send(label, payload=payload)
 
@@ -682,15 +687,112 @@ class VkFamilyShoppingTest(unittest.TestCase):
         self.assertTrue(all(len(button["label"]) <= 40 for button in buttons))
         return {button["label"]: json.loads(button["payload"])["token"] for button in buttons}
 
+    def _expense_menu_edit(self, label: str, cmid: int, text: str) -> dict[str, str]:
+        before = len(self.calls)
+        self._menu_press(label)
+        self.assertEqual([method for method, _ in self.calls[before:]],
+                         ["messages.sendMessageEventAnswer", "messages.edit"])
+        edit = self._latest_edit()
+        self.assertEqual(edit["cmid"], str(cmid))
+        self.assertIn(text, edit["message"])
+        self.assertFalse(json.loads(edit["keyboard"])["inline"])
+        return edit
+
+    def test_expense_report_menu_updates_one_card_and_returns_to_family(self) -> None:
+        """Вход из меню семьи, период и поиск сохраняют карточку и исходную страницу."""
+        self._send("/family")
+        self._send("/family_create")
+        self._send("Дом")
+        home_actions = ["Добавить расход", "По категориям", "История покупок", "Выбрать период",
+                        "Часовой пояс", "Найти товар", "Диаграмма", "Настроить категории", "Назад", "Помощь"]
+        self._single_reply(lambda: self._menu_press("Расходы"), "За этот месяц расходов пока нет.", labels=home_actions)
+        self.assertTrue(all("token" in json.loads(payload) for payload in self._visible_menu().values()))
+        cmid = self.last_cmid
+        self._expense_menu_edit("По категориям", cmid, "За этот месяц покупок нет.")
+        self.assertEqual(list(self._visible_menu()), ["Назад", "Помощь"])
+        self._expense_menu_edit("Назад", cmid, "За этот месяц расходов пока нет.")
+
+        shop = "Магазин с длинным одинаковым названием в отдельных покупках"
+        with connect_database(self.database) as db:
+            member = db.execute("SELECT * FROM family_members").fetchone()
+            access = ExpenseAccess(member["family_id"], member["app_user_id"], datetime.fromisoformat(member["joined_at"]))
+            repo = SQLiteExpenseRepository(db)
+            for day in range(1, 10):
+                items = (ExpenseItem("Продукты", "Молоко", 10000),)
+                if day == 1:
+                    items += (ExpenseItem("Продукты", "Молоко сгущённое", 15000),)
+                repo.save(access, f"report-{day}", 1, ExpensePurchase(
+                    date(2026, 11, day), ExpenseSource.MANUAL, items, f"{shop} {day}",
+                ))
+
+        self._expense_menu_edit("Выбрать период", cmid, "Период отчёта")
+        self._expense_menu_edit("Другой месяц", cmid, "Введи месяц и год цифрами")
+        self.assertEqual(list(self._visible_menu()), ["Отмена", "Помощь"])
+        self._single_reply(lambda: self._send("11.2026"), "Расходы семьи · ноябрь 2026\nВсего 1050 ₽",
+                           labels=home_actions)
+        self.assertGreater(self.last_cmid, cmid)
+        cmid = self.last_cmid
+        self._expense_menu_edit("История покупок", cmid, "Страница 1 из 3")
+        self.assertNotIn("Ранее", self._visible_menu())
+        second = self._expense_menu_edit("Далее", cmid, "Страница 2 из 3")
+        self.assertIn(f"{shop} 5 — 100 ₽", second["message"])
+        rows = json.loads(second["keyboard"])["buttons"]
+        self.assertEqual([button["action"]["label"] for button in rows[4]], ["Ранее", "Далее"])
+        self._expense_menu_edit("Далее", cmid, "Страница 3 из 3")
+        self.assertNotIn("Далее", self._visible_menu())
+        self._expense_menu_edit("Ранее", cmid, "Страница 2 из 3")
+        receipt = next(label for label in self._visible_menu() if label.startswith("5. 05.11 "))
+        self.assertTrue(receipt.endswith(" · 100 ₽"))
+        self.assertLessEqual(len(receipt), 40)
+        self._expense_menu_edit(receipt, cmid, f"{shop} 5 · 5 ноября 2026\nВсего 100 ₽")
+        back = self._expense_menu_edit("Назад", cmid, "Страница 2 из 3")
+        self.assertEqual(back["message"], second["message"])
+        self._expense_menu_edit("Назад", cmid, "Расходы семьи · ноябрь 2026")
+
+        for query, result in (("кофе", "Товаров с таким названием за этот месяц нет."),
+                              ("сгущённое", "По этой позиции 150 ₽"),
+                              ("молоко", "По найденным товарам 1050 ₽")):
+            self._expense_menu_edit("Найти товар", cmid, "Введи название товара")
+            self._single_reply(lambda: self._send(query), result)
+            self.assertGreater(self.last_cmid, cmid)
+            cmid = self.last_cmid
+            if query == "молоко":
+                item = next(label for label in self._visible_menu() if label.endswith("Молоко · 900 ₽"))
+                self._expense_menu_edit(item, cmid, "По этой позиции 900 ₽")
+                self._expense_menu_edit("Назад", cmid, result)
+            self._expense_menu_edit("Назад", cmid, "Расходы семьи · ноябрь 2026")
+        self._expense_menu_edit("Назад", cmid, "Семья «Дом»")
+        self.assertEqual(list(self._visible_menu()), [
+            "Покупки", "Расходы", "Участники", "Пригласить", "Помощь", "Выйти из режима",
+        ])
+        self._single_reply(lambda: self._menu_press("Расходы"), "Расходы семьи")
+
+    def test_expense_report_prompt_keeps_navigation_after_invalid_input_and_cancel(self) -> None:
+        """Ошибочный пояс и отмена сохраняют путь в отчёт, новый пояс виден в настройке."""
+        self._send("/family")
+        self._send("/family_create")
+        self._send("Дом")
+        self._menu_press("Расходы")
+        cmid = self.last_cmid
+        self._expense_menu_edit("Часовой пояс", cmid, "Часовой пояс семьи")
+        self._expense_menu_edit("Изменить пояс", cmid, "Введи часовой пояс IANA")
+        self._single_reply(lambda: self._send("Wrong/Town"), "Пояс не найден.", labels=["Отмена", "Помощь"])
+        self._single_reply(lambda: self._menu_press("Отмена"), "Ввод отменён.", labels=["Вернуться", "Помощь"])
+        self._single_reply(lambda: self._menu_press("Вернуться"), "Часовой пояс семьи",
+                           labels=["Изменить пояс", "Назад", "Помощь"])
+        cmid = self.last_cmid
+        self._expense_menu_edit("Изменить пояс", cmid, "Введи часовой пояс IANA")
+        self._single_reply(lambda: self._send("Europe/Moscow"), "Расходы семьи")
+        self.assertGreater(self.last_cmid, cmid)
+        self._expense_menu_edit("Часовой пояс", self.last_cmid, "Europe/Moscow")
+
     def test_expense_entry_offers_stepwise_input_in_bottom_menu(self) -> None:
         """VK доставляет запрос чека и выбор способа ввода одним сообщением."""
         self._send("/family")
         self._send("/family_create")
         self._send("Дом")
         self._menu_press("Расходы")
-        home = next(params for method, params in reversed(self.calls) if method == "messages.send")
-        add = self._actions(home)["Добавить расход"]
-        self._single_reply(lambda: self._press(add, self.last_cmid), "одно фото чека",
+        self._single_reply(lambda: self._menu_press("Добавить расход"), "одно фото чека",
                            labels=["Ввести пошагово", "Отмена", "Помощь"])
         payload = self._visible_menu()["Ввести пошагово"]
         self._single_reply(lambda: self._menu_press("Ввести пошагово"), "название покупки",
@@ -724,9 +826,7 @@ class VkFamilyShoppingTest(unittest.TestCase):
 
     def test_expense_review_uses_versioned_bottom_menu(self) -> None:
         """Фоновый чек и меню приходят вместе; старая кнопка не сохраняет новый чек."""
-        from datetime import date
         from threading import Event
-        from compadre_assistant.capabilities.family.domain.expenses import ExpenseItem, ExpensePurchase, ExpenseSource
 
         receipts = [ExpensePurchase(date(2026, 11, 24), ExpenseSource.TEXT,
                     tuple(ExpenseItem("Продукты", f"Товар {index}", 10000) for index in range(size)))
@@ -747,8 +847,7 @@ class VkFamilyShoppingTest(unittest.TestCase):
         self._send("Дом")
         for attempt in range(2):
             self._menu_press("Расходы")
-            home = next(params for method, params in reversed(self.calls) if method == "messages.send")
-            self._press(self._actions(home)["Добавить расход"], self.last_cmid)
+            self._menu_press("Добавить расход")
             before = len(self.calls)
             ready.clear()
             self._send("Магазин")

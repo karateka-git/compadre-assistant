@@ -77,22 +77,38 @@ class ExpenseBrowser:
         else:
             self.navigate(ReportScreen("search", title=query))
 
-    def render(self, repo: ExpenseRepository, access: ExpenseAccess, token: str, *, can_resume: bool) -> IncomingResponse:
-        """Выдаёт действия нового снимка, включая возврат к доступному черновику в сводке."""
+    def render(
+        self, repo: ExpenseRepository, access: ExpenseAccess, token: str, *, can_resume: bool, in_menu: bool = False,
+    ) -> IncomingResponse:
+        """Формирует отчёт за выбранный месяц и привязывает действия к его снимку.
+
+        Args:
+            repo: Хранилище отчётов и покупок семьи.
+            access: Доступ действующего участника семьи.
+            token: Идентификатор открытого раздела расходов.
+            can_resume: У автора есть доступный черновик.
+            in_menu: Действия текущей карточки показаны в нижнем меню VK.
+
+        Returns:
+            Текст отчёта и действия для показанного экрана.
+        """
         self.targets.clear()
         self.revision += 1
         screen = self.stack[-1]
         heading = f"{_MONTH_TITLES[self.month.month - 1]} {self.month.year}"
         actions: list[ReplyAction] = []
 
-        def button(label: str, target: ReportScreen, row: int) -> None:
+        def button(label: str, target: ReportScreen, row: int, *, suffix: str = "") -> None:
             index = len(self.targets)
             self.targets.append(target)
             cmd = f"/family_expenses browse {token} {self.revision} {index}"
-            actions.append(ReplyAction(label[:40], cmd, row=row))
+            if in_menu and suffix and len(label + suffix) > 40:
+                label = label[:39 - len(suffix)].rstrip() + "…"
+            actions.append(ReplyAction((label + suffix)[:40], cmd, row=row))
 
         def pages(last: int, row: int) -> str:
-            for delta, label in ((-1, "← Ранее"), (1, "Далее →")):
+            previous, following = ("Ранее", "Далее") if in_menu else ("← Ранее", "Далее →")
+            for delta, label in ((-1, previous), (1, following)):
                 page = screen.page + delta
                 if 0 <= page < last:
                     button(label, replace(screen, page=page), row)
@@ -133,6 +149,8 @@ class ExpenseBrowser:
             button("Найти товар", ReportScreen("search_input"), 3)
             button("Диаграмма", ReportScreen("chart"), 3)
             button("Настроить категории", ReportScreen("catalog"), 4)
+            if in_menu:
+                button("Назад", ReportScreen("family"), 5)
             return IncomingResponse(text_content("\n".join(lines)), suggested_actions=tuple(actions))
 
         if screen.kind in ("catalog", "hidden_catalog"):
@@ -200,7 +218,7 @@ class ExpenseBrowser:
             last = max(1, (count + self.size - 1) // self.size)
             if screen.page >= last:
                 self.stack[-1] = replace(screen, page=last - 1)
-                return self.render(repo, access, token, can_resume=can_resume)
+                return self.render(repo, access, token, can_resume=can_resume, in_menu=in_menu)
             row = len(actions)
             if last > 1:
                 lines.extend(("", pages(last, row)))
@@ -266,7 +284,7 @@ class ExpenseBrowser:
             last = max(1, (results.count + self.size - 1) // self.size)
             if screen.page >= last:
                 self.stack[-1] = replace(screen, page=last - 1)
-                return self.render(repo, access, token, can_resume=can_resume)
+                return self.render(repo, access, token, can_resume=can_resume, in_menu=in_menu)
             lines = [f"{title} · {heading}"]
             if results.count:
                 lines.extend((f"{total_label} {money(results.total)}", ""))
@@ -281,10 +299,9 @@ class ExpenseBrowser:
                 else:
                     target = ReportScreen("card", purchase=item.id)
                 prefix = f"{item.purchase_date:%d.%m} " if item.purchase_date else ""
-                label = f"{prefix}{name} · {money(item.amount)}"
                 day = f"{day_label(item.purchase_date)} · " if item.purchase_date else ""
                 lines.append(f"{start + index + 1}. {day}{name} — {money(item.amount)}")
-                button(f"{start + index + 1}. {label}", target, index)
+                button(f"{start + index + 1}. {prefix}{name}", target, index, suffix=f" · {money(item.amount)}")
             if not results.count:
                 empty = ("Товаров с таким названием за этот месяц нет."
                          if screen.kind == "search" else "За этот месяц покупок нет.")

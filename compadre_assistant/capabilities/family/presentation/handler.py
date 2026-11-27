@@ -214,7 +214,9 @@ class FamilyCapability(
                 if command == EXPENSES:
                     self._shopping_sections.close(app_user_id, event.reply_address)
                     return CapabilityResult(self._expense_entry.handle(
-                        context, event, ExpenseAccess(family.id, app_user_id, actor.joined_at), arguments))
+                        context, event, ExpenseAccess(family.id, app_user_id, actor.joined_at), arguments,
+                        family_home=lambda: self._home(family),
+                    ))
                 self._expense_entry.leave(event.reply_address)
                 screen = command if command in (_INVITE, MEMBERS_COMMAND) else ""
                 if command == MEMBERS_COMMAND and len(arguments.split()) == 1 and arguments != "commands":
@@ -310,9 +312,9 @@ class FamilyCapability(
             except FamilyAccessEnded:
                 return _family_actions(None)
             if section is None:
-                draft = self._expense_entry.draft_menu(address, mode_revision,
-                                                       ExpenseAccess(family.id, app_user_id, actor.joined_at))
-                return draft or _family_actions(family)
+                expenses = self._expense_entry.section_menu(address, mode_revision,
+                                                            ExpenseAccess(family.id, app_user_id, actor.joined_at))
+                return expenses or _family_actions(family)
             if not section.matches(family.id, actor.joined_at):
                 return _family_actions(family)
         return shopping_section_actions(section, from_selection=section.selection_shown.is_set())
