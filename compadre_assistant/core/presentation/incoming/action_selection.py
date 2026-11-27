@@ -8,6 +8,7 @@ from secrets import token_urlsafe
 from threading import RLock
 from time import monotonic
 
+from compadre_assistant.core.domain.users.entities import is_private_chat_address
 from compadre_assistant.core.presentation.incoming.action_contracts import ActionScope
 from compadre_assistant.core.presentation.incoming.events import IncomingEvent, ReplyAddress
 from compadre_assistant.core.presentation.incoming.ports import (
@@ -173,6 +174,8 @@ class ResponseActionStore:
             target_has_multiple_messages=target_has_parts,
             finish_replacement=finish_replacement,
             section_transition=section_transition,
+            screen_actions_in_menu=(view.screen_actions_in_menu and event.channel == "vk"
+                                    and is_private_chat_address(event.channel, event.external_user_id, event.chat_id)),
         )
         return PreparedResponseView(scope, generation, delivery)
 
@@ -270,6 +273,28 @@ class ResponseActionStore:
                     or entry.external_user_id != event.external_user_id):
                 return None
             return entry.context.mode_id
+
+    def menu_source_message_id(self, event: IncomingEvent, token: str) -> str | None:
+        """Находит карточку, когда канал прислал нажатие в меню без ID сообщения.
+
+        Args:
+            event: Адрес чата и автор события выбора.
+            token: Непрозрачный токен нажатой кнопки.
+
+        Returns:
+            Подтверждённый ID карточки исходного автора и поколения меню
+            либо None. Допуск к команде отдельно и атомарно проверяет claim.
+        """
+        with self._lock:
+            self._prune()
+            entry = self._entries.get(token)
+            if (entry is None or entry.origin != event.reply_address or entry.external_user_id != event.external_user_id
+                    or entry.view is None or not entry.view.delivery.screen_actions_in_menu):
+                return None
+            slot = self._views.get(entry.view.scope)
+            if slot is None or slot.delivered_generation != entry.view.generation:
+                return None
+            return slot.delivered_message_id
 
     def protects_keyboard(self, event: IncomingEvent, token: str) -> bool:
         """Проверяет, могло ли нажатие прийти с управляемой клавиатуры."""

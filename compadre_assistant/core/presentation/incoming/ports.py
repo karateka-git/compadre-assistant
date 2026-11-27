@@ -193,6 +193,8 @@ class ResponseView:
             несколькими сообщениями с кнопками на последнем.
         action_scope: Основная область действий представления. Канал с отдельным
             меню может публиковать новый ответ при переходе между областями.
+        screen_actions_in_menu: Просит показать адресные действия экрана
+            в меню у поля ввода, если личный канал поддерживает такую доставку.
     """
 
     key: str
@@ -202,6 +204,7 @@ class ResponseView:
     cleanup_previous: bool = False
     allow_multiple_messages: bool = False
     action_scope: ActionScope | None = None
+    screen_actions_in_menu: bool = False
 
     def __post_init__(self) -> None:
         """Требует устойчивое имя и подсказку для недоступного обновления."""
@@ -232,6 +235,7 @@ class ResponseViewDelivery:
             При сбое принимает None, сохраняя прежнюю подтверждённую доставку.
         section_transition: Действия переходят между разделом и экраном.
         unavailable_actions: Проверенные кнопки для отдельной подсказки после сбоя.
+        screen_actions_in_menu: Доставить привязанные действия в меню текущей карточки.
     """
 
     target_message_id: str | None
@@ -245,6 +249,7 @@ class ResponseViewDelivery:
     )
     section_transition: bool = False
     unavailable_actions: tuple[BoundReplyAction, ...] = ()
+    screen_actions_in_menu: bool = False
 
 
 @dataclass(frozen=True, slots=True)

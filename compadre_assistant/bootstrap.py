@@ -618,6 +618,10 @@ class ChannelMessageProcessor:
                  *, token: str | None = None, defer_origin_menu: bool = False) -> IncomingResponse:
         action_store = self._response_actions
         generation = action_store.event_generation()
+        if token is not None and incoming_message.callback_message_id is None:
+            source_id = action_store.menu_source_message_id(incoming_message, token)
+            if source_id is not None:
+                incoming_message = replace(incoming_message, callback_message_id=source_id)
         menu_updates: list[CommandMenuUpdate] = []
         origin = IncomingEvent(
             incoming_message.channel, incoming_message.chat_id, incoming_message.message_id,
