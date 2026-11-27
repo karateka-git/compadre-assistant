@@ -68,6 +68,12 @@ class _Draft:
     deadline: float
 
 
+@dataclass(frozen=True, slots=True)
+class _DraftScreen:
+    kind: str
+    index: int = 0  # Номер страницы либо позиции, начиная с нуля.
+
+
 @dataclass(slots=True)
 class _CategoryPicker:
     item: ExpenseItem
@@ -75,6 +81,7 @@ class _CategoryPicker:
     page: int = 0
     revision: str = ""
     allowed: tuple[str, ...] = ()
+    back: _DraftScreen | None = None
 
 
 @dataclass(slots=True)
@@ -84,7 +91,10 @@ class _Session:
     token: str
     address: ReplyAddress
     review_page: int = 0
-    review_in_menu: bool = False
+    draft_screen: _DraftScreen | None = None
+    screen_revision: int = 0
+    draft_commands: frozenset[str] = frozenset()
+    edit_return_command: str | None = None
     draft: _Draft | None = None
     deadline: float = 0
     request: str | None = None
@@ -110,7 +120,6 @@ class _Session:
         Returns:
             Ответ с параметрами публикации или обновления карточки.
         """
-        self.review_in_menu = actions_in_menu and self.purchase is not None
         return replace(response, view=ResponseView(
             f"family-expenses:{self.token}", update=update, cleanup_previous=True,
             action_scope=ActionScope.SCREEN, allow_multiple_messages=True,
@@ -175,7 +184,7 @@ class ExpenseEntry:
             access: Проверенное действующее членство в семье.
 
         Returns:
-            Действия проверки черновика или переход после отмены ожидаемого значения.
+            Переход к исходному экрану после отмены ожидаемого значения.
         """
         with self._lock:
             session = self._sessions.get(address)
@@ -188,11 +197,10 @@ class ExpenseEntry:
             if session.picker is not None and session.picker.allowed == ("return",) and session.request is not None:
                 return (ReplyAction("Вернуться", self._picker_return_command(session), scope=ActionScope.SECTION,
                                     callback_in_menu=True, menu_revision=session.picker.revision), HELP_SECTION_ACTION)
-            if session.purchase is None or session.request or session.picker or session.review_in_menu:
-                return ()
-            revision = f"{session.token}.{session.draft.revision}"
-            return tuple(replace(action, scope=ActionScope.SECTION, menu_revision=revision)
-                         for action in self._review_actions(session))
+            if session.edit_return_command and session.request is not None:
+                return (ReplyAction("Вернуться", session.edit_return_command, scope=ActionScope.SECTION,
+                                    callback_in_menu=True, menu_revision=str(session.screen_revision)), HELP_SECTION_ACTION)
+            return ()
 
     def _current(self, event: IncomingEvent, context: HandlerContext, access: ExpenseAccess) -> _Session | None:
         session = self._sessions.get(event.reply_address)
@@ -298,7 +306,7 @@ class ExpenseEntry:
                     session.draft = draft
                     session.deadline = draft.deadline
                     session.browser = None
-                    return self._review(session, update=session.address.channel != "vk")
+                    return self._show_draft(session, _DraftScreen("view"), update=session.address.channel != "vk")
                 session.deadline = self._clock() + _TTL
                 if target.kind == "add":
                     session.browser = None
@@ -348,10 +356,15 @@ class ExpenseEntry:
                 with self._repository() as repo:
                     session.manual_date = datetime.now(ZoneInfo(repo.timezone(access))).date()
                 return self._ask(context, event, session, "manual_name", _MANUAL_NAME_PROMPT, update=True)
-            if session.draft is None or len(args) < 3 or args[2] != str(session.draft.revision):
+            command = f"{EXPENSES} {' '.join(args)}"
+            if (session.draft is not None and session.draft_screen is not None
+                    and command == session.edit_return_command):
+                session.request = None
+                return self._show_draft(session, session.draft_screen)
+            if session.draft is None or command not in session.draft_commands:
                 return self._expired(access)
             try:
-                return self._draft_action(context, event, session, args[0], args[3:])
+                return self._draft_action(context, event, session, args[0], args[4:])
             except (InvalidExpense, ValueError, IndexError):
                 return self._expired(access)
 
@@ -367,7 +380,7 @@ class ExpenseEntry:
                     repo.save(session.access, session.draft.operation_id, session.draft.revision, purchase)
             except ExpenseCategoryUnavailable as error:
                 position = error.position - 1
-                session.picker = _CategoryPicker(purchase.items[position], position)
+                session.picker = _CategoryPicker(purchase.items[position], position, back=session.draft_screen)
                 return self._categories(session, notice=str(error), update=True)
             self._drafts.pop(event.reply_address)
             self._sessions.pop(event.reply_address)
@@ -375,43 +388,21 @@ class ExpenseEntry:
             name = purchase.description or (purchase.items[0].product if len(purchase.items) == 1 else None)
             summary = f"{name} — {_money(total)}" if name else f"Всего {_money(total)}"
             return _reply(f"Расход сохранён.\n{summary}", expenses_action(session.access.family_id), close_screen=True)
-        if verb == "view":
-            return self._review(session, int(args[0]) if args else 0, update=True)
-        if verb == "edit":
-            options = [self._button(session, label, cmd) for label, cmd in (
-                ("Позиции", "positions"), ("Дата", "date"), ("Магазин", "shop"),
-                ("Итог чека", "total"), ("Назад", "view"))]
-            header = receipt_header(purchase.description or "Расход", purchase.purchase_date,
-                                    sum(i.amount for i in purchase.items), purchase.receipt_total, "К оплате")
-            return session.screen(_reply("\n".join((*header, "", "Что исправить?")), *options), update=True)
-        if verb == "positions":
-            return session.screen(self._positions(session, int(args[0]) if args else 0), update=True)
-        if verb == "row":
-            index = int(args[0])
-            if not 0 <= index < len(purchase.items):
-                raise ValueError
-            item = purchase.items[index]
-            lines = [f"{index + 1}. {item.product or 'Без детализации'} — {_money(item.amount)}",
-                     *item_details(item, show_category=True)]
-            details = _reply("\n".join(lines),
-                *(self._button(session, label, cmd, str(index)) for label, cmd in (
-                    ("Название", "name"), ("Сумма", "amount"), ("Категория", "category"),
-                    ("Удалить позицию", "delete"))), self._button(session, "Назад", "positions", str(index // _PAGE)))
-            return session.screen(details, update=True)
+        if verb in ("view", "edit", "positions", "row"):
+            return self._show_draft(session, _DraftScreen(verb, int(args[0]) if args else 0), update=True)
         if verb == "delete":
             index = int(args[0])
             if not 0 <= index < len(purchase.items):
                 raise ValueError
             if len(purchase.items) == 1:
-                details = _reply("В расходе должна остаться хотя бы одна позиция.", self._button(session, "Назад", "view"))
-                return session.screen(details, update=True)
+                return self._show_draft(session, _DraftScreen("last_position"), update=True)
             return self._update(session, replace(purchase, items=purchase.items[:index] + purchase.items[index + 1:]),
                                 update_screen=True)
         if verb == "category":
             index = int(args[0])
             if not 0 <= index < len(purchase.items):
                 raise ValueError
-            session.picker = _CategoryPicker(purchase.items[index], index)
+            session.picker = _CategoryPicker(purchase.items[index], index, back=session.draft_screen)
             return self._categories(session, update=True)
         prompts = {"name": "Введи новое название позиции (до 256 символов).",
                    "amount": "Введи сумму за всю позицию в рублях, например 71,99.",
@@ -425,12 +416,61 @@ class ExpenseEntry:
                 index = args[0]
                 if not 0 <= int(index) < len(purchase.items):
                     raise ValueError
-            return self._ask(context, event, session, f"{verb}:{index}", prompts[verb])
+            session.draft_commands = frozenset()
+            session.edit_return_command = f"{EXPENSES} edit_return {session.token} {session.screen_revision}"
+            return self._ask(context, event, session, f"{verb}:{index}", prompts[verb],
+                             return_command=session.edit_return_command, update=True)
         return self._expired(session.access)
 
     @staticmethod
     def _button(session, label, verb, argument=""):
-        return _action(label, f"{verb} {session.token} {session.draft.revision} {argument}".strip())
+        return _action(label, f"{verb} {session.token} {session.draft.revision} {session.screen_revision} {argument}".strip())
+
+    def _show_draft(self, session: _Session, screen: _DraftScreen, *, update: bool = False) -> IncomingResponse:
+        session.screen_revision += 1
+        session.edit_return_command = None
+        if screen.kind == "view":
+            response = self._review(session, screen.index)
+            screen = _DraftScreen("view", session.review_page)
+        elif screen.kind == "edit":
+            response = self._edit_menu(session)
+        elif screen.kind == "positions":
+            response = self._positions(session, screen.index)
+        elif screen.kind == "row":
+            response = self._row(session, screen.index)
+        elif screen.kind == "last_position":
+            response = _reply("В расходе должна остаться хотя бы одна позиция.",
+                              self._button(session, "Назад", "view", str(session.review_page)))
+        else:
+            raise ValueError(f"Неизвестный экран черновика: {screen.kind}")
+        session.draft_screen = screen
+        actions = response.suggested_actions
+        session.draft_commands = frozenset(action.command for action in actions)
+        in_menu = session.address.channel == "vk"
+        if in_menu:
+            rows = [action.row for action in actions if action.row is not None]
+            help_action = replace(_MENU_HELP, row=max(rows) + 1) if rows else _MENU_HELP
+            response = replace(response, suggested_actions=(*actions, help_action))
+        return session.screen(response, update=update, actions_in_menu=in_menu)
+
+    def _edit_menu(self, session: _Session) -> IncomingResponse:
+        purchase = session.purchase
+        options = tuple(self._button(session, label, cmd) for label, cmd in (
+            ("Позиции", "positions"), ("Дата", "date"), ("Магазин", "shop"), ("Итог чека", "total"),
+        ))
+        header = receipt_header(purchase.description or "Расход", purchase.purchase_date,
+                                sum(item.amount for item in purchase.items), purchase.receipt_total, "К оплате")
+        return _reply("\n".join((*header, "", "Что исправить?")), *options,
+                      self._button(session, "Назад", "view", str(session.review_page)))
+
+    def _row(self, session: _Session, index: int) -> IncomingResponse:
+        item = session.purchase.items[index]
+        lines = [f"{index + 1}. {item.product or 'Без детализации'} — {_money(item.amount)}",
+                 *item_details(item, show_category=True)]
+        actions = tuple(self._button(session, label, cmd, str(index)) for label, cmd in (
+            ("Название", "name"), ("Сумма", "amount"), ("Категория", "category"), ("Удалить позицию", "delete"),
+        ))
+        return _reply("\n".join(lines), *actions, self._button(session, "Назад", "positions", str(index // _PAGE)))
 
     def _page_buttons(self, session, page, count, verb, *, labels=("← Ранее", "Далее →")):
         if not 0 <= page < count:
@@ -443,7 +483,8 @@ class ExpenseEntry:
 
     def _positions(self, session, page):
         pages = (len(session.purchase.items) + _PAGE - 1) // _PAGE
-        nav = self._page_buttons(session, page, pages, "positions")
+        labels = ("Ранее", "Далее") if session.address.channel == "vk" else ("← Ранее", "Далее →")
+        nav = self._page_buttons(session, page, pages, "positions", labels=labels)
         items = session.purchase.items[page * _PAGE:(page + 1) * _PAGE]
         actions = [self._button(session, f"{i + 1}. {(item.product or 'Без детализации')[:24]}", "row", str(i))
                    for i, item in enumerate(items, page * _PAGE)]
@@ -451,7 +492,7 @@ class ExpenseEntry:
         actions = [replace(action, row=i) for i, action in enumerate(actions)]
         actions.extend(replace(action, row=len(items)) for action in nav)
         actions.append(replace(self._button(session, "Добавить позицию", "insert"), row=len(items)+bool(nav)))
-        actions.append(replace(self._button(session, "Назад", "view"), row=len(items)+bool(nav)))
+        actions.append(replace(self._button(session, "Назад", "edit"), row=len(items)+bool(nav)))
         lines = ["Выбери позицию для исправления.", ""]
         lines.extend(f"{i}. {item.product or 'Без детализации'} — {_money(item.amount)}"
                      for i, item in enumerate(items, page * _PAGE + 1))
@@ -459,7 +500,7 @@ class ExpenseEntry:
             lines.extend(("", f"Страница {page + 1} из {pages}"))
         return _reply("\n".join(lines), *actions)
 
-    def _review(self, session, page=0, *, update=False):
+    def _review(self, session, page):
         purchase = session.purchase
         header = receipt_header(purchase.description or "Расход", purchase.purchase_date,
                                sum(item.amount for item in purchase.items), purchase.receipt_total, "К оплате")
@@ -468,6 +509,7 @@ class ExpenseEntry:
             title = f"{i}. {item.product or 'Без детализации'} — {_money(item.amount)}"
             rows.append((None, "\n".join(("", title, *item_details(item, show_category=True)))))
         pages = receipt_pages(header, rows)
+        page = min(page, len(pages) - 1)
         in_menu = session.address.channel == "vk"
         labels = ("Ранее", "Далее") if in_menu else ("← Ранее", "Далее →")
         nav = self._page_buttons(session, page, len(pages), "view", labels=labels)
@@ -478,8 +520,7 @@ class ExpenseEntry:
         actions = self._review_actions(session)
         if in_menu:
             actions = tuple(replace(action, row=1) for action in actions)
-            actions = (*actions, replace(HELP_SECTION_ACTION, row=2, scope=ActionScope.SCREEN))
-        return session.screen(_reply(text, *nav, *actions), update=update, actions_in_menu=in_menu)
+        return _reply(text, *nav, *actions)
 
     def _review_actions(self, session):
         return (self._button(session, "Сохранить", "save"), self._button(session, "Исправить", "edit"),
@@ -534,8 +575,8 @@ class ExpenseEntry:
                              return_command=self._picker_return_command(session), update=True)
         if operation == "back":
             session.picker = None
-            if session.purchase:
-                return self._review(session, session.review_page, update=True)
+            if picker.back is not None:
+                return self._show_draft(session, picker.back, update=True)
             self._sessions.pop(session.address)
             return _reply("Ввод расхода отменён.", expenses_action(session.access.family_id), close_screen=True)
         if operation in ("previous", "next", "return"):
@@ -568,7 +609,7 @@ class ExpenseEntry:
                                previous.revision + 1 if previous else 1, purchase, session.deadline)
         self._drafts[session.address] = session.draft
         session.request = None
-        return self._review(session, update=update_screen)
+        return self._show_draft(session, _DraftScreen("view", session.review_page), update=update_screen)
 
     def continue_input(self, context: HandlerContext, event: IncomingEvent, access: ExpenseAccess,
                        pending: PendingInput) -> PendingInputResult:
@@ -673,7 +714,7 @@ class ExpenseEntry:
     def _edit(self, session, kind, text):
         field, index = kind.split(":")
         purchase = session.purchase
-        if not text or len(text) > 256:
+        if not text or (field != "insert" and len(text) > 256):
             raise ValueError
         if field == "date":
             purchase = replace(purchase, purchase_date=datetime.strptime(text, "%d.%m.%Y").date())
@@ -685,10 +726,12 @@ class ExpenseEntry:
             items = list(purchase.items)
             if field == "insert":
                 name, amount = (part.strip() for part in text.split("|"))
-                if not name:
+                if not 0 < len(name) <= 256 or len(amount) > 256:
                     raise ValueError
-                session.picker = _CategoryPicker(ExpenseItem(None, name, _cents(amount)), len(items))
+                session.picker = _CategoryPicker(ExpenseItem(None, name, _cents(amount)), len(items),
+                                                back=session.draft_screen)
                 session.request = None
+                session.edit_return_command = None
                 return self._categories(session)
             else:
                 key = {"name": "product", "amount": "amount"}[field]

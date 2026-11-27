@@ -1283,8 +1283,9 @@ class VkFamilyShoppingTest(unittest.TestCase):
                 self.assertEqual([item["action"]["label"] for item in first_row], nav)
             if attempt == 0:
                 old_save = json.loads(self._visible_menu()["Сохранить"])["token"]
-                self._menu_press("Исправить")
-                self.assertIn("Что исправить?", self.sent_messages[cmid]["text"])
+                self._expense_menu_edit("Исправить", cmid, "Что исправить?")
+                self.assertNotIn("Отменить", self._visible_menu())
+                self._expense_menu_edit("Назад", cmid, "Страница 1 из 2")
                 self._single_reply(lambda: self._menu_press("Отменить"), "Ввод расхода отменён")
             else:
                 self._single_reply(lambda: self._press(old_save, 0), "больше недоступна")
@@ -1293,6 +1294,128 @@ class VkFamilyShoppingTest(unittest.TestCase):
             self.assertNotIn("Сохранить", self._visible_menu())
             with connect_database(self.database) as conn:
                 self.assertEqual(conn.execute("SELECT count(*) FROM family_expenses").fetchone()[0], attempt)
+
+    def test_expense_correction_keeps_parent_and_review_page(self) -> None:
+        """Исправления меняют карточку по кнопке и сохраняют страницу после текста."""
+        prefix = "Длинное название покупки " * 5
+        first, second = prefix + "один", prefix + "два"
+        items = (ExpenseItem("Продукты", first, 10000, amount_before_discount=12500),
+                 ExpenseItem("Продукты", second, 10000),
+                 *(ExpenseItem("Продукты", f"Товар {index}", 10000) for index in range(3, 8)),
+                 ExpenseItem("Продукты", None, 10000))
+        receipt = ExpensePurchase(date(2026, 11, 24), ExpenseSource.TEXT, items, "Магазин", 85000)
+        self.enterContext(patch("compadre_assistant.bootstrap.ReceiptRecognizer.recognize", return_value=receipt))
+        ready = Event()
+        deliver = self.processor.deliver_response_menu
+
+        def notify(*args, **kwargs):
+            result = deliver(*args, **kwargs)
+            if "Сохранить" in self._visible_menu():
+                ready.set()
+            return result
+
+        self.enterContext(patch.object(self.processor, "deliver_response_menu", side_effect=notify))
+        self._send("/family")
+        self._send("/family_create")
+        self._send("Дом")
+        self._menu_press("Расходы")
+        self._menu_press("Добавить расход")
+        self._send("Покупки на 850 рублей")
+        self.assertTrue(ready.wait(5))
+
+        cmid = self.last_cmid
+        self.assertIn("До скидки 125 ₽ · скидка 25 ₽", self.sent_messages[cmid]["text"])
+        self._expense_menu_edit("Далее", cmid, "8. Без детализации — 100 ₽")
+        stale_save = json.loads(self._visible_menu()["Сохранить"])["token"]
+        self._expense_menu_edit("Исправить", cmid, "Что исправить?")
+        self.assertEqual(list(self._visible_menu()), ["Позиции", "Дата", "Магазин", "Итог чека", "Назад", "Помощь"])
+        self._single_reply(lambda: self._press(stale_save, None), "больше недоступна")
+        listing = self._expense_menu_edit("Позиции", cmid, f"1. {first} — 100 ₽")
+        self.assertIn(f"2. {second} — 100 ₽", listing["message"])
+        first_button, second_button = list(self._visible_menu())[:2]
+        self.assertEqual(first_button[3:], second_button[3:])
+        self._expense_menu_edit("Далее", cmid, "Страница 2 из 2")
+        self._expense_menu_edit("8. Без детализации", cmid, "8. Без детализации — 100 ₽")
+        self._expense_menu_edit("Категория", cmid, "Выбери категорию.")
+        self._expense_menu_edit("Назад", cmid, "8. Без детализации — 100 ₽")
+        self._expense_menu_edit("Назад", cmid, "Страница 2 из 2")
+        self._expense_menu_edit("Назад", cmid, "Что исправить?")
+        self._expense_menu_edit("Назад", cmid, "Страница 2 из 2")
+
+        self._expense_menu_edit("Исправить", cmid, "Что исправить?")
+        self._expense_menu_edit("Позиции", cmid, "Страница 1 из 2")
+        self._expense_menu_edit("Далее", cmid, "Страница 2 из 2")
+        self._expense_menu_edit("8. Без детализации", cmid, "8. Без детализации")
+        self._expense_menu_edit("Название", cmid, "Введи новое название позиции")
+        reply = self._single_reply(lambda: self._send("Чай"), "8. Чай — 100 ₽")
+        self.assertIn("Страница 2 из 2", reply["message"])
+        self.assertGreater(self.last_cmid, cmid)
+
+        cmid = self.last_cmid
+        self._expense_menu_edit("Исправить", cmid, "Что исправить?")
+        self._expense_menu_edit("Позиции", cmid, "Страница 1 из 2")
+        self._expense_menu_edit(first_button, cmid, "До скидки 125 ₽ · скидка 25 ₽")
+        self._expense_menu_edit("Сумма", cmid, "Введи сумму за всю позицию")
+        self._single_reply(lambda: self._send("-1"), "Введи сумму за всю позицию")
+        self._single_reply(lambda: self._menu_press("Отмена"), "Ввод отменён", labels=["Вернуться", "Помощь"])
+        self._single_reply(lambda: self._menu_press("Вернуться"), f"1. {first} — 100 ₽")
+        cmid = self.last_cmid
+        self._expense_menu_edit("Сумма", cmid, "Введи сумму за всю позицию")
+        self._single_reply(lambda: self._send("112"), "Страница 2 из 2")
+        self._expense_menu_edit("Ранее", self.last_cmid, f"1. {first} — 112 ₽")
+        self.assertNotIn("До скидки", self.sent_messages[self.last_cmid]["text"])
+        self._expense_menu_edit("Далее", self.last_cmid, "Страница 2 из 2")
+
+        for label, prompt, value, expected in (
+            ("Дата", "Введи дату покупки", "23.11.2026", "23 ноября 2026"),
+            ("Магазин", "Введи магазин", "Пекарня", "Пекарня · 23 ноября 2026"),
+            ("Итог чека", "Введи итог к оплате", "600", "Без детализации — −212 ₽\nИтог чека — 600 ₽"),
+        ):
+            cmid = self.last_cmid
+            self._expense_menu_edit("Исправить", cmid, "Что исправить?")
+            self._expense_menu_edit(label, cmid, prompt)
+            reply = self._single_reply(lambda: self._send(value), expected)
+            self.assertIn("Страница 2 из 2", reply["message"])
+            self.assertGreater(self.last_cmid, cmid)
+
+        cmid = self.last_cmid
+        self._expense_menu_edit("Исправить", cmid, "Что исправить?")
+        self._expense_menu_edit("Позиции", cmid, "Страница 1 из 2")
+        self._expense_menu_edit("Далее", cmid, "Страница 2 из 2")
+        self._expense_menu_edit("Добавить позицию", cmid, "Хлеб | 59")
+        extra = "Я" * 256
+        self._single_reply(lambda: self._send(f"{extra} | 59"), f"{extra} — 59 ₽")
+        cmid = self.last_cmid
+        added = self._expense_menu_edit("Продукты", cmid, f"9. {extra} — 59 ₽")
+        self.assertIn("Страница 2 из 2", added["message"])
+
+        for label in ("8. Чай", "8. " + extra[:24]):
+            self._expense_menu_edit("Исправить", cmid, "Что исправить?")
+            self._expense_menu_edit("Позиции", cmid, "Страница 1 из")
+            self._expense_menu_edit("Далее", cmid, "Страница 2 из")
+            self._expense_menu_edit(label, cmid, "8. ")
+            self._expense_menu_edit("Удалить позицию", cmid, "Пекарня · 23 ноября 2026")
+        self.assertIn("7. Товар 7", self.sent_messages[cmid]["text"])
+        self.assertNotIn("Страница", self.sent_messages[cmid]["text"])
+
+    def test_expense_cannot_delete_its_only_position(self) -> None:
+        """После отказа удалить последнюю строку «Назад» открывает целый чек."""
+        self._send("/family")
+        self._send("/family_create")
+        self._send("Дом")
+        self._menu_press("Расходы")
+        self._menu_press("Добавить расход")
+        self._menu_press("Ввести пошагово")
+        self._send("Хлеб")
+        self._send("59")
+        self._menu_press("Продукты")
+        cmid = self.last_cmid
+        self._expense_menu_edit("Исправить", cmid, "Что исправить?")
+        self._expense_menu_edit("Позиции", cmid, "1. Хлеб — 59 ₽")
+        self._expense_menu_edit("1. Хлеб", cmid, "1. Хлеб — 59 ₽")
+        self._expense_menu_edit("Удалить позицию", cmid, "В расходе должна остаться хотя бы одна позиция.")
+        self.assertEqual(list(self._visible_menu()), ["Назад", "Помощь"])
+        self._expense_menu_edit("Назад", cmid, "1. Хлеб — 59 ₽")
 
     def test_long_titles_in_list_and_selection(self) -> None:
         """VK показывает сокращение в тексте и сохраняет выбор товара кнопкой."""

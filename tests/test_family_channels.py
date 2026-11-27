@@ -254,11 +254,10 @@ class FamilyChannelsTest(unittest.TestCase):
                     edit = self._choose(processor, identity, review, "Исправить")
                     positions = self._choose(processor, identity, edit, "Позиции")
                     if identity.channel == "vk":
-                        import json
-                        from compadre_assistant.presentation.vk.bot import _serialize_vk_inline_keyboard
-                        rows = json.loads(_serialize_vk_inline_keyboard(positions))["buttons"]
-                        self.assertEqual(len(rows), 6)
-                    more = self._choose(processor, identity, positions, "Далее →")
+                        from compadre_assistant.presentation.vk.bot import _vk_screen_action_rows
+                        self.assertTrue(positions.view_delivery.screen_actions_in_menu)
+                        self.assertEqual(len(_vk_screen_action_rows(positions, max_rows=10)), 7)
+                    more = self._choose(processor, identity, positions, next_label)
                     self.assertEqual(more.view_delivery.target_message_id, original_id)
                     row = self._choose(processor, identity, more, "5. Товар 4")
                     self._choose(processor, identity, row, "Сумма")
