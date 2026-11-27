@@ -25,7 +25,7 @@ from compadre_assistant.core.presentation.incoming.ports import (
     PendingConfirmation, ConfirmationQueryResult, PendingConfirmationQueryPort, CommandMenu,
     CommandMenuUpdate, CommandMenuUpdateHandler, ReplyAction,
     CapabilityHelp, CommandSuggestion, ContextualCommandQueryPort, HelpSection,
-    ReplyActionRecoveryPort, ResponseView, SectionActionsQueryPort,
+    ReplyActionRecoveryPort, ResponseView, ScreenHelpPort, SectionActionsQueryPort,
 )
 from compadre_assistant.core.presentation.incoming.pending_input import PendingInput, PendingInputStore
 from compadre_assistant.core.presentation.incoming.registry import CapabilityRegistry
@@ -950,7 +950,7 @@ class IncomingMessageDispatcher:
             or self._registry.disabled_by_command(text) is not None
         )
         if command is ChatCommand.HELP:
-            return self._contextual_help(event)
+            return self._contextual_help(event, parsed.arguments)
         identity = _incoming_identity_from_event(event)
         if command is ChatCommand.CONFIRM:
             parts = parsed.arguments.split() if parsed else []
@@ -1614,16 +1614,31 @@ class IncomingMessageDispatcher:
             self._chat_mode_repository.replace_if_revision(key, state.revision, None)
         return result.response
 
-    def _contextual_help(self, event: IncomingEvent) -> IncomingResponse:
+    def _contextual_help(self, event: IncomingEvent, arguments: str) -> IncomingResponse:
         """Собирает контекст справки, не выполняя ожидаемый ввод или подтверждение."""
         from compadre_assistant.core.presentation.incoming.help import format_contextual_help
 
+        user = self._user_identity_service.resolve(_incoming_identity_from_event(event))
         try:
-            context = self._command_context(event, include_menu=True)
+            context = self._command_context(event, known_user=user, include_menu=True)
         except Exception:
             LOGGER.exception("Could not read section actions for contextual help")
-            context = self._command_context(event)
+            context = self._command_context(event, known_user=user)
         personal, mode_id, pending, snapshot, active_help, section_actions = context
+        if user and mode_id and personal and self._profile_link_allowed(event):
+            active = personal.by_id(mode_id)
+            if isinstance(active, ScreenHelpPort):
+                mode = self._chat_mode_repository.get_state(ChatModeKey(user.id, event.channel, event.chat_id))
+                if mode.capability_id == mode_id:
+                    try:
+                        screen = active.screen_help(user, event.reply_address, mode.revision, pending, arguments)
+                    except Exception:
+                        LOGGER.exception("Could not read active screen for contextual help")
+                        screen = None
+                    if screen is not None:
+                        if screen.view and event.callback_message_id is None:
+                            return replace(screen, view=replace(screen.view, update=False))
+                        return screen
         response = format_contextual_help(
             personal, mode_id, pending, snapshot, self._confirmation_response(snapshot, show_commands=True),
             active_help=active_help, allow_link=self._profile_link_allowed(event),

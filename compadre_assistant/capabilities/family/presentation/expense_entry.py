@@ -103,23 +103,30 @@ class _Session:
     manual_name: str | None = None
     browser: ExpenseBrowser | None = None
     picker: _CategoryPicker | None = None
+    displayed: IncomingResponse | None = None
+    help_return: str | None = None
 
     @property
     def purchase(self) -> ExpensePurchase | None:
         """Возвращает покупку открытой редакции на экране проверки."""
         return self.draft.purchase if self.draft else None
 
-    def screen(self, response: IncomingResponse, *, update: bool = False, actions_in_menu: bool = False) -> IncomingResponse:
+    def screen(self, response: IncomingResponse, *, update: bool = False, actions_in_menu: bool = False,
+               help_overlay: bool = False) -> IncomingResponse:
         """Привязывает текст и кнопки к сообщению этой сессии расходов.
 
         Args:
             response: Содержимое и действия текущего шага.
             update: Обновить доставленное сообщение этой сессии.
             actions_in_menu: Показать адресные кнопки этого экрана в нижнем меню.
+            help_overlay: Оставить исходный экран для возврата из справки.
 
         Returns:
             Ответ с параметрами публикации или обновления карточки.
         """
+        if actions_in_menu and not help_overlay:
+            self.displayed = response
+            self.help_return = None
         return replace(response, view=ResponseView(
             f"family-expenses:{self.token}", update=update, cleanup_previous=True,
             action_scope=ActionScope.SCREEN, allow_multiple_messages=True,
@@ -174,6 +181,74 @@ class ExpenseEntry:
         if in_menu:
             response = replace(response, suggested_actions=(*response.suggested_actions, _MENU_HELP))
         return session.screen(response, update=update, actions_in_menu=in_menu)
+
+    def screen_help(
+        self, address: ReplyAddress, access: ExpenseAccess, mode: int,
+        pending: PendingInput | None, arguments: str,
+    ) -> IncomingResponse | None:
+        """Показывает подсказку шага VK и возвращает его исходную карточку.
+
+        Args:
+            address: Исходный чат.
+            access: Проверенное членство владельца.
+            mode: Редакция семейного режима.
+            pending: Ожидание, действующее в ядре.
+            arguments: Одноразовый адрес возврата или пустая строка.
+
+        Returns:
+            Справка, сохранённый экран либо None вне текущего шага расходов.
+        """
+        with self._lock:
+            session = self._sessions.get(address)
+            if (session is None or session.mode != mode or session.access != access
+                    or self._clock() >= session.deadline or session.displayed is None
+                    or session.request != (pending.request_id if pending else None)):
+                return None
+            if arguments:
+                if arguments != session.help_return:
+                    return None
+                return session.screen(session.displayed, update=True, actions_in_menu=True)
+            if pending and pending.input_kind == "expense:recognize":
+                hint = "Пришли фото чека или опиши покупку. Для ручного ввода выбери «Ввести пошагово»."
+            elif pending:
+                hint = pending.value_label
+            elif session.picker:
+                hint = "Выбери категорию позиции или создай новую."
+            elif session.draft_screen:
+                hint = {
+                    "view": "Проверь позиции и итог. Расход появится в отчёте после сохранения.",
+                    "edit": "Выбери, что исправить в чеке.",
+                    "positions": "Выбери позицию для исправления или добавь новую.",
+                    "row": "Выбери, что изменить в этой позиции.",
+                    "last_position": "В расходе должна остаться хотя бы одна позиция.",
+                }[session.draft_screen.kind]
+            elif session.browser:
+                hint = {
+                    "home": "Добавь расход или выбери отчёт за нужный месяц.",
+                    "chart": "На диаграмме видны доли категорий за выбранный месяц.",
+                    "period": "Выбери месяц для отчёта.",
+                    "zone": "Пояс семьи определяет дату новой покупки.",
+                    "catalog": "Выбери категорию для настройки или создай новую.",
+                    "hidden_catalog": "Выбери скрытую категорию, чтобы вернуть её в список.",
+                    "category_settings": "Здесь видны доступные действия для выбранной категории.",
+                    "groups": "Здесь видны расходы за месяц по категориям.",
+                    "products": "Здесь видны товары выбранной категории.",
+                    "search": "Здесь видны товары, подходящие под запрос за выбранный месяц.",
+                    "history": "Выбери покупку из списка, чтобы посмотреть чек.",
+                    "card": "В сохранённом чеке можно проверить позиции и итог покупки.",
+                    "saved_positions": "Выбери позицию, у которой нужно изменить категорию.",
+                    "saved_categories": "Выбери новую категорию для этой позиции.",
+                }[session.browser.stack[-1].kind]
+            else:
+                hint = "Продолжи пошаговый ввод или снова открой расходы."
+            commands = "\n\n/family_expenses — открыть расходы семьи"
+            if pending:
+                commands += "\n/cancel — отменить ввод"
+            session.help_return = "back " + uuid4().hex
+            back = ReplyAction("Назад", "/help " + session.help_return, scope=ActionScope.SCREEN)
+            # Справка заменяет видимую карточку, но адресует прежний ввод и его срок.
+            return session.screen(_reply("Расходы\n\n" + hint + commands, back),
+                                  update=True, actions_in_menu=True, help_overlay=True)
 
     def section_menu(self, address: ReplyAddress, mode: int, access: ExpenseAccess) -> tuple[ReplyAction, ...]:
         """Возвращает действия VK для актуальной сессии вне активного ожидания.

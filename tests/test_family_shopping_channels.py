@@ -912,6 +912,42 @@ class VkFamilyShoppingTest(unittest.TestCase):
         self._send("/help")
         self.assertEqual(set(json.loads(self._visible_menu()["Расходы"])), {"token"})
 
+    def test_expense_help_restores_page_and_preserves_input_until_its_deadline(self) -> None:
+        """VK возвращает исходную страницу и принимает значение из справки в прежний срок."""
+        now = datetime(2026, 11, 27, tzinfo=UTC)
+        self.processor._pending_inputs._clock = lambda: now
+        self._send("/family")
+        self._send("/family_create")
+        self._send("Дом")
+        self._menu_press("Расходы")
+        cmid = self.last_cmid
+        self._expense_menu_edit("Настроить категории", cmid, "Категории семьи")
+        page = self._expense_menu_edit("Далее", cmid, "Страница 2 из")
+        old_next = self._visible_menu()["Далее"]
+        self._expense_menu_edit("Помощь", cmid, "/family_expenses")
+        self.assertEqual(list(self._visible_menu()), ["Назад"])
+        restored = self._expense_menu_edit("Назад", cmid, "Страница 2 из")
+        self.assertEqual(restored["message"], page["message"])
+        self.assertNotEqual(self._visible_menu()["Далее"], old_next)
+        self._single_reply(lambda: self._press(json.loads(old_next)["token"], None), "больше недоступна")
+        self._expense_menu_edit("Создать категорию", cmid, "Введи название новой категории")
+        address = ReplyAddress("vk", "201")
+        pending = self.processor._pending_inputs.get(address)
+        now += timedelta(minutes=8)
+        self._single_reply(lambda: self._send("/help"), "Введи название новой категории", labels=["Назад"])
+        self._expense_menu_edit("Назад", self.last_cmid, "Введи название новой категории")
+        self.assertEqual(self.processor._pending_inputs.get(address), pending)
+        self._menu_press("Помощь")
+        self._single_reply(lambda: self._send("/help"), "/cancel", labels=["Назад"])
+        self._single_reply(lambda: self._send("Без детализации"), "используется для разницы чека",
+                           labels=["Отмена", "Помощь"])
+        self.assertEqual(self.processor._pending_inputs.get(address), pending)
+        self._menu_press("Помощь")
+        self._single_reply(lambda: self._send("Хобби"), "Хобби")
+        self.assertIsNone(self.processor._pending_inputs.get(address))
+        self._send("/help")
+        self._single_reply(lambda: self._send("/family_expenses"), "Расходы семьи")
+
     def test_expired_expense_input_retries_with_the_same_menu_callback(self) -> None:
         """Подтверждённый повтор уведомления возвращает действующую кнопку расходов."""
         now = datetime(2026, 11, 27, tzinfo=UTC)
@@ -921,6 +957,8 @@ class VkFamilyShoppingTest(unittest.TestCase):
         self._send("Дом")
         self._menu_press("Расходы")
         self._menu_press("Добавить расход")
+        self._menu_press("Помощь")
+        self.assertEqual(list(self._visible_menu()), ["Назад"])
         now += timedelta(minutes=11)
         attempts = []
 
@@ -933,6 +971,8 @@ class VkFamilyShoppingTest(unittest.TestCase):
                            "Срок ожидания ввода истёк.")
         self.assertEqual(len(attempts), 2)
         self.assertEqual(attempts[0], attempts[1])
+        self.processor.reconcile_menus(self.menu, notify_expiry=notify)
+        self.assertEqual(len(attempts), 2)
         self._single_reply(lambda: self._menu_press("Расходы"), "Расходы семьи")
 
     def test_expense_report_menu_updates_one_card_and_returns_to_family(self) -> None:

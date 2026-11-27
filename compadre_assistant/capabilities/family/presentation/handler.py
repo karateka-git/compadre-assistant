@@ -38,7 +38,7 @@ from compadre_assistant.core.presentation.incoming.menu import HELP_SECTION_ACTI
 from compadre_assistant.core.presentation.incoming.ports import (
     CANCEL_SECTION_ACTION, CapabilityCommand, CapabilityDescriptor, CapabilityHelp, CapabilityMode, CapabilityResult,
     CommandParameter, ConfirmationQueryResult,
-    ContextualCommandQueryPort, HandlerContext, HelpSection,
+    ContextualCommandQueryPort, HandlerContext, HelpSection, ScreenHelpPort,
     IncomingCapabilityPort, IncomingResponse, NotificationEntryPort, PendingConfirmationQueryPort, PendingInputContinuationPort,
     PendingInputOutcome, PendingInputResult, ReplyAction, ReplyActionRecoveryPort, ResponseView, SectionActionsQueryPort,
 )
@@ -80,7 +80,7 @@ def _family_actions(family: Family | None, *, expense_callback_revision: str | N
 
 
 class FamilyCapability(
-    IncomingCapabilityPort, NotificationEntryPort, ContextualCommandQueryPort, SectionActionsQueryPort,
+    IncomingCapabilityPort, NotificationEntryPort, ContextualCommandQueryPort, ScreenHelpPort, SectionActionsQueryPort,
     PendingInputContinuationPort, PendingConfirmationQueryPort, ReplyActionRecoveryPort,
 ):
     """Открывает семейный режим и обрабатывает команды зарегистрированного профиля."""
@@ -177,6 +177,7 @@ class FamilyCapability(
             )
         with self._open_scenarios() as (families, _, _):
             self._help_screens.pop((context.app_user.id, event.reply_address), None)
+            self._expense_entry.leave(event.reply_address)
             return CapabilityResult(self._home(families.find_for_member(context.app_user.id)))
 
     def handle(self, context: HandlerContext, event: IncomingEvent) -> CapabilityResult:
@@ -257,6 +258,20 @@ class FamilyCapability(
                     context, event.reply_address, families, family, " ".join(event.text.split()),
                 ), close_managed_views=True))
             return CapabilityResult(self._home(family))
+
+    def screen_help(
+        self, app_user: AppUser, address: ReplyAddress, mode_revision: int,
+        pending: PendingInput | None, arguments: str,
+    ) -> IncomingResponse | None:
+        """Открывает справку текущих расходов после повторной проверки членства."""
+        if address.channel != "vk":
+            return None
+        with self._open_scenarios() as (families, _, _):
+            try:
+                access = self._expense_access(families, families.find_for_member(app_user.id), app_user.id)
+            except FamilyAccessEnded:
+                return None
+        return self._expense_entry.screen_help(address, access, mode_revision, pending, arguments)
 
     def visible_mode_commands(
         self, app_user: AppUser, address: ReplyAddress, mode_revision: int,
