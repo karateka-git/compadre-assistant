@@ -65,7 +65,7 @@ class FakeVkClient:
         self.send_message(**kwargs)
         return 100 + len(self.messages)
 
-    def answer_message_event(self, *, event_id: str, user_id: int, peer_id: int) -> None:
+    def answer_message_event(self, *, event_id: str, user_id: int, peer_id: int, notice: str | None = None) -> None:
         """Запоминает подтверждение VK callback."""
         self.acks.append((event_id, user_id, peer_id))
 

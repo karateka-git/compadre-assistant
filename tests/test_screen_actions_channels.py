@@ -154,6 +154,12 @@ class ObservedVkClient(ProjectionClient):
         super().__init__()
         self.texts = {}
         self.peer_ids = {}
+        self.notices = []
+
+    def answer_message_event(self, *, event_id, user_id, peer_id, notice=None):
+        """Запоминает единственный ответ канала и текст подсказки."""
+        super().answer_message_event(event_id=event_id, user_id=user_id, peer_id=peer_id)
+        self.notices.append(notice)
 
     def send_message(self, **kwargs):
         """Запоминает текст подтверждённой публикации."""
@@ -195,6 +201,7 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
             telegram_processor, self.processor = processors
         self.logger = logging.getLogger("test.screen-actions.channels")
         self.ids = count(42)
+        self.clicks = count(1)
         self.telegram = []
         self.telegram_cleared = []
         self.menus = []
@@ -249,22 +256,26 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
             }}}, incoming_message_processor=self.processor, client=self.vk, logger=self.logger,
                 menu_update_handler=self.vk_menu)
 
-    async def press(self, channel, token, message_id, *, chat="1001", author=None):
+    async def press(self, channel, token, message_id, *, chat="1001", author=None, event_id=None):
         """Передаёт callback с независимыми адресом и ID исходного сообщения."""
         author = author or chat
+        event_id = event_id or str(next(self.clicks))
         if channel == "telegram":
             callback = SimpleNamespace(
-                id="click", data=token, from_user=SimpleNamespace(id=int(author)),
+                id=event_id, data=token, from_user=SimpleNamespace(id=int(author)),
                 message=SimpleNamespace(chat=SimpleNamespace(id=int(chat)), message_id=message_id),
                 bot=self.bot, answer=AsyncMock(),
             )
             await self.router.callback_handler(callback)
+            return [call.kwargs.get("text") for call in callback.answer.await_args_list]
         else:
+            before = len(self.vk.notices)
             _handle_update({"type": "message_event", "object": {
-                "peer_id": int(chat), "user_id": int(author), "event_id": "click",
+                "peer_id": int(chat), "user_id": int(author), "event_id": event_id,
                 "conversation_message_id": message_id, "payload": {"token": token},
             }}, incoming_message_processor=self.processor, client=self.vk, logger=self.logger,
                 menu_update_handler=self.vk_menu)
+            return self.vk.notices[before:]
 
     def last(self, channel):
         """Возвращает последний текст, inline-кнопки и ID для сравнения каналов."""
@@ -1293,7 +1304,14 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 size = self.owner.pages[-1][2]
                 self.assertEqual(size, 6 if channel == "telegram" else 4)
                 self.assertEqual(len(actions), size + (3 if channel == "telegram" else 2))
-                await self.press(channel, dict(actions)["Дальше"], message_id)
+                next_token = dict(actions)["Дальше"]
+                self.assertEqual(await self.press(channel, next_token, message_id, event_id="next"), [None])
+                history = len(self.telegram) if channel == "telegram" else len(self.vk.events)
+                self.assertEqual(await self.press(channel, next_token, message_id, event_id="next"), [])
+                self.assertEqual(await self.press(channel, next_token, message_id, event_id="next-again"),
+                                 ["Действие уже выбрано"])
+                self.assertEqual(await self.press(channel, next_token, message_id, event_id="next-again"), [])
+                self.assertEqual(len(self.telegram) if channel == "telegram" else len(self.vk.events), history)
                 text, actions, message_id = self.last(channel)
                 first_label, first_token = actions[0]
                 self.assertEqual(first_label, f"{size + 1}. Объект {size + 1}")
@@ -1303,12 +1321,17 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("/objects", self.last(channel)[0])
                 self.assertEqual(self.owner.pages, pages_before_help)
                 before = len(self.owner.selected)
-                await self.press(channel, first_token, message_id, chat="1002")
+                self.assertEqual(await self.press(channel, first_token, message_id, chat="1002"), [None])
                 self.assertEqual(len(self.owner.selected), before)
                 await self.press(channel, first_token, message_id)
                 self.assertEqual(self.owner.selected[-1][1], f"id-{size + 1}")
-                await self.press(channel, first_token, message_id)
+                chosen = self.last(channel)
+                history = len(self.telegram) if channel == "telegram" else len(self.vk.events)
+                self.assertEqual(await self.press(channel, actions[1][1], message_id), ["Действие уже выбрано"])
                 self.assertEqual(len(self.owner.selected), before + 1)
+                self.assertEqual(self.last(channel), chosen)
+                self.assertEqual(len(self.telegram) if channel == "telegram" else len(self.vk.events), history)
+                self.assertEqual(await self.press(channel, first_token, message_id, chat="1002"), [None])
                 self.assertIn("больше недоступна", self.last(channel)[0])
 
     async def test_manual_number_without_buttons_uses_delivered_snapshot_and_rejects_shift(self):
@@ -1332,6 +1355,34 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(self.owner.selected), count_before)
                 self.assertIn("Список изменился", self.last(channel)[0])
 
+    async def test_plain_inline_card_rejects_a_second_choice_without_a_message(self):
+        """У обычной карточки обе кнопки делят один допуск к выбору."""
+        class PlainCardCapability(NeutralScreenCapability):
+            def handle(self, context, event):
+                """Возвращает две обычные кнопки без управляемого представления."""
+                if event.text == "/note":
+                    return CapabilityResult(IncomingResponse(
+                        text_content("Выбери объект."),
+                        suggested_actions=(ReplyAction("Первый", "/pick id-1"), ReplyAction("Второй", "/pick id-2")),
+                    ))
+                return super().handle(context, event)
+
+        for channel in ("telegram", "vk"):
+            with self.subTest(channel=channel):
+                owner = PlainCardCapability()
+                self.open_channels({}, capabilities=(owner,))
+                await self.send(channel, "/screens")
+                await self.send(channel, "/note")
+                first, message_id = self.inline_action(channel, "Первый")
+                second, _ = self.inline_action(channel, "Второй")
+                self.assertEqual(await self.press(channel, first, message_id), [None])
+                history = len(self.telegram) if channel == "telegram" else len(self.vk.events)
+                self.assertEqual(await self.press(channel, second, message_id), ["Действие уже выбрано"])
+                self.assertEqual(len(self.telegram) if channel == "telegram" else len(self.vk.events), history)
+                self.assertEqual(await self.press(channel, second, message_id + 1), [None])
+                self.assertIn("больше недоступна", self.last(channel)[0])
+                self.assertEqual(owner.selected, [(ReplyAddress(channel, "1001"), "id-1")])
+
     async def test_leaving_and_reentering_mode_invalidates_old_choice_in_both_channels(self):
         """Даже тот же режим после повторного входа имеет новую ревизию."""
         for channel in ("telegram", "vk"):
@@ -1343,9 +1394,10 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 await self.send(channel, "/exit")
                 await self.send(channel, "/screens")
                 before = len(self.owner.selected)
-                await self.press(channel, token, message_id)
+                history = self.last(channel)
+                self.assertEqual(await self.press(channel, token, message_id), ["Это меню уже устарело"])
                 self.assertEqual(len(self.owner.selected), before)
-                self.assertIn("больше недоступна", self.last(channel)[0])
+                self.assertEqual(self.last(channel), history)
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 import logging
 from html import escape
+from itertools import count
 import json
 import re
 import threading
@@ -48,6 +49,7 @@ class AiChannelsTest(unittest.TestCase):
     """Проверяет маршрутизацию, регистрацию и сохранение состояния обоих каналов."""
 
     def setUp(self) -> None:
+        self.clicks = count(1)
         """Создаёт отдельную временную БД и независимый профиль ИИ."""
         directory = TemporaryDirectory(prefix="ai-channels-")
         self.addCleanup(directory.cleanup)
@@ -621,6 +623,7 @@ class AiChannelsTest(unittest.TestCase):
 
     def press_action(self, channel, processor, keyboard, label, chat_id=7, *, message_id=1):
         """Передаёт нажатие кнопки оригинальному callback handler канала."""
+        event_id = str(next(self.clicks))
         if channel == "telegram":
             aiogram = FakeAiogram()
             _register_handlers(aiogram.dispatcher, aiogram, incoming_message_processor=processor, logger=self.logger)
@@ -633,7 +636,7 @@ class AiChannelsTest(unittest.TestCase):
                 pass
             message.edit_message_reply_markup = edit
             callback = SimpleNamespace(
-                answer=acknowledge, id="action-callback", data=button.callback_data,
+                answer=acknowledge, id=event_id, data=button.callback_data,
                 from_user=SimpleNamespace(id=7), bot=message,
                 message=SimpleNamespace(chat=SimpleNamespace(id=chat_id), message_id=message_id, photo=[object()]),
             )
@@ -644,7 +647,7 @@ class AiChannelsTest(unittest.TestCase):
         button = next(button["action"] for row in json.loads(keyboard)["buttons"] for button in row
                       if button["action"]["label"] == label)
         _handle_update({"type": "message_event", "object": {
-            "peer_id": chat_id, "user_id": 7, "event_id": "action-callback", "conversation_message_id": message_id,
+            "peer_id": chat_id, "user_id": 7, "event_id": event_id, "conversation_message_id": message_id,
             "payload": button["payload"], "attachments": [{"type": "photo", "photo": {}}],
         }}, incoming_message_processor=processor, client=client, logger=self.logger)
         return client.messages[-1][1]

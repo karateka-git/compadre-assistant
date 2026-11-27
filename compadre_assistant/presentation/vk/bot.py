@@ -534,17 +534,21 @@ class VkApiClient:
             else:
                 self._managed_without_inline.pop(key, None)
 
-    def answer_message_event(self, *, event_id: str, user_id: int, peer_id: int) -> None:
-        """Подтверждает нажатие callback-кнопки до обработки действия.
+    def answer_message_event(self, *, event_id: str, user_id: int, peer_id: int, notice: str | None = None) -> None:
+        """Подтверждает нажатие callback-кнопки и при необходимости показывает подсказку.
 
         Args:
             event_id: ID фактического события VK.
             user_id: ID пользователя, присланный VK.
             peer_id: ID исходного диалога.
+            notice: Текст всплывающей подсказки для автора нажатия.
         """
-        self._api_call("messages.sendMessageEventAnswer", {
+        params = {
             "event_id": event_id, "user_id": str(user_id), "peer_id": str(peer_id),
-        })
+        }
+        if notice is not None:
+            params["event_data"] = json.dumps({"type": "show_snackbar", "text": notice}, ensure_ascii=False)
+        self._api_call("messages.sendMessageEventAnswer", params)
 
     def clear_inline_keyboard(
         self, *, peer_id: int, conversation_message_id: int, managed: bool = False,
@@ -754,10 +758,21 @@ def _handle_message_event(
             or not isinstance(user_id, int) or isinstance(user_id, bool)
             or not isinstance(event_id, str) or not event_id):
         return
-    try:
-        client.answer_message_event(event_id=event_id, user_id=user_id, peer_id=peer_id)
-    except VkBotError as error:
-        logger.warning("VK message event ack failed: %s", error)
+    acknowledged = False
+
+    def acknowledge(notice: str | None = None) -> None:
+        nonlocal acknowledged
+        if acknowledged:
+            return
+        acknowledged = True
+        try:
+            if notice is None:
+                client.answer_message_event(event_id=event_id, user_id=user_id, peer_id=peer_id)
+            else:
+                client.answer_message_event(event_id=event_id, user_id=user_id, peer_id=peer_id, notice=notice)
+        except VkBotError as error:
+            logger.warning("VK message event ack failed: %s", error)
+
     payload = data.get("payload")
     # VK Long Poll может уже разобрать JSON payload в объект, хотя схема
     # описывает строку. Обе формы проходят одинаковую строгую проверку ниже.
@@ -765,19 +780,18 @@ def _handle_message_event(
         try:
             parsed = json.loads(payload)
         except (ValueError, TypeError):
-            return
+            parsed = None
     else:
         parsed = payload
-    if not isinstance(parsed, dict) or set(parsed) != {"token"}:
-        return
-    token = parsed["token"]
-    if not isinstance(token, str) or not token:
-        return
-    select_action = getattr(incoming_message_processor, "select_action", None)
-    if not callable(select_action):
-        return
+    token = parsed["token"] if isinstance(parsed, dict) and set(parsed) == {"token"} else None
+    select_action = getattr(incoming_message_processor, "select_callback", None)
+    has_callback_support = callable(select_action)
+    if not has_callback_support:
+        select_action = getattr(incoming_message_processor, "select_action", None)
     cmid = data.get("conversation_message_id")
-    if cmid is not None and (type(cmid) is not int or cmid < 0):
+    if (not isinstance(token, str) or not token or not callable(select_action)
+            or (cmid is not None and (type(cmid) is not int or cmid < 0))):
+        acknowledge()
         return
     # Нулевой cmid у нижней кнопки не адресует сообщение. Ядро проверяет токен меню.
     source_id = str(cmid) if cmid else None
@@ -788,12 +802,20 @@ def _handle_message_event(
     )
     deliver_menu = _response_menu_delivery(incoming_message_processor, menu_update_handler)
     completion_handler = _create_vk_completion_handler(client, logger=logger, origin=event, deliver_menu=deliver_menu)
+    if has_callback_support:
+        select_action = partial(select_action, acknowledge=acknowledge)
+    else:
+        acknowledge()
     if menu_update_handler is None:
         result = select_action(event, token, completion_handler)
     elif deliver_menu is None:
         result = select_action(event, token, completion_handler, menu_update_handler)
     else:
         result = select_action(event, token, completion_handler, menu_update_handler, defer_origin_menu=True)
+    if result.callback_outcome is not None:
+        if (notice := result.callback_outcome.notice) is not None:
+            acknowledge(notice)
+        return
     if result.error is not None:
         logger.error("VK action selection failed: %s", result.error)
     managed_target = result.view_delivery.target_message_id if result.view_delivery is not None else None

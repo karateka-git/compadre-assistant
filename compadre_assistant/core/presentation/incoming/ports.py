@@ -264,6 +264,23 @@ class ResponseViewDelivery:
     screen_actions_in_menu: bool = False
 
 
+class CallbackOutcome(StrEnum):
+    """Описывает результат нажатия, который не записывается в историю чата."""
+
+    ALREADY_SELECTED = "already_selected"  # Экран уже принял действие автора.
+    STALE_MENU = "stale_menu"  # Доставленная автору редакция меню потеряла силу.
+    DUPLICATE_EVENT = "duplicate_event"  # Канал повторно доставил то же нажатие.
+
+    @property
+    def notice(self) -> str | None:
+        """Возвращает общий текст всплывающей подсказки, если она нужна."""
+        return {
+            self.ALREADY_SELECTED: "Действие уже выбрано",
+            self.STALE_MENU: "Это меню уже устарело",
+            self.DUPLICATE_EVENT: None,
+        }[self]
+
+
 @dataclass(frozen=True, slots=True)
 class IncomingResponse:
     """Передаёт содержимое и явно выбранные владельцем действия ответа.
@@ -290,6 +307,12 @@ class IncomingResponse:
     retire_views_after_delivery: Callable[[], tuple[str, ...]] | None = field(default=None, repr=False, compare=False)
     # Канал доставляет PNG, сохраняя содержательный текст и действия ответа.
     png_image: bytes | None = field(default=None, repr=False)
+    callback_outcome: CallbackOutcome | None = None
+
+    @classmethod
+    def for_callback(cls, outcome: CallbackOutcome) -> IncomingResponse:
+        """Создаёт результат для подтверждения нажатия без сообщения в чат."""
+        return cls(MessageContent(()), preserve_source_actions=True, callback_outcome=outcome)
 
     def image_unavailable(self) -> IncomingResponse:
         """Возвращает текст и исходные действия при сбое доставки изображения."""

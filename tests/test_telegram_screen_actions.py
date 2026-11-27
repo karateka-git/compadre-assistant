@@ -100,6 +100,7 @@ class TelegramScreenDeliveryTest(unittest.IsolatedAsyncioTestCase):
         self.event = IncomingEvent("telegram", "1001", "request", "/selected", "1001")
         self.processor(self.event)
         self.ids = count(42)
+        self.clicks = count(1)
         self.bot = SimpleNamespace(
             send_message=AsyncMock(side_effect=lambda **_: SimpleNamespace(message_id=next(self.ids))),
             edit_message_text=AsyncMock(side_effect=lambda **kwargs: SimpleNamespace(message_id=kwargs["message_id"])),
@@ -128,7 +129,7 @@ class TelegramScreenDeliveryTest(unittest.IsolatedAsyncioTestCase):
     async def press(self, token, message_id=42):
         """Передаёт callback реальному обработчику адаптера."""
         callback = SimpleNamespace(
-            id="callback", from_user=self.author, bot=self.bot, data=token, answer=AsyncMock(),
+            id=str(next(self.clicks)), from_user=self.author, bot=self.bot, data=token, answer=AsyncMock(),
             message=SimpleNamespace(chat=self.chat, message_id=message_id),
         )
         await self.router.callback_handler(callback)

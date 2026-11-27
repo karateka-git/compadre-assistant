@@ -8,6 +8,7 @@ import time
 from collections.abc import Awaitable, Callable
 from concurrent.futures import Future, InvalidStateError
 from concurrent.futures import TimeoutError as FutureTimeoutError
+from functools import partial
 from io import BytesIO
 from typing import Any
 from urllib.parse import urlsplit
@@ -370,10 +371,20 @@ def _register_handlers(
     @router.callback_query()
     async def handle_action(callback: Any) -> None:
         """Подтверждает нажатие и передаёт непрозрачный token общему маршруту."""
-        try:
-            await callback.answer()
-        except Exception:
-            logger.exception("Telegram callback acknowledgement failed")
+        acknowledged = False
+
+        async def acknowledge(notice: str | None = None) -> None:
+            nonlocal acknowledged
+            if acknowledged:
+                return
+            acknowledged = True
+            try:
+                if notice is None:
+                    await callback.answer()
+                else:
+                    await callback.answer(text=notice)
+            except Exception:
+                logger.exception("Telegram callback acknowledgement failed")
 
         source = getattr(callback, "message", None)
         chat = getattr(source, "chat", None)
@@ -383,6 +394,7 @@ def _register_handlers(
         if (chat is None or getattr(chat, "id", None) is None
                 or author is None or getattr(author, "id", None) is None
                 or callback_id is None or not str(callback_id)):
+            await acknowledge()
             logger.warning("Telegram callback missing chat, author or callback ID")
             return
 
@@ -399,12 +411,29 @@ def _register_handlers(
             action_layout=TELEGRAM_ACTION_LAYOUT if TELEGRAM_INLINE_ACTIONS_ENABLED else ActionLayoutLimits(),
         )
         target = _TelegramReplyTarget(callback.bot, event.chat_id)
+        loop = asyncio.get_running_loop()
         completion_handler = _create_telegram_completion_handler(
-            callback, loop=asyncio.get_running_loop(), logger=logger,
+            callback, loop=loop, logger=logger,
         )
         token = callback.data if isinstance(getattr(callback, "data", None), str) else ""
-        select_action = incoming_message_processor.select_action
+        select_action = getattr(incoming_message_processor, "select_callback", None)
+        if callable(select_action):
+            def acknowledge_from_worker() -> None:
+                future = asyncio.run_coroutine_threadsafe(acknowledge(), loop)
+                try:
+                    future.result(timeout=15)
+                except FutureTimeoutError:
+                    logger.warning("Telegram callback acknowledgement timed out")
+
+            select_action = partial(select_action, acknowledge=acknowledge_from_worker)
+        else:
+            await acknowledge()
+            select_action = incoming_message_processor.select_action
         result = await _process_telegram_update(select_action, (event, token, completion_handler), menu_update_handler)
+        if result.callback_outcome is not None:
+            if (notice := result.callback_outcome.notice) is not None:
+                await acknowledge(notice)
+            return
         if result.error is not None:
             logger.error("Telegram callback processing failed: %s", result.error)
         managed_target = result.view_delivery.target_message_id if result.view_delivery is not None else None

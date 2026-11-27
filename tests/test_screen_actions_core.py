@@ -144,7 +144,8 @@ class ScreenActionsCoreTest(unittest.TestCase):
         self.assertTrue(choice.view_delivery.start())
         choice.view_delivery.finish("42")
         self.processor(replace(self.event, text="/cancel"))
-        self.assertIn("недоступна", response_text(self.processor.select_action(press, button.token)))
+        self.assertEqual(self.processor.select_action(press, button.token).callback_outcome.notice,
+                         "Это меню уже устарело")
         self.processor(replace(self.event, text="/disable"))
         self.assertIn("выключена", response_text(self.processor(replace(self.event, text="selected"))))
 
@@ -182,7 +183,8 @@ class ScreenActionsCoreTest(unittest.TestCase):
         bound.view_delivery.finish("42")
         self.processor.select_action(event, button.token)
         self.assertEqual(self.owner.calls[-1][1].text, "/choose stable-id")
-        self.assertIn("больше недоступна", response_text(self.processor.select_action(event, button.token)))
+        self.assertEqual(self.processor.select_action(event, button.token).callback_outcome.notice,
+                         "Действие уже выбрано")
 
     def test_url_is_only_exposed_as_validated_bound_action(self):
         """Ссылка не регистрирует команду и отсутствует при отказе привязки."""

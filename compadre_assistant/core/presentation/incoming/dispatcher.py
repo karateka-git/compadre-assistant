@@ -18,7 +18,7 @@ from compadre_assistant.core.presentation.incoming.menu import (
     main_actions,
 )
 from compadre_assistant.core.presentation.incoming.ports import (
-    CANCEL_SECTION_ACTION, CancellableAction, ConfirmationAction, BackgroundReply,
+    CANCEL_SECTION_ACTION, CallbackOutcome, CancellableAction, ConfirmationAction, BackgroundReply,
     CapabilityDescriptor, CapabilityMode, ChannelCompletionHandler,
     HandlerContext, IncomingResponse, ReplyDeliveryPort, IncomingCapabilityPort, NotificationEntryPort,
     PendingInputContinuationPort, PendingInputOutcome, PendingInputResult,
@@ -400,7 +400,9 @@ class IncomingMessageDispatcher:
 
     def select_action(self, event: IncomingEvent, token: str, store: ResponseActionStore,
                       completion_handler: ChannelCompletionHandler | None = None,
-                      menu_update_handler: CommandMenuUpdateHandler | None = None) -> IncomingResponse:
+                      menu_update_handler: CommandMenuUpdateHandler | None = None, *,
+                      acknowledge: Callable[[], None] | None = None,
+                      ) -> IncomingResponse:
         """Принимает одноразовый выбор и повторяет проверки перед обычным входом.
 
         Args:
@@ -409,26 +411,33 @@ class IncomingMessageDispatcher:
             store: Общий процессный реестр; после перезапуска старые ID не действуют.
             completion_handler: Обычная доставка последующего ответа.
             menu_update_handler: Обычная доставка изменений меню.
+            acknowledge: Подтверждает обычное нажатие до выполнения команды.
 
         Returns:
-            Ответ обычного маршрута либо одинаковый безопасный отказ для всех
-            отсутствующих, чужих, устаревших и уже использованных действий.
+            Обычный ответ, результат для подсказки владельцу или безопасный отказ.
         """
         def rejected() -> IncomingResponse:
             return self._rejected_action(event, store.managed_action_owner(event, token))
 
         managed_source = store.protects_keyboard(event, token)
-        context = None
-        if managed_source:
+        with self._pending_inputs.lock(event.reply_address):
+            context = None
             try:
                 context = self.action_context(event)
             except Exception:
-                LOGGER.exception("Could not validate selected managed response action")
-                return rejected()
-        with self._pending_inputs.lock(event.reply_address):
+                pass  # Непроверенный автор не узнаёт историю нажатого токена.
             busy = self._busy_response(event, allow_cancel=False)
             entry = store.claim(event, token, context=context, allowed_commands=_BUSY_COMMANDS if busy else None)
-            if entry is not None and entry.command == "/cancel" and entry.confirmation is None:
+        if isinstance(entry, CallbackOutcome):
+            return IncomingResponse.for_callback(entry)
+        if acknowledge is not None:
+            acknowledge()
+        if entry is None:
+            if busy is not None:
+                return replace(busy, preserve_source_actions=True)
+            return rejected()
+        if entry.command == "/cancel" and entry.confirmation is None:
+            with self._pending_inputs.lock(event.reply_address):
                 try:
                     valid = self.action_context(event) == entry.context
                 except Exception:
@@ -440,10 +449,6 @@ class IncomingMessageDispatcher:
                 reply = self.execute(replace(event, text=entry.command, images=()), completion_handler,
                                      menu_update_handler)
                 return replace(reply, preserve_source_actions=True) if managed_source else reply
-            if entry is None and busy is not None:
-                return replace(busy, preserve_source_actions=True)
-        if entry is None:
-            return rejected()
         try:
             if self.action_context(event) != entry.context:
                 return rejected()

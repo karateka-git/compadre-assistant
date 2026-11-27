@@ -32,6 +32,7 @@ from compadre_assistant.core.domain.capability_preferences import CapabilityDefa
 from compadre_assistant.core.presentation.notifications import NotificationRetry, NotificationSend, NotificationSource, NotificationTarget
 from compadre_assistant.core.presentation.incoming.events import IncomingEvent, ReplyAddress
 from compadre_assistant.core.presentation.incoming.ports import (
+    CallbackOutcome,
     ChannelCompletionHandler,
     CommandMenuUpdate,
     CommandMenuUpdateHandler,
@@ -520,10 +521,18 @@ class ChannelMessageProcessor:
                 return None
             # Принимаем только один переход из подтверждённой публикации.
             del self._published_menus[address]
+            self._response_actions.remember_menu(
+                address, published.callback_context, tuple(value for _, value in published.update.callback_tokens),
+                selected=True,
+            )
             return published.callback_context, matches[0]
 
     def _record_menu_delivery(self, snapshot: _MenuSnapshot) -> None:
         address = snapshot.update.address
+        if snapshot.callback_context is not None:
+            self._response_actions.remember_menu(
+                address, snapshot.callback_context, tuple(token for _, token in snapshot.update.callback_tokens),
+            )
         self._screen_menu_snapshots.pop(address, None)
         if snapshot.complete:
             self._acknowledge_menu(snapshot)
@@ -681,31 +690,56 @@ class ChannelMessageProcessor:
                       completion_handler: ChannelCompletionHandler | None = None,
                       menu_update_handler: CommandMenuUpdateHandler | None = None, *,
                       defer_origin_menu: bool = False) -> IncomingResponse:
-        """Передаёт callback адаптера общему безопасному маршруту выбора.
+        """Выбирает адресное действие по серверному токену.
 
         Args:
-            event: Проверенные адаптером канал, чат, явный автор и ID callback.
-                Текст игнорируется; при отсутствии текста можно передать token.
+            event: Канал, чат, явный автор и ID исходного сообщения. Текст игнорируется.
             token: Только непрозрачный token из response.bound_actions.
             completion_handler: Доставка фоновых ответов с тем же контрактом.
             menu_update_handler: Публикация изменившегося меню.
             defer_origin_menu: Сверить меню текущего адреса при доставке ответа.
 
         Returns:
-            Обычный ответ с новыми действиями либо безопасный отказ.
+            Обычный ответ, результат для всплывающей подсказки или безопасный отказ.
         """
         return self._process(event, completion_handler, menu_update_handler,
                              token=token if isinstance(token, str) else "",
                              defer_origin_menu=defer_origin_menu)
 
+    def select_callback(self, event: IncomingEvent, token: str,
+                        completion_handler: ChannelCompletionHandler | None = None,
+                        menu_update_handler: CommandMenuUpdateHandler | None = None, *,
+                        defer_origin_menu: bool = False,
+                        acknowledge: Callable[[], None]) -> IncomingResponse:
+        """Принимает нажатие с уникальным ID события и выбирает адресное действие.
+
+        Args:
+            event: Проверенные канал, чат, автор и уникальный ID события канала.
+            token: Непрозрачный токен адресной кнопки.
+            completion_handler: Доставка фоновых ответов.
+            menu_update_handler: Доставка изменившегося меню.
+            defer_origin_menu: Сверить меню при доставке ответа в исходный чат.
+            acknowledge: Подтверждает обычное нажатие до выполнения команды.
+
+        Returns:
+            Ответ выбора, подсказка для нажатия либо признак повторной доставки.
+        """
+        if not self._response_actions.accept_callback_event(event):
+            return IncomingResponse.for_callback(CallbackOutcome.DUPLICATE_EVENT)
+        return self._process(event, completion_handler, menu_update_handler,
+                             token=token if isinstance(token, str) else "",
+                             defer_origin_menu=defer_origin_menu, acknowledge=acknowledge)
+
     def _process(self, incoming_message: IncomingEvent,
                  completion_handler: ChannelCompletionHandler | None,
                  menu_update_handler: CommandMenuUpdateHandler | None,
-                 *, token: str | None = None, defer_origin_menu: bool = False) -> IncomingResponse:
+                 *, token: str | None = None, defer_origin_menu: bool = False,
+                 acknowledge: Callable[[], None] | None = None) -> IncomingResponse:
         action_store = self._response_actions
         generation = action_store.event_generation()
         menu_choice = None
-        if token is not None and token.startswith(_MENU_TOKEN_PREFIX):
+        section_callback = token is not None and token.startswith(_MENU_TOKEN_PREFIX)
+        if section_callback:
             try:
                 menu_choice = self._claim_menu_callback(incoming_message, token)
             except Exception:
@@ -778,12 +812,16 @@ class ChannelMessageProcessor:
             if token is None:
                 response = dispatcher.execute(incoming_message, completion, menu_handler)
             elif menu_choice is not None and menu_choice[0] == original_context:
+                if acknowledge is not None:
+                    acknowledge()
                 command_event = replace(incoming_message, text=menu_choice[1], images=(),
                                         menu_choice=False, menu_revision=None)
                 response = dispatcher.execute(command_event, completion, menu_handler)
                 response = replace(response, preserve_source_actions=True)
             elif token.startswith("notice.") and original_context is not None and (
                     destination := dispatcher.notification_destination(incoming_message, token)) is not None:
+                if acknowledge is not None:
+                    acknowledge()
                 capability_id, entry_command, section_command = destination
                 # Переход вызывает те же вход и команду раздела, что и ручная навигация.
                 response = dispatcher.execute(replace(incoming_message, text=entry_command), completion, menu_handler)
@@ -794,9 +832,13 @@ class ChannelMessageProcessor:
                     original_context = entered
                     response = dispatcher.execute(replace(incoming_message, text=section_command), completion, menu_handler)
             else:
+                if section_callback and (outcome := action_store.menu_outcome(incoming_message, token, original_context)):
+                    return IncomingResponse.for_callback(outcome)
                 response = dispatcher.select_action(
-                    incoming_message, token, action_store, completion, menu_handler,
+                    incoming_message, token, action_store, completion, menu_handler, acknowledge=acknowledge,
                 )
+                if response.callback_outcome is not None:
+                    return response
             if response.after_delivery is not None and original_context is not None:
                 # Принятый фоновый ввод уже погашен, когда итог готов к доставке.
                 completion_context = replace(original_context, pending_request_id=None)
