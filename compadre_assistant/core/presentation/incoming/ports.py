@@ -72,10 +72,15 @@ class CommandMenu:
 
 @dataclass(frozen=True, slots=True)
 class CommandMenuUpdate:
-    """Связывает новое меню с адресом чата для адаптера канала."""
+    """Связывает меню и его callback-токены с адресом чата для адаптера.
+
+    callback_tokens содержит пары из подписи действия и непрозрачного
+    токена именно этой публикации меню. Сопоставление хранится на сервере.
+    """
 
     address: ReplyAddress
     menu: CommandMenu
+    callback_tokens: tuple[tuple[str, str], ...] = ()
 
 
 # False означает, что канал оставил меню без публикации.
@@ -91,6 +96,8 @@ class ReplyAction:
     только доступные действия; адаптер выбирает место показа по scope.
     Адресные подтверждения остаются ConfirmationAction с проверкой ожидания.
     purpose и destination описывают смысл, но не заменяют предметную проверку.
+    callback_in_menu просит доставить действие раздела через токен, если
+    канал проецирует нижнее меню.
     """
 
     label: str
@@ -101,6 +108,7 @@ class ReplyAction:
     destination: ScreenDestination | None = None
     url: str | None = None
     menu_revision: str | None = None  # Привязка нижней кнопки к показанной редакции данных.
+    callback_in_menu: bool = False
 
     def __post_init__(self) -> None:
         """Проверяет единственность цели и явный контекст нового перехода.
@@ -121,6 +129,8 @@ class ReplyAction:
             raise ValueError("screen destination is only valid for navigation")
         if self.purpose == ActionPurpose.SELECTION and self.scope != ActionScope.SCREEN:
             raise ValueError("an addressed selection must belong to its screen")
+        if self.callback_in_menu and (self.scope != ActionScope.SECTION or self.url is not None):
+            raise ValueError("a menu callback must be a command action of its section")
 
 
 # Закрывает ожидание, когда доступна только отмена ввода.

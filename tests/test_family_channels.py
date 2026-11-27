@@ -666,7 +666,7 @@ class FamilyChannelsTest(unittest.TestCase):
                     old_button = next(a for a in updated.bound_actions if a.label == "Сохранить")
                     menu = self._send(processor, identity, "Другое сообщение")
                     if identity.channel == "vk":
-                        home = processor(replace(self._event(identity, "Расходы"), menu_choice=True))
+                        home = self._send(processor, identity, "/family_expenses")
                         self.assertTrue(home.view_delivery.screen_actions_in_menu)
                         rows = _vk_screen_action_rows(home, max_rows=10)
                         labels = [button["action"]["label"] for button in rows[0]]

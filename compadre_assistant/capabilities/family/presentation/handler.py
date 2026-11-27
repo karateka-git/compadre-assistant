@@ -56,7 +56,7 @@ _EXIT_ACTION = ReplyAction(
 )
 
 
-def _family_actions(family: Family | None) -> tuple[ReplyAction, ...]:
+def _family_actions(family: Family | None, *, expense_callback_revision: str | None = None) -> tuple[ReplyAction, ...]:
     if family is None:
         return (
             ReplyAction("Создать семью", _CREATE, scope=ActionScope.SECTION),
@@ -70,7 +70,8 @@ def _family_actions(family: Family | None) -> tuple[ReplyAction, ...]:
 
     return (
         entry("Покупки", SHOPPING_COMMAND, ScreenDestination("shopping-list", 1)),
-        expenses_action(family.id),
+        replace(expenses_action(family.id), callback_in_menu=expense_callback_revision is not None,
+                menu_revision=expense_callback_revision),
         entry("Участники", MEMBERS_COMMAND, ScreenDestination("family-members", 1)),
         entry("Пригласить", _INVITE, ScreenDestination("family-invite")),
         ReplyAction("Помощь", "/help", scope=ActionScope.SECTION),
@@ -311,12 +312,13 @@ class FamilyCapability(
                              if member.app_user_id == app_user_id)
             except FamilyAccessEnded:
                 return _family_actions(None)
+            callback_revision = actor.joined_at.isoformat() if address.channel == "vk" else None
             if section is None:
                 expenses = self._expense_entry.section_menu(address, mode_revision,
                                                             ExpenseAccess(family.id, app_user_id, actor.joined_at))
-                return expenses or _family_actions(family)
+                return expenses or _family_actions(family, expense_callback_revision=callback_revision)
             if not section.matches(family.id, actor.joined_at):
-                return _family_actions(family)
+                return _family_actions(family, expense_callback_revision=callback_revision)
         return shopping_section_actions(section, from_selection=section.selection_shown.is_set())
 
     def reply_action_recovery(

@@ -806,6 +806,7 @@ def _menu_delivery_for_event(
 def _serialize_vk_command_menu(update: CommandMenuUpdate) -> str:
     """Строит нижнюю клавиатуру из проверенных действий текущего раздела."""
     items = update.menu.section_actions or ()
+    callbacks = dict(update.callback_tokens)
     if len(items) > 50:
         raise ValueError("VK keyboard supports at most 50 buttons")
     # Сохраняем два столбца, пока это укладывается в предел 10 рядов VK.
@@ -825,6 +826,8 @@ def _serialize_vk_command_menu(update: CommandMenuUpdate) -> str:
             labels.add(label)
             if item.url is not None:
                 row.append({"action": _vk_link_action(label, item.url)})
+            elif item.callback_in_menu:
+                row.append(_vk_callback_button(label, callbacks.get(label, "")))
             else:
                 payload = {"menu": True}
                 if item.menu_revision is not None:
@@ -1264,19 +1267,20 @@ def _vk_screen_action_rows(response: IncomingResponse, *, max_rows: int) -> list
                 raise ValueError("VK URL action must not have a callback token")
             row.append({"action": _vk_link_action(action.label, action.url)})
         else:
-            if not token:
-                raise ValueError("VK callback token must not be empty")
             if token in seen_tokens:
                 raise ValueError("VK callback tokens must be unique")
             seen_tokens.add(token)
-            payload = json.dumps({"token": token}, ensure_ascii=False, separators=(",", ":"))
-            if len(payload.encode("utf-8")) > 255:
-                raise ValueError("VK callback payload must contain at most 255 bytes")
-            row.append({
-                "action": {"type": "callback", "label": action.label, "payload": payload},
-                "color": "secondary",
-            })
+            row.append(_vk_callback_button(action.label, token))
     return rows
+
+
+def _vk_callback_button(label: str, token: str) -> dict[str, object]:
+    if not token:
+        raise ValueError("VK callback token must not be empty")
+    payload = json.dumps({"token": token}, ensure_ascii=False, separators=(",", ":"))
+    if len(payload.encode("utf-8")) > 255:
+        raise ValueError("VK callback payload must contain at most 255 bytes")
+    return {"action": {"type": "callback", "label": label, "payload": payload}, "color": "secondary"}
 
 
 def _vk_link_action(label: str, url: str) -> dict[str, str]:

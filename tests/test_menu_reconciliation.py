@@ -1,6 +1,7 @@
 """Восстановление и повторная публикация меню без входящей команды."""
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,12 +13,13 @@ from compadre_assistant.bootstrap import ChannelMessageProcessor, create_user_id
 from compadre_assistant.core.data.sqlite.connection import connect_database
 from compadre_assistant.core.data.sqlite.migration_runner import apply_migrations
 from compadre_assistant.core.domain.users.entities import IncomingIdentity
+from compadre_assistant.core.presentation.incoming.action_contracts import ActionScope
 from compadre_assistant.core.presentation.incoming.dispatcher import IncomingMessageDispatcher
 from compadre_assistant.core.presentation.incoming.events import IncomingEvent, ReplyAddress
 from compadre_assistant.core.presentation.incoming.pending_input import PendingInputStore
 from compadre_assistant.core.domain.users.identity import UserIdentityService
 from compadre_assistant.core.presentation.incoming.ports import (
-    ConfirmationAction, ConfirmationQueryResult, PendingConfirmation,
+    CommandMenu, CommandMenuUpdate, ConfirmationAction, ConfirmationQueryResult, PendingConfirmation, ReplyAction,
 )
 from tests.test_incoming_boundary import FakeCapability
 
@@ -55,6 +57,17 @@ class MenuReconciliationTest(unittest.TestCase):
         restarted = ChannelMessageProcessor(database_path=self.database_path, capabilities=())
         restarted.reconcile_menus(self.updates.append)
         self.assertEqual(len(self.updates), 2)
+
+    def test_vk_projection_detects_only_button_type_change(self):
+        """Подпись, команда и редакция могут совпадать у разных проекций кнопки."""
+        action = ReplyAction("Переход", "/selected", scope=ActionScope.SECTION, menu_revision="same")
+        address = ReplyAddress("vk", "1001")
+        text = CommandMenuUpdate(address, CommandMenu(section_actions=(action,)))
+        changed = replace(action, callback_in_menu=True)
+        callback = CommandMenuUpdate(address, CommandMenu(section_actions=(changed,)))
+        self.assertFalse(self.processor._same_menu_projection(text, callback))
+        published = replace(callback, callback_tokens=(("Переход", "opaque"),))
+        self.assertTrue(self.processor._same_menu_projection(published, callback))
 
     def test_periodic_pass_enumerates_globally_once(self):
         """Проверки отдельных адресов не повторяют полное перечисление БД."""

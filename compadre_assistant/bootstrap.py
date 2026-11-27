@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import sqlite3
 import logging
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from secrets import token_urlsafe
 from threading import Event, RLock
 from datetime import UTC, datetime
 from functools import partial
@@ -13,7 +14,7 @@ from contextlib import contextmanager
 from collections.abc import Callable, Iterator, Mapping
 
 from compadre_assistant.core.presentation.incoming.pending_input import PendingInput, PendingInputStore
-from compadre_assistant.core.presentation.incoming.action_selection import ResponseActionStore
+from compadre_assistant.core.presentation.incoming.action_selection import ActionContext, ResponseActionStore
 from compadre_assistant.capabilities.admin.bootstrap import create_admin_runtime
 from compadre_assistant.capabilities.admin.data.configuration import load_admin_profile, load_admin_timeweb_config
 from compadre_assistant.capabilities.admin.presentation.handler import AdminCapability
@@ -92,6 +93,17 @@ LOGGER = logging.getLogger(__name__)
 AI_CAPABILITY_ID = AiCapability.descriptor.capability_id
 # Неполный снимок требует нового чтения, даже если консервативное меню доставлено.
 INCOMPLETE_MENU_SNAPSHOT = "Неполный снимок подтверждений"
+_MENU_TOKEN_PREFIX = "menu."  # Отличает опубликованные действия раздела от действий сообщения.
+
+
+@dataclass(frozen=True, slots=True)
+class _MenuSnapshot:
+    """Хранит проверенное меню, владельца и контекст его адресных действий."""
+
+    update: CommandMenuUpdate
+    complete: bool
+    owner_id: int | None
+    callback_context: ActionContext | None = None
 
 
 def create_user_identity_service(connection: sqlite3.Connection) -> UserIdentityService:
@@ -215,12 +227,12 @@ class ChannelMessageProcessor:
         )
         # Одна блокировка сохраняет порядок публикаций при параллельных событиях.
         self._menu_lock = RLock()
-        self._published_menus: dict[ReplyAddress, CommandMenuUpdate] = {}
+        self._published_menus: dict[ReplyAddress, _MenuSnapshot] = {}
         # Снимок раздела на момент доставки адресных кнопок вместо обычного меню.
-        self._screen_menu_snapshots: dict[ReplyAddress, tuple[CommandMenuUpdate, bool, int | None]] = {}
+        self._screen_menu_snapshots: dict[ReplyAddress, _MenuSnapshot] = {}
         self._menu_failures: dict[ReplyAddress, str] = {}
         self._unregistered_menu_events: dict[ReplyAddress, IncomingEvent] = {}
-        self._expiry_attempts: dict[ReplyAddress, tuple[str, CommandMenuUpdate]] = {}
+        self._expiry_attempts: dict[ReplyAddress, tuple[str, _MenuSnapshot]] = {}
 
     def _notification_target(self, capability_id: str, user_id: int) -> NotificationTarget:
         with connect_database(self._database_path) as db:
@@ -393,18 +405,19 @@ class ChannelMessageProcessor:
                     self._pending_inputs.clear(address, pending.request_id)
                     self._expiry_attempts.pop(address, None)
                     return False
-                update, complete, _ = snapshot
                 attempt = self._expiry_attempts.get(address)
                 if attempt is None or attempt[0] != pending.request_id:
-                    attempt = (pending.request_id, update)
+                    attempt = (pending.request_id, self._prepare_menu_callbacks(snapshot))
                     self._expiry_attempts[address] = attempt
-                if notify(pending.request_id, pending_expired_reply(pending), update):
+                matches_attempt = self._same_menu_snapshot(attempt[1], snapshot)
+                delivery = attempt[1] if matches_attempt else self._prepare_menu_callbacks(snapshot)
+                if notify(pending.request_id, pending_expired_reply(pending), delivery.update):
                     self._pending_inputs.clear(address, pending.request_id)
                     self._expiry_attempts.pop(address, None)
                     # VK может подтвердить первую попытку с тем же random_id.
-                    if (attempt[1] == update
+                    if (matches_attempt
                             and self._read_menu_snapshot(event, allow_unknown=allow_unknown) == snapshot):
-                        self._record_menu_delivery(update, complete)
+                        self._record_menu_delivery(delivery)
                     else:
                         self._menu_failures[address] = "Состояние меню изменилось во время доставки"
                 else:
@@ -425,17 +438,20 @@ class ChannelMessageProcessor:
             snapshot = self._read_menu_snapshot(event, allow_unknown=allow_unknown)
             if snapshot is None:
                 return
-            update, complete, _ = snapshot
             if send is None and self._same_menu_snapshot(self._screen_menu_snapshots.get(address), snapshot):
                 return
-            if not complete:
+            if not snapshot.complete:
                 # Скрываем /confirm, пока источник подтверждений недоступен.
                 self._menu_failures.setdefault(address, INCOMPLETE_MENU_SNAPSHOT)
-            if (self._same_menu_projection(self._published_menus.get(address), update)
+            published = self._published_menus.get(address)
+            if (published is not None and self._same_menu_projection(published.update, snapshot.update)
+                    and published.callback_context == snapshot.callback_context
                     and self._menu_failures.get(address) in (None, INCOMPLETE_MENU_SNAPSHOT)):
-                if complete:
-                    self._acknowledge_menu(update)
+                if snapshot.complete:
+                    self._acknowledge_menu(replace(published, complete=True))
                 return
+            delivery = self._prepare_menu_callbacks(snapshot)
+            update = delivery.update
             sent = send(update) if send is not None else None
             if sent is False:
                 self._menu_failures[address] = "Не удалось доставить меню с ответом"
@@ -451,7 +467,7 @@ class ChannelMessageProcessor:
             if not self._same_menu_snapshot(self._read_menu_snapshot(event, allow_unknown=allow_unknown), snapshot):
                 self._menu_failures[address] = "Состояние меню изменилось во время доставки"
                 return
-            self._record_menu_delivery(update, complete)
+            self._record_menu_delivery(delivery)
         except Exception as error:
             self._menu_failures[address] = str(error)
             LOGGER.exception("Could not deliver reconciled command menu")
@@ -463,41 +479,75 @@ class ChannelMessageProcessor:
         old_actions, actions = published.menu.section_actions, current.menu.section_actions
         if current.address.channel == "vk":
             # Новая редакция требует доставки даже при прежних подписях.
-            return tuple((action.label, action.url, action.menu_revision) for action in (old_actions or ())) == tuple(
-                (action.label, action.url, action.menu_revision) for action in (actions or ())
-            )
+            def projection(action: ReplyAction) -> tuple[str, str | None, str | None, str | None]:
+                callback_command = action.command if action.callback_in_menu else None
+                return action.label, action.url, action.menu_revision, callback_command
+
+            return tuple(map(projection, old_actions or ())) == tuple(map(projection, actions or ()))
         return published == current
 
     @classmethod
-    def _same_menu_snapshot(
-        cls, previous: tuple[CommandMenuUpdate, bool, int | None] | None,
-        current: tuple[CommandMenuUpdate, bool, int | None],
-    ) -> bool:
-        return previous is not None and previous[1:] == current[1:] and cls._same_menu_projection(previous[0], current[0])
+    def _same_menu_snapshot(cls, previous: _MenuSnapshot | None, current: _MenuSnapshot) -> bool:
+        return (previous is not None and previous.owner_id == current.owner_id and previous.complete == current.complete
+                and previous.callback_context == current.callback_context
+                and cls._same_menu_projection(previous.update, current.update))
 
-    def _record_menu_delivery(self, update: CommandMenuUpdate, complete: bool) -> None:
-        self._screen_menu_snapshots.pop(update.address, None)
-        if complete:
-            self._acknowledge_menu(update)
+    @staticmethod
+    def _prepare_menu_callbacks(snapshot: _MenuSnapshot) -> _MenuSnapshot:
+        if snapshot.callback_context is None:
+            return snapshot
+        tokens = tuple((action.label, _MENU_TOKEN_PREFIX + token_urlsafe(24))
+                       for action in (snapshot.update.menu.section_actions or ()) if action.callback_in_menu)
+        return replace(snapshot, update=replace(snapshot.update, callback_tokens=tokens))
+
+    def _claim_menu_callback(self, event: IncomingEvent, token: str) -> tuple[ActionContext, str] | None:
+        if not is_private_chat_address(event.channel, event.external_user_id, event.chat_id):
+            return None
+        address = event.reply_address
+        with self._menu_lock:
+            published = self._published_menus.get(address)
+            if published is None or published.callback_context is None:
+                return None
+            label = next((label for label, value in published.update.callback_tokens if value == token), None)
+            if label is None:
+                return None
+            current = self._read_menu_snapshot(event, allow_unknown=False, read_only=True)
+            if current is None or not self._same_menu_snapshot(published, current):
+                return None
+            matches = [item.command for item in (current.update.menu.section_actions or ())
+                       if item.callback_in_menu and item.label == label]
+            if len(matches) != 1:
+                return None
+            # Принимаем только один переход из подтверждённой публикации.
+            del self._published_menus[address]
+            return published.callback_context, matches[0]
+
+    def _record_menu_delivery(self, snapshot: _MenuSnapshot) -> None:
+        address = snapshot.update.address
+        self._screen_menu_snapshots.pop(address, None)
+        if snapshot.complete:
+            self._acknowledge_menu(snapshot)
         else:
-            self._published_menus[update.address] = update
-            self._menu_failures[update.address] = INCOMPLETE_MENU_SNAPSHOT
+            self._published_menus[address] = snapshot
+            self._menu_failures[address] = INCOMPLETE_MENU_SNAPSHOT
 
-    def _acknowledge_menu(self, update: CommandMenuUpdate) -> None:
-        self._published_menus[update.address] = update
-        self._menu_failures.pop(update.address, None)
-        if self._pending_inputs.get(update.address) is None:
-            self._unregistered_menu_events.pop(update.address, None)
+    def _acknowledge_menu(self, snapshot: _MenuSnapshot) -> None:
+        address = snapshot.update.address
+        self._published_menus[address] = snapshot
+        self._menu_failures.pop(address, None)
+        if self._pending_inputs.get(address) is None:
+            self._unregistered_menu_events.pop(address, None)
 
     def _read_menu_snapshot(
         self, event: IncomingEvent, *, allow_unknown: bool, expired_input: PendingInput | None = None,
         read_only: bool = False,
-    ) -> tuple[CommandMenuUpdate, bool, int | None] | None:
+    ) -> _MenuSnapshot | None:
         """Читает меню и владельца без доставки и без обновления identity."""
         address = event.reply_address
         if allow_unknown and not is_private_chat_address(
                 address.channel, event.external_user_id, address.chat_id):
             return None
+        callback_context = None
         with connect_database(self._database_path) as connection:
             service = create_user_identity_service(connection)
             known = service.find_known_private_chat(address.channel, address.chat_id)
@@ -529,11 +579,16 @@ class ChannelMessageProcessor:
             )
             if known is not None and not service.owns_known_private_chat(*known):
                 return None
+            if owner is not None and address.channel == "vk" and any(
+                item.callback_in_menu for item in (menu.section_actions or ())
+            ):
+                callback_context = dispatcher.action_context(event)
         if address.channel == "vk" and menu.section_actions is not None:
             # В нижнем меню публикуются действия раздела; справка и подтверждения не меняют его снимок.
             menu = replace(menu, items=(), pending_input_label=None)
             complete = True
-        return CommandMenuUpdate(address, menu), complete, owner.id if owner is not None else None
+        return _MenuSnapshot(CommandMenuUpdate(address, menu), complete, owner.id if owner is not None else None,
+                             callback_context)
 
     def deliver_response_menu(
         self, event: IncomingEvent, handler: CommandMenuUpdateHandler,
@@ -602,7 +657,7 @@ class ChannelMessageProcessor:
         """
         with self._menu_lock:
             snapshot = self._read_menu_snapshot(event, allow_unknown=True, read_only=True)
-        return snapshot[0].menu.section_actions if snapshot is not None else None
+        return snapshot.update.menu.section_actions if snapshot is not None else None
 
     def __call__(self, incoming_message: IncomingEvent,
                  completion_handler: ChannelCompletionHandler | None = None,
@@ -649,6 +704,12 @@ class ChannelMessageProcessor:
                  *, token: str | None = None, defer_origin_menu: bool = False) -> IncomingResponse:
         action_store = self._response_actions
         generation = action_store.event_generation()
+        menu_choice = None
+        if token is not None and token.startswith(_MENU_TOKEN_PREFIX):
+            try:
+                menu_choice = self._claim_menu_callback(incoming_message, token)
+            except Exception:
+                LOGGER.exception("Could not validate section menu callback")
         if token is not None and incoming_message.callback_message_id is None:
             source_id = action_store.menu_source_message_id(incoming_message, token)
             if source_id is not None:
@@ -716,6 +777,11 @@ class ChannelMessageProcessor:
             menu_handler = menu_updates.append if menu_update_handler is not None else None
             if token is None:
                 response = dispatcher.execute(incoming_message, completion, menu_handler)
+            elif menu_choice is not None and menu_choice[0] == original_context:
+                command_event = replace(incoming_message, text=menu_choice[1], images=(),
+                                        menu_choice=False, menu_revision=None)
+                response = dispatcher.execute(command_event, completion, menu_handler)
+                response = replace(response, preserve_source_actions=True)
             elif token.startswith("notice.") and original_context is not None and (
                     destination := dispatcher.notification_destination(incoming_message, token)) is not None:
                 capability_id, entry_command, section_command = destination

@@ -1,7 +1,8 @@
 """Проверяет общий список через обработчики Telegram и VK с локальными fake API."""
 
 import asyncio
-from datetime import UTC, date, datetime
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta
 from functools import partial
 from html import unescape
 from io import BytesIO
@@ -22,6 +23,7 @@ from compadre_assistant.capabilities.family.data.sqlite_expenses import SQLiteEx
 from compadre_assistant.capabilities.family.data.sqlite_family_repository import SQLiteFamilyRepository
 from compadre_assistant.capabilities.family.domain.expenses import ExpenseAccess, ExpenseItem, ExpensePurchase, ExpenseSource
 from compadre_assistant.capabilities.family.domain.shopping import ManageShopping, ShoppingItem, ShoppingItemStatus
+from compadre_assistant.capabilities.family.presentation.handler import FamilyCapability
 from compadre_assistant.capabilities.family.presentation.shopping import (
     ShoppingSection, choice_page_for_list, selection_page_size, shopping_list, shopping_page, shopping_section_actions,
 )
@@ -32,6 +34,7 @@ from compadre_assistant.core.presentation.incoming.action_contracts import (
     ActionLayoutLimits, ActionPurpose, ActionScope, ScreenDestination,
 )
 from compadre_assistant.core.presentation.incoming.action_selection import ResponseActionStore
+from compadre_assistant.core.presentation.incoming.events import IncomingEvent
 from compadre_assistant.presentation.telegram.bot import (
     _create_telegram_menu_update_handler, _register_handlers, safe_send_telegram_reply,
 )
@@ -643,9 +646,9 @@ class VkFamilyShoppingTest(unittest.TestCase):
             "peer_id": peer_id, "from_id": 201, "id": next(self.updates), "text": text, "payload": payload,
         }}})
 
-    def _press(self, token: str, cmid: int | None) -> None:
+    def _press(self, token: str, cmid: int | None, *, peer_id: int = 201, user_id: int = 201) -> None:
         event = {
-            "peer_id": 201, "user_id": 201, "event_id": str(next(self.updates)),
+            "peer_id": peer_id, "user_id": user_id, "event_id": str(next(self.updates)),
             "payload": {"token": token},
         }
         if cmid is not None:
@@ -697,6 +700,94 @@ class VkFamilyShoppingTest(unittest.TestCase):
         self.assertIn(text, edit["message"])
         self.assertFalse(json.loads(edit["keyboard"])["inline"])
         return edit
+
+    def test_expense_menu_entry_rejects_replay_and_checks_current_family_and_mode(self) -> None:
+        """Семейная кнопка действует один раз и только в исходном личном чате с доступом."""
+        self._send("/family")
+        self._send("/family_create")
+        family = self._single_reply(lambda: self._send("Дом"), "Семья «Дом»")
+        rows = json.loads(family["keyboard"])["buttons"]
+        keyboard = {button["action"]["label"]: button["action"]["type"] for row in rows for button in row}
+        self.assertEqual(keyboard, {
+            "Покупки": "text", "Расходы": "callback", "Участники": "text", "Пригласить": "text",
+            "Помощь": "text", "Выйти из режима": "text",
+        })
+        payload = json.loads(self._visible_menu()["Расходы"])
+        self.assertEqual(set(payload), {"token"})
+        first = payload["token"]
+        self._send("/help")
+        self.assertEqual(json.loads(self._visible_menu()["Расходы"])["token"], first)
+
+        def rejected(action):
+            before = len(self.calls)
+            action()
+            replies = [params["message"] for method, params in self.calls[before:] if method == "messages.send"]
+            self.assertTrue(any("больше недоступна" in reply or "кнопка меню устарела" in reply for reply in replies))
+            self.assertFalse(any("Расходы семьи" in reply for reply in replies))
+
+        rejected(lambda: self._press(first, None, peer_id=202, user_id=202))
+        rejected(lambda: self._press(first, None, user_id=202))
+        rejected(lambda: self._send("Расходы", payload={"menu": True}))
+        before = len(self.calls)
+        self._single_reply(lambda: self._press(first, None), "Расходы семьи")
+        self.assertEqual([method for method, _ in self.calls[before:]],
+                         ["messages.sendMessageEventAnswer", "messages.send"])
+        report_cmid = self.last_cmid
+        rejected(lambda: self._press(first, None))
+        self._expense_menu_edit("Назад", report_cmid, "Семья «Дом»")
+        second = json.loads(self._visible_menu()["Расходы"])["token"]
+        self.assertNotEqual(first, second)
+        rejected(lambda: self._press(first, None))
+
+        # Прямая команда меняет режим, пока прежняя публикация остаётся в VK.
+        self.processor(IncomingEvent("vk", "201", "exit-mode", "/exit", "201"))
+        rejected(lambda: self._press(second, None))
+        self._send("/family")
+        last = json.loads(self._visible_menu()["Расходы"])["token"]
+        self.assertNotEqual(last, second)
+        with connect_database(self.database) as db:
+            member = db.execute("SELECT * FROM family_members").fetchone()
+            SQLiteFamilyRepository(db).close(member["app_user_id"], member["family_id"],
+                                             actor_joined_at=datetime.fromisoformat(member["joined_at"]))
+        rejected(lambda: self._press(last, None))
+
+    def test_expense_entry_button_type_change_republishes_menu(self) -> None:
+        """Та же команда и подпись заново доставляются при переходе от текста к callback."""
+        section_actions = FamilyCapability.section_actions
+
+        def text_menu(capability, *args):
+            return tuple(replace(action, callback_in_menu=False) for action in section_actions(capability, *args))
+
+        with patch.object(FamilyCapability, "section_actions", text_menu):
+            self._send("/family")
+            self._send("/family_create")
+            self._send("Дом")
+            self.assertTrue(json.loads(self._visible_menu()["Расходы"])["menu"])
+        self._send("/help")
+        self.assertEqual(set(json.loads(self._visible_menu()["Расходы"])), {"token"})
+
+    def test_expired_expense_input_retries_with_the_same_menu_callback(self) -> None:
+        """Подтверждённый повтор уведомления возвращает действующую кнопку расходов."""
+        now = datetime(2026, 11, 27, tzinfo=UTC)
+        self.processor._pending_inputs._clock = lambda: now
+        self._send("/family")
+        self._send("/family_create")
+        self._send("Дом")
+        self._menu_press("Расходы")
+        self._menu_press("Добавить расход")
+        now += timedelta(minutes=11)
+        attempts = []
+
+        def notify(request_id, answer, update):
+            attempts.append((request_id, update.callback_tokens))
+            return len(attempts) > 1 and self.menu.send_expiry(request_id, answer, update)
+
+        self.processor.reconcile_menus(self.menu, notify_expiry=notify)
+        self._single_reply(lambda: self.processor.reconcile_menus(self.menu, notify_expiry=notify),
+                           "Срок ожидания ввода истёк.")
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[0], attempts[1])
+        self._single_reply(lambda: self._menu_press("Расходы"), "Расходы семьи")
 
     def test_expense_report_menu_updates_one_card_and_returns_to_family(self) -> None:
         """Вход из меню семьи, период и поиск сохраняют карточку и исходную страницу."""
