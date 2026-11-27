@@ -1112,13 +1112,26 @@ class VkFamilyShoppingTest(unittest.TestCase):
         self._expense_menu_edit("Изменить пояс", cmid, "Введи часовой пояс IANA")
         self._single_reply(lambda: self._send("Wrong/Town"), "Пояс не найден.", labels=["Отмена", "Помощь"])
         self._single_reply(lambda: self._menu_press("Отмена"), "Ввод отменён.", labels=["Вернуться", "Помощь"])
+        self.assertIn("token", json.loads(self._visible_menu()["Вернуться"]))
+        before = len(self.calls)
         self._single_reply(lambda: self._menu_press("Вернуться"), "Часовой пояс семьи",
                            labels=["Изменить пояс", "Назад", "Помощь"])
+        self.assertEqual(self.calls[before][0], "messages.sendMessageEventAnswer")
         cmid = self.last_cmid
         self._expense_menu_edit("Изменить пояс", cmid, "Введи часовой пояс IANA")
         self._single_reply(lambda: self._send("Europe/Moscow"), "Расходы семьи")
         self.assertGreater(self.last_cmid, cmid)
         self._expense_menu_edit("Часовой пояс", self.last_cmid, "Europe/Moscow")
+        for buttons, expected in ((("Выбрать период", "Другой месяц"), "Период отчёта"),
+                                  (("Найти товар",), "Расходы семьи")):
+            self._send("/family_expenses")
+            for button in buttons:
+                self._menu_press(button)
+            self._menu_press("Отмена")
+            self.assertIn("token", json.loads(self._visible_menu()["Вернуться"]))
+            before = len(self.calls)
+            self._single_reply(lambda: self._menu_press("Вернуться"), expected)
+            self.assertEqual(self.calls[before][0], "messages.sendMessageEventAnswer")
 
     def test_expense_category_catalog_uses_menu_and_restores_parent_page(self) -> None:
         """Каталог сохраняет страницы, различает длинные имена и защищает системную категорию."""
@@ -1334,7 +1347,11 @@ class VkFamilyShoppingTest(unittest.TestCase):
                 self._send("Хлеб 100")
                 self.assertTrue(started.wait(5))
                 if scenario == "cancel":
+                    cancel = json.loads(self._visible_menu()["Отмена"])["token"]
+                    before = len(self.calls)
                     self._single_reply(lambda: self._menu_press("Отмена"), "Обработка отменена")
+                    self.assertEqual(self.calls[before][0], "messages.sendMessageEventAnswer")
+                    self._single_reply(lambda: self._press(cancel, None), "больше недоступна")
                 self._send("/family_shopping")
                 self.assertIn("Добавить", self._visible_menu())
                 if scenario == "new":
@@ -1355,7 +1372,7 @@ class VkFamilyShoppingTest(unittest.TestCase):
                     now += 599
                 self._send("/family_expenses")
                 self.assertEqual("Продолжить черновик" in self._visible_menu(), scenario == "late")
-        self._menu_press("Продолжить черновик")
+        self._expense_menu_edit("Продолжить черновик", self.last_cmid, "Хлеб")
         self.assertIn("Сохранить", self._visible_menu())
         now += 1
         self._send("/family_expenses")

@@ -822,7 +822,8 @@ class IncomingMessageDispatcher:
         text = event.text.strip()
         if allow_cancel and event.menu_choice:
             if self._profile_link_allowed(event):
-                text = next((item.command for item in BUSY_COMMAND_MENU.section_actions if item.label == event.text), "")
+                text = next((item.command for item in action.menu.section_actions
+                             if not item.callback_in_menu and item.label == event.text), "")
             else:
                 text = ""
         parsed = ParsedChatCommand.parse(text) if allow_cancel else None
@@ -905,10 +906,12 @@ class IncomingMessageDispatcher:
                                         suggested_actions=(CANCEL_SECTION_ACTION, HELP_SECTION_ACTION))
             cleared = pending is not None and self._pending_inputs.clear(event.reply_address, pending.request_id)
             if cleared and pending is not None and pending.cancel_return_command is not None:
+                back = next((action for action in self._reply_section_actions(event) or ()
+                             if action.command == pending.cancel_return_command),
+                            ReplyAction("Вернуться", pending.cancel_return_command, scope=ActionScope.SECTION))
                 return IncomingResponse(
                     text_content("Ввод отменён. Можно вернуться к предыдущему экрану."),
-                    suggested_actions=(ReplyAction("Вернуться", pending.cancel_return_command, scope=ActionScope.SECTION),),
-                    close_managed_views=True,
+                    suggested_actions=(back,), close_managed_views=True,
                 )
             return IncomingResponse(text_content(
                 "Ввод отменён. Можно продолжить в текущем разделе." if cleared else
@@ -1284,6 +1287,7 @@ class IncomingMessageDispatcher:
             return self._defer_action(
                 event, user.id, pending.owner_id, pending.required_mode, result.response,
                 result.cancellable_action, completion_handler, pending=pending, exits=result.background_exits,
+                menu_callbacks=result.background_menu_callbacks,
             )
         if result.outcome is PendingInputOutcome.COMPLETE:
             self._pending_inputs.clear(event.reply_address, pending.request_id)
@@ -1305,12 +1309,16 @@ class IncomingMessageDispatcher:
         self, event: IncomingEvent, app_user_id: int, capability_id: str,
         required_mode: str | None, receipt: IncomingResponse, work: CancellableAction,
         completion_handler: ChannelCompletionHandler | None, *, pending: PendingInput | None = None,
-        exits: tuple[str, ...] = (),
+        exits: tuple[str, ...] = (), menu_callbacks: bool = False,
     ) -> IncomingResponse:
         """Под блокировкой чата резервирует работу и возвращает квитанцию без сети."""
         actions, may_finish = self._deferred_actions, self._deferred_access
         assert actions is not None and completion_handler is not None and may_finish is not None
-        action = actions.reserve(event.reply_address, app_user_id, event.external_user_id, exits=exits)
+        menu = BUSY_COMMAND_MENU
+        if menu_callbacks:
+            menu = replace(menu, section_actions=tuple(replace(item, callback_in_menu=True)
+                                                       for item in menu.section_actions))
+        action = actions.reserve(event.reply_address, app_user_id, event.external_user_id, exits=exits, menu=menu)
         if action is None:
             return self.resume_navigation(event, IncomingResponse(text_content(
                 "Обработка сейчас занята. Попробуй ещё раз немного позже."
@@ -1341,7 +1349,7 @@ class IncomingMessageDispatcher:
         def after_delivery(delivered: bool) -> None:
             actions.after_delivery(action, delivered, work, finish, refresh_after_release)
 
-        return replace(receipt, suggested_actions=BUSY_COMMAND_MENU.section_actions, after_delivery=after_delivery)
+        return replace(receipt, suggested_actions=menu.section_actions, after_delivery=after_delivery)
 
     def _continue_core_input(self, pending: PendingInput, event: IncomingEvent) -> ProcessIncomingMessageResult | IncomingResponse:
         """Повторно проверяет профиль и завершает либо сохраняет исходное ожидание."""
@@ -1751,13 +1759,13 @@ class IncomingMessageDispatcher:
     ) -> tuple[CommandMenu, bool]:
         """Учитывает текущую работу в той же проекции, что ожидание и режим."""
         actions = self._deferred_actions
-        if actions is not None and actions.get(event.reply_address) is not None:
-            return BUSY_COMMAND_MENU, True
+        if actions is not None and (action := actions.get(event.reply_address)) is not None:
+            return action.menu, True
         context = self._command_context(event, known_user=known_user, cleanup_pending=cleanup_pending, include_menu=True,
                                         preserve_expired=preserve_expired)
         # Работа может быть принята во время чтения источников подтверждений.
-        if actions is not None and actions.get(event.reply_address) is not None:
-            return BUSY_COMMAND_MENU, True
+        if actions is not None and (action := actions.get(event.reply_address)) is not None:
+            return action.menu, True
         personal, mode_id, pending, snapshot, active_help, section_actions = context
         complete = (pending is not None and pending.cancel_only_menu) or snapshot.status == "complete"
         menu = build_command_menu(personal, mode_id, pending, snapshot, active_help=active_help,

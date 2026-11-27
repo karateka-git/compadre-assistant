@@ -272,8 +272,8 @@ class ExpenseEntry:
                     or session.access != access or session.mode != mode or self._clock() >= session.deadline):
                 return ()
             if session.browser is not None and session.request is not None:
-                return (ReplyAction("Вернуться", self._report_return_command(session), scope=ActionScope.SECTION),
-                        HELP_SECTION_ACTION)
+                return (ReplyAction("Вернуться", self._report_return_command(session), scope=ActionScope.SECTION,
+                                    callback_in_menu=True, menu_revision=str(session.browser.revision)), HELP_SECTION_ACTION)
             if session.picker is not None and session.picker.allowed == ("return",) and session.request is not None:
                 return (ReplyAction("Вернуться", self._picker_return_command(session), scope=ActionScope.SECTION,
                                     callback_in_menu=True, menu_revision=session.picker.revision), HELP_SECTION_ACTION)
@@ -394,7 +394,7 @@ class ExpenseEntry:
                     session.draft = draft
                     session.deadline = draft.deadline
                     session.browser = None
-                    return self._show_draft(session, _DraftScreen("view"), update=session.address.channel != "vk")
+                    return self._show_draft(session, _DraftScreen("view"), update=True)
                 session.deadline = self._clock() + _TTL
                 if target.kind == "add":
                     self._latest_entry[session.address] = session

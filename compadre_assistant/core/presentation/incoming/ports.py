@@ -557,6 +557,7 @@ class PendingInputResult:
 
     # Явные переходы владельца, при которых принятая работа продолжается в фоне.
     background_exits: tuple[str, ...] = ()
+    background_menu_callbacks: bool = False  # При работе меню использует адресные нажатия вместо текста.
 
     def __post_init__(self) -> None:
         """Запрещает внешнее действие до окончательного принятия значения."""

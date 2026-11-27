@@ -8,7 +8,8 @@ from threading import Event, Lock
 from uuid import uuid4
 
 from compadre_assistant.core.presentation.incoming.events import ReplyAddress
-from compadre_assistant.core.presentation.incoming.ports import CancellableAction, IncomingResponse, PreparedResult
+from compadre_assistant.core.presentation.incoming.menu import BUSY_COMMAND_MENU
+from compadre_assistant.core.presentation.incoming.ports import CancellableAction, CommandMenu, IncomingResponse, PreparedResult
 from compadre_assistant.core.presentation.message_content import text_content
 
 
@@ -26,6 +27,7 @@ class DeferredAction:
     cancelled: Event = field(default_factory=Event, repr=False)
     submitted: bool = False  # Исполнитель занял слот до выхода сетевого вызова.
     exits: tuple[str, ...] = ()  # Разрешённые владельцем переходы без отмены работы.
+    menu: CommandMenu = BUSY_COMMAND_MENU  # Проекция действующего поколения работы.
     detached: bool = False  # Чат освобождён, слот пула остаётся за работой.
     result_claimed: bool = False  # Отделённый результат также может быть принят только один раз.
 
@@ -48,12 +50,12 @@ class DeferredActions:
             return self._actions.get(address)
 
     def reserve(self, address: ReplyAddress, app_user_id: int, external_user_id: str | None,
-                *, exits: tuple[str, ...] = ()) -> DeferredAction | None:
+                *, exits: tuple[str, ...] = (), menu: CommandMenu = BUSY_COMMAND_MENU) -> DeferredAction | None:
         """Занимает место до отправки квитанции; None означает отсутствие свободного слота."""
         with self._lock:
             if self._closed or len(self._slots) >= self._capacity or address in self._actions:
                 return None
-            action = DeferredAction(address, app_user_id, external_user_id, exits=exits)
+            action = DeferredAction(address, app_user_id, external_user_id, exits=exits, menu=menu)
             self._slots.add(action)
             self._actions[address] = action
             return action

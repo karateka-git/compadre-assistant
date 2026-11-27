@@ -533,7 +533,7 @@ class FamilyCapability(
                     access = self._expense_access(families, family, app_user_id)
                     result = self._expense_entry.continue_input(context, event, access, pending)
                     if result.cancellable_action is not None:
-                        return replace(result, background_exits=(
+                        return replace(result, background_menu_callbacks=event.channel == "vk", background_exits=(
                             self.descriptor.entry.name, SHOPPING_COMMAND, EXPENSES, MEMBERS_COMMAND, _INVITE, "/exit",
                         ))
                     return result
