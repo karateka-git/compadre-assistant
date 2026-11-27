@@ -216,6 +216,7 @@ class FamilyChannelsTest(unittest.TestCase):
         """Оба канала редактируют многострочный чек и сохраняют одну поправку."""
         from datetime import date
         from queue import Queue
+        import aiogram
         from compadre_assistant.capabilities.family.domain.expenses import ExpenseItem, ExpensePurchase, ExpenseSource
         from compadre_assistant.core.presentation.incoming.events import ImageAttachment
 
@@ -280,6 +281,11 @@ class FamilyChannelsTest(unittest.TestCase):
                     self.assertIn("закрыт", response_text(self._send(processor, identity, old_save)))
                     saved = self._choose(processor, identity, updated, "Сохранить")
                     self.assertIn("Расход сохранён.\nЛента — 689 ₽", response_text(saved))
+                    if identity.channel == "telegram":
+                        keyboard = _serialize_telegram_inline_keyboard(saved, aiogram)
+                        self.assertEqual([button.text for row in keyboard.inline_keyboard for button in row], [
+                            "Покупки", "Расходы", "Участники", "Пригласить", "Помощь", "Выйти из режима",
+                        ])
                     self.assertIn(str(self._message_id), saved.retire_views_after_delivery())
             self.assertEqual([call.args[0] for call in recognize.call_args_list], [b"receipt", "Лента"])
             with connect_database(self.database_path) as conn:

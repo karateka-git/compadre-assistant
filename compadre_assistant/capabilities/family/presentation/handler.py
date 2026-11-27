@@ -209,15 +209,20 @@ class FamilyCapability(
         app_user_id = context.app_user.id
         with self._open_scenarios() as (families, invitations, shopping):
             family = families.find_for_member(app_user_id)
+            if command == EXPENSES:
+                self._shopping_sections.close(app_user_id, event.reply_address)
+                if family is None and not arguments:
+                    return CapabilityResult(self._home(None))
+                try:
+                    access = self._expense_access(families, family, app_user_id)
+                    return CapabilityResult(self._expense_entry.handle(
+                        context, event, access, arguments, family_home=lambda: self._home(family),
+                    ))
+                except FamilyAccessEnded:
+                    return CapabilityResult(self._expense_access_ended(event))
             if family is not None:
                 members = families.list_members(app_user_id, family.id)
                 actor = next(member for member in members if member.app_user_id == app_user_id)
-                if command == EXPENSES:
-                    self._shopping_sections.close(app_user_id, event.reply_address)
-                    return CapabilityResult(self._expense_entry.handle(
-                        context, event, ExpenseAccess(family.id, app_user_id, actor.joined_at), arguments,
-                        family_home=lambda: self._home(family),
-                    ))
                 self._expense_entry.leave(event.reply_address)
                 screen = command if command in (_INVITE, MEMBERS_COMMAND) else ""
                 if command == MEMBERS_COMMAND and len(arguments.split()) == 1 and arguments != "commands":
@@ -509,13 +514,11 @@ class FamilyCapability(
         if command.startswith("expense:"):
             with self._open_scenarios() as (families, _, _):
                 family = families.find_for_member(app_user_id)
-                if family is not None:
-                    members = families.list_members(app_user_id, family.id)
-                    actor = next((member for member in members if member.app_user_id == app_user_id), None)
-                    if actor is not None:
-                        access = ExpenseAccess(family.id, app_user_id, actor.joined_at)
-                        return self._expense_entry.continue_input(context, event, access, pending)
-            return PendingInputResult(self._family_access_ended(), PendingInputOutcome.COMPLETE)
+                try:
+                    access = self._expense_access(families, family, app_user_id)
+                    return self._expense_entry.continue_input(context, event, access, pending)
+                except FamilyAccessEnded:
+                    return PendingInputResult(self._expense_access_ended(event), PendingInputOutcome.COMPLETE)
         if command == ADD_COMMAND:
             return self._continue_shopping_add(context, pending, event)
         if command in (BUY_COMMAND, DELETE_COMMAND):
@@ -938,6 +941,23 @@ class FamilyCapability(
         return IncomingResponse(compose_content(
             "Доступ к семье завершён. Открой семью для актуальных действий.",
         ), suggested_actions=(ReplyAction("Семья", "/family"), HELP_SECTION_ACTION))
+
+    @staticmethod
+    def _expense_access(families: ManageFamily, family: Family | None, app_user_id: int) -> ExpenseAccess:
+        if family is None:
+            raise FamilyAccessEnded("Семья недоступна")
+        actor = next(member for member in families.list_members(app_user_id, family.id)
+                     if member.app_user_id == app_user_id)
+        return ExpenseAccess(family.id, app_user_id, actor.joined_at)
+
+    def _expense_access_ended(self, event: IncomingEvent) -> IncomingResponse:
+        self._expense_entry.leave(event.reply_address)
+        view = None
+        if event.channel == "vk":
+            view = ResponseView("family-expenses-access-ended", cleanup_previous=True,
+                                action_scope=ActionScope.SCREEN, screen_actions_in_menu=True)
+        return replace(self._family_access_ended(), suggested_actions=(ReplyAction("Семья", "/family"),),
+                       view=view, close_managed_views=True)
 
     @staticmethod
     def _invite(

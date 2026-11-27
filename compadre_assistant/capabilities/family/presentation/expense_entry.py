@@ -266,7 +266,7 @@ class ExpenseEntry:
             event: Событие текущего личного чата.
             access: Доступ действующего участника семьи.
             arguments: Аргументы команды расходов.
-            family_home: Формирует исходный экран семьи для возврата из сводки.
+            family_home: Формирует семейное меню для возврата и завершения расхода.
 
         Returns:
             Текущий экран расходов или меню семьи после возврата.
@@ -285,7 +285,7 @@ class ExpenseEntry:
                 if (args[0] != "pick" or len(args) != 4 or args[2] != session.picker.revision
                         or args[3] not in session.picker.allowed):
                     return self._expired(access)
-                return self._picker_action(context, event, session, args[3])
+                return self._picker_action(context, event, session, args[3], family_home)
             if args[0] == "report_return" and session.browser and args[2:] == [str(session.browser.revision)]:
                 session.request = None
                 with self._repository() as repo:
@@ -361,33 +361,31 @@ class ExpenseEntry:
                     and command == session.edit_return_command):
                 session.request = None
                 return self._show_draft(session, session.draft_screen)
-            if session.draft is None or command not in session.draft_commands:
+            if (session.draft is None or command not in session.draft_commands
+                    or self._available_draft(session) is not session.draft):
                 return self._expired(access)
             try:
-                return self._draft_action(context, event, session, args[0], args[4:])
-            except (InvalidExpense, ValueError, IndexError):
+                return self._draft_action(context, event, session, args[0], args[4:], family_home)
+            except InvalidExpense:
                 return self._expired(access)
 
-    def _draft_action(self, context, event, session, verb, args):
-        purchase = session.purchase
+    def _draft_action(self, context, event, session, verb, args, family_home):
+        draft = session.draft
+        purchase = draft.purchase
         if verb == "cancel":
-            self._drafts.pop(event.reply_address)
-            self._sessions.pop(event.reply_address)
-            return _reply("Ввод расхода отменён.", expenses_action(session.access.family_id), close_screen=True)
+            return self._finish(session, family_home, "Ввод расхода отменён.")
         if verb == "save":
             try:
                 with self._repository() as repo:
-                    repo.save(session.access, session.draft.operation_id, session.draft.revision, purchase)
+                    repo.save(draft.access, draft.operation_id, draft.revision, purchase)
             except ExpenseCategoryUnavailable as error:
                 position = error.position - 1
                 session.picker = _CategoryPicker(purchase.items[position], position, back=session.draft_screen)
                 return self._categories(session, notice=str(error), update=True)
-            self._drafts.pop(event.reply_address)
-            self._sessions.pop(event.reply_address)
             total = purchase.receipt_total if purchase.receipt_total is not None else sum(i.amount for i in purchase.items)
             name = purchase.description or (purchase.items[0].product if len(purchase.items) == 1 else None)
             summary = f"{name} — {_money(total)}" if name else f"Всего {_money(total)}"
-            return _reply(f"Расход сохранён.\n{summary}", expenses_action(session.access.family_id), close_screen=True)
+            return self._finish(session, family_home, f"Расход сохранён.\n{summary}")
         if verb in ("view", "edit", "positions", "row"):
             return self._show_draft(session, _DraftScreen(verb, int(args[0]) if args else 0), update=True)
         if verb == "delete":
@@ -421,6 +419,12 @@ class ExpenseEntry:
             return self._ask(context, event, session, f"{verb}:{index}", prompts[verb],
                              return_command=session.edit_return_command, update=True)
         return self._expired(session.access)
+
+    def _finish(self, session: _Session, family_home: Callable[[], IncomingResponse], message: str) -> IncomingResponse:
+        self._sessions.pop(session.address)
+        if session.draft is not None:
+            self._drafts.pop(session.address)
+        return replace(family_home(), content=text_content(message))
 
     @staticmethod
     def _button(session, label, verb, argument=""):
@@ -566,7 +570,7 @@ class ExpenseEntry:
     def _picker_return_command(session: _Session) -> str:
         return f"{EXPENSES} pick {session.token} {session.picker.revision} return"
 
-    def _picker_action(self, context, event, session, operation):
+    def _picker_action(self, context, event, session, operation, family_home):
         picker = session.picker
         if operation == "new":
             picker.allowed = ("return",)
@@ -577,8 +581,7 @@ class ExpenseEntry:
             session.picker = None
             if picker.back is not None:
                 return self._show_draft(session, picker.back, update=True)
-            self._sessions.pop(session.address)
-            return _reply("Ввод расхода отменён.", expenses_action(session.access.family_id), close_screen=True)
+            return self._finish(session, family_home, "Ввод расхода отменён.")
         if operation in ("previous", "next", "return"):
             session.request = None
             picker.page += int(operation == "next") - int(operation == "previous")
@@ -672,7 +675,9 @@ class ExpenseEntry:
                             repo.set_timezone(access, event.text.strip())
                             session.browser = ExpenseBrowser.open(repo.timezone(access), event.reply_address.channel)
                         response = self._report(session, repo)
-                except (ValueError, InvalidExpense):
+                except FamilyAccessEnded:
+                    raise
+                except ValueError:
                     prompt = (_MONTH_PROMPT if kind == "month_input"
                               else "Пояс не найден. Введи название IANA, например Asia/Omsk.")
                     return self._retry(session, prompt)
@@ -707,7 +712,9 @@ class ExpenseEntry:
                     cancellable_action=lambda cancelled: self._recognize(event, session, today, cancelled))
             try:
                 result = self._edit(session, kind, event.text.strip())
-            except (InvalidExpense, ValueError, InvalidOperation, IndexError):
+            except FamilyAccessEnded:
+                raise
+            except (ValueError, InvalidOperation, IndexError):
                 return self._retry(session, pending.value_label)
             return PendingInputResult(result, PendingInputOutcome.COMPLETE)
 

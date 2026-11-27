@@ -666,9 +666,10 @@ class VkFamilyShoppingTest(unittest.TestCase):
             "attachments": attachments,
         }}})
 
-    def _press(self, token: str, cmid: int | None, *, peer_id: int = 201, user_id: int = 201) -> None:
+    def _press(self, token: str, cmid: int | None, *, peer_id: int = 201, user_id: int = 201,
+               event_id: str | None = None) -> None:
         event = {
-            "peer_id": peer_id, "user_id": user_id, "event_id": str(next(self.updates)),
+            "peer_id": peer_id, "user_id": user_id, "event_id": event_id or str(next(self.updates)),
             "payload": {"token": token},
         }
         if cmid is not None:
@@ -1416,6 +1417,79 @@ class VkFamilyShoppingTest(unittest.TestCase):
         self._expense_menu_edit("Удалить позицию", cmid, "В расходе должна остаться хотя бы одна позиция.")
         self.assertEqual(list(self._visible_menu()), ["Назад", "Помощь"])
         self._expense_menu_edit("Назад", cmid, "1. Хлеб — 59 ₽")
+
+    def test_expense_completion_returns_family_menu_and_saves_only_confirmed_total(self) -> None:
+        """Повтор нажатия и события не сохраняет ни новую, ни старую редакцию второй раз."""
+        home = ["Покупки", "Расходы", "Участники", "Пригласить", "Помощь", "Выйти из режима"]
+        self._send("/family")
+        self._send("/family_create")
+        self._send("Дом")
+
+        def pick_category():
+            self._menu_press("Расходы")
+            self._menu_press("Добавить расход")
+            self._menu_press("Ввести пошагово")
+            self._send("Такси")
+            self._send("450")
+
+        pick_category()
+        self._single_reply(lambda: self._menu_press("Отменить"), "Ввод расхода отменён.", labels=home)
+        pick_category()
+        self._menu_press("Транспорт")
+        cancelled_save = json.loads(self._visible_menu()["Сохранить"])["token"]
+        self._single_reply(lambda: self._menu_press("Отменить"), "Ввод расхода отменён.", labels=home)
+        self._single_reply(lambda: self._press(cancelled_save, None), "больше недоступна")
+
+        pick_category()
+        self._menu_press("Транспорт")
+        stale = json.loads(self._visible_menu()["Сохранить"])["token"]
+        self._expense_menu_edit("Исправить", self.last_cmid, "Что исправить?")
+        self._expense_menu_edit("Итог чека", self.last_cmid, "Введи итог к оплате")
+        self._single_reply(lambda: self._send("501,23"), "Итог чека — 501,23 ₽")
+        token = json.loads(self._visible_menu()["Сохранить"])["token"]
+        self._single_reply(lambda: self._press(stale, None), "больше недоступна")
+        self._single_reply(lambda: self._press(token, None, peer_id=202, user_id=202), "больше недоступна")
+        self._single_reply(lambda: self._press(token, None, user_id=202), "больше недоступна")
+        with connect_database(self.database) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM family_expenses").fetchone()[0], 0)
+        self._single_reply(lambda: self._press(token, None, event_id="save-receipt"),
+                           "Расход сохранён.\nТакси — 501,23 ₽", labels=home)
+        self._single_reply(lambda: self._press(token, None, event_id="save-receipt"), "больше недоступна")
+        self._single_reply(lambda: self._press(token, None), "больше недоступна")
+        self.assertEqual(list(self._visible_menu()), home)
+        with connect_database(self.database) as db:
+            purchase, = db.execute("SELECT receipt_total, author_id FROM family_expenses").fetchall()
+            actor, = db.execute("SELECT app_user_id FROM family_members").fetchall()
+            self.assertEqual(purchase[:], (50123, actor[0]))
+            self.assertEqual([row[0] for row in db.execute(
+                "SELECT amount FROM family_expense_items ORDER BY position",
+            )], [45000, 5123])
+
+    def test_expense_save_refuses_when_family_access_ends_during_action(self) -> None:
+        """Потеря членства после чтения списка блокирует запись и оставляет вход в семью."""
+        self._send("/family")
+        self._send("/family_create")
+        self._send("Дом")
+        self._menu_press("Расходы")
+        self._menu_press("Добавить расход")
+        self._menu_press("Ввести пошагово")
+        self._send("Такси")
+        self._send("450")
+        self._menu_press("Транспорт")
+        token = json.loads(self._visible_menu()["Сохранить"])["token"]
+        save = SQLiteExpenseRepository.save
+
+        def end_membership_then_save(repo, access, operation_id, revision, purchase):
+            with connect_database(self.database) as db:
+                SQLiteFamilyRepository(db).close(access.app_user_id, access.family_id, actor_joined_at=access.joined_at)
+            return save(repo, access, operation_id, revision, purchase)
+
+        with patch.object(SQLiteExpenseRepository, "save", end_membership_then_save):
+            self._single_reply(lambda: self._press(token, None), "Доступ к семье завершён.", labels=["Семья"])
+        with connect_database(self.database) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM family_expenses").fetchone()[0], 0)
+        self._single_reply(lambda: self._menu_press("Семья"), "Семья")
+        self.assertIn("Создать семью", self._visible_menu())
 
     def test_long_titles_in_list_and_selection(self) -> None:
         """VK показывает сокращение в тексте и сохраняет выбор товара кнопкой."""
