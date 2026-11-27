@@ -232,26 +232,35 @@ class SQLiteExpenseRepository(ExpenseRepository):
             )
             return ExpenseCardDto(**row).to_domain(tuple(ExpenseItemDto(**line).to_domain() for line in lines))
 
-    def set_item_category(self, access: ExpenseAccess, line: ExpenseLineRef, category_id: int) -> None:
+    def set_item_category(self, access: ExpenseAccess, line: ExpenseLineRef, category: ExpenseCategory) -> None:
         """Переносит одну позицию под блокировкой записи без изменения финансовых полей.
 
+        Args:
+            access: Доступ действующего участника семьи.
+            line: Позиция сохранённого чека и её показанная редакция.
+            category: Показанная редакция новой категории позиции.
+
         Raises:
-            InvalidCategory: Выбранная категория скрыта или принадлежит другой семье.
+            InvalidCategory: Выбранная категория изменилась, скрыта или недоступна семье.
             StaleCategory: Строка недоступна или успела измениться.
             FamilyAccessEnded: Пользователь утратил исходное членство.
         """
         with self._access(access, write=True):
-            active = self._db.execute("SELECT 1 FROM family_expense_categories WHERE family_id=? AND id=? AND hidden=0",
-                                      (access.family_id, category_id)).fetchone()
-            if active is None:
-                raise InvalidCategory("Категория недоступна. Выбери другую.")
             key = (access.family_id, line.purchase_id, line.position)
             row = self._db.execute("SELECT category_id, category_revision FROM family_expense_items "
                                    "WHERE family_id=? AND expense_id=? AND position=? AND category_id IS NOT NULL",
                                    key).fetchone()
-            if row and row["category_id"] == category_id and row["category_revision"] in (line.revision, line.revision + 1):
-                return
-            if row is None or row["category_revision"] != line.revision:
+            same_category = row is not None and row["category_id"] == category.id
+            # Повтор той же правки не увеличивает редакцию строки ещё раз.
+            already_changed = same_category and row["category_revision"] == line.revision + 1
+            if row is None or (row["category_revision"] != line.revision and not already_changed):
                 raise StaleCategory("Позиция уже изменилась. Проверь чек и выбери её заново.")
-            self._db.execute("UPDATE family_expense_items SET category_id=?, category_revision=category_revision+1 "
-                             "WHERE family_id=? AND expense_id=? AND position=?", (category_id, *key))
+            active = self._db.execute(
+                "SELECT 1 FROM family_expense_categories WHERE family_id=? AND id=? AND revision=? AND hidden=0",
+                (access.family_id, category.id, category.revision),
+            ).fetchone()
+            if active is None:
+                raise InvalidCategory("Категория недоступна. Выбери другую.")
+            if not same_category:
+                self._db.execute("UPDATE family_expense_items SET category_id=?, category_revision=category_revision+1 "
+                                 "WHERE family_id=? AND expense_id=? AND position=?", (category.id, *key))

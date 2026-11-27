@@ -32,7 +32,10 @@ _TTL = 600  # Десять минут после показа редакции.
 _PAGE = 4  # Страница выбора с отдельной кнопкой для каждого варианта.
 _MONTH_PROMPT = "Введи месяц и год цифрами, например 11.2026."
 # Экраны отчёта, чьи действия VK доставляет вместе с редактируемой карточкой.
-_REPORT_MENU_SCREENS = frozenset(("home", "period", "zone", "groups", "products", "search", "history", "card"))
+_REPORT_MENU_SCREENS = frozenset((
+    "home", "period", "zone", "groups", "products", "search", "history", "card",
+    "catalog", "hidden_catalog", "category_settings", "saved_positions", "saved_categories",
+))
 _REPORT_MENU_HELP = replace(HELP_SECTION_ACTION, scope=ActionScope.SCREEN)
 _REPORT_MENU_CANCEL = replace(CANCEL_SECTION_ACTION, scope=ActionScope.SCREEN)
 
@@ -221,10 +224,15 @@ class ExpenseEntry:
             _reply(prompt, _REPORT_MENU_CANCEL, _REPORT_MENU_HELP), update=update, actions_in_menu=True,
         )
 
-    def _ask_report(self, context, event, session, kind, prompt):
+    def _report_retry(self, session: _Session, prompt: str) -> PendingInputResult:
+        response = (self._report_prompt(session, prompt) if session.address.channel == "vk"
+                    else _reply(prompt, CANCEL_SECTION_ACTION))
+        return PendingInputResult(response, PendingInputOutcome.RETRY)
+
+    def _ask_report(self, context, event, session, kind, prompt, *, restore_screen=False):
         in_menu = session.address.channel == "vk"
         return_command = EXPENSES
-        if in_menu:
+        if in_menu or restore_screen:
             session.browser.targets.clear()
             return_command = self._report_return_command(session)
         return self._ask(context, event, session, kind, prompt, return_command=return_command, report_menu=in_menu)
@@ -262,7 +270,7 @@ class ExpenseEntry:
                         or args[3] not in session.picker.allowed):
                     return self._expired(access)
                 return self._picker_action(context, event, session, args[3])
-            if args[0] in ("catalog_return", "report_return") and session.browser and args[2:] == [str(session.browser.revision)]:
+            if args[0] == "report_return" and session.browser and args[2:] == [str(session.browser.revision)]:
                 session.request = None
                 with self._repository() as repo:
                     return self._report(session, repo)
@@ -285,11 +293,9 @@ class ExpenseEntry:
                     return self._review(session, update=session.address.channel != "vk")
                 session.deadline = self._clock() + _TTL
                 if target.kind in ("create_category", "rename_category"):
-                    browser.targets.clear()
                     prompt = ("Введи название новой категории." if target.kind == "create_category"
                               else f"{target.selected_category.label}\n\nВведи новое название. Оно появится и в прошлых чеках.")
-                    return self._ask(context, event, session, target.kind, prompt,
-                                     return_command=f"{EXPENSES} catalog_return {session.token} {browser.revision}")
+                    return self._ask_report(context, event, session, target.kind, prompt, restore_screen=True)
                 if target.kind == "search_input":
                     return self._ask_report(context, event, session, target.kind,
                                             "Введи название товара или его часть, например «молоко».")
@@ -300,7 +306,7 @@ class ExpenseEntry:
                 with self._repository() as repo:
                     if target.kind == "apply_saved_category":
                         try:
-                            repo.set_item_category(access, target.line, target.selected_category.id)
+                            repo.set_item_category(access, target.line, target.selected_category)
                             notice = "Категория позиции сохранена."
                         except StaleCategory as error:
                             notice = str(error)
@@ -585,8 +591,7 @@ class ExpenseEntry:
                         notice = str(error)
                         browser.navigate(ReportScreen("back"))
                     except InvalidCategory as error:
-                        return PendingInputResult(_reply(str(error) + "\nВведи другое название.", CANCEL_SECTION_ACTION),
-                                                  PendingInputOutcome.RETRY)
+                        return self._report_retry(session, str(error) + "\nВведи другое название.")
                     response = self._report(session, repo, notice)
                 session.request = None
                 session.deadline = self._clock() + _TTL
@@ -594,10 +599,7 @@ class ExpenseEntry:
             if kind == "search_input" and session.browser:
                 query = event.text.strip()
                 if not 0 < len(query) <= 256:
-                    prompt = "Введи название до 256 символов."
-                    response = (self._report_prompt(session, prompt) if session.address.channel == "vk"
-                                else _reply(prompt, CANCEL_SECTION_ACTION))
-                    return PendingInputResult(response, PendingInputOutcome.RETRY)
+                    return self._report_retry(session, "Введи название до 256 символов.")
                 with self._repository() as repo:
                     session.browser.find(repo, access, query)
                     session.request = None
@@ -619,9 +621,7 @@ class ExpenseEntry:
                 except (ValueError, InvalidExpense):
                     prompt = (_MONTH_PROMPT if kind == "month_input"
                               else "Пояс не найден. Введи название IANA, например Asia/Omsk.")
-                    response = (self._report_prompt(session, prompt) if session.address.channel == "vk"
-                                else _reply(prompt, CANCEL_SECTION_ACTION))
-                    return PendingInputResult(response, PendingInputOutcome.RETRY)
+                    return self._report_retry(session, prompt)
                 session.request = None
                 session.deadline = self._clock() + _TTL
                 return PendingInputResult(response, PendingInputOutcome.COMPLETE)

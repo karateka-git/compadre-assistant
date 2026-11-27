@@ -102,7 +102,7 @@ class ExpenseBrowser:
             index = len(self.targets)
             self.targets.append(target)
             cmd = f"/family_expenses browse {token} {self.revision} {index}"
-            if in_menu and suffix and len(label + suffix) > 40:
+            if in_menu and len(label + suffix) > 40:
                 label = label[:39 - len(suffix)].rstrip() + "…"
             actions.append(ReplyAction((label + suffix)[:40], cmd, row=row))
 
@@ -174,6 +174,7 @@ class ExpenseBrowser:
             if not hidden:
                 button("Создать категорию", ReportScreen("create_category"), row)
                 button("Скрытые", ReportScreen("hidden_catalog"), row)
+                row += int(in_menu)
             button("Назад", ReportScreen("back"), row)
         elif screen.kind == "category_settings":
             category = screen.selected_category

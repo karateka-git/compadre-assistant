@@ -93,8 +93,7 @@ class FamilyChannelsTest(unittest.TestCase):
 
     def test_manage_shared_category_catalog_on_both_channels(self) -> None:
         """Участники листают справочник и разрешают конфликт изменения категории между каналами."""
-        import json
-        from compadre_assistant.presentation.vk.bot import _serialize_vk_inline_keyboard
+        from compadre_assistant.presentation.vk.bot import _vk_screen_action_rows
 
         with self._runtime("family") as processor:
             self._joined_family(processor)
@@ -111,13 +110,14 @@ class FamilyChannelsTest(unittest.TestCase):
                     label = next((a.label for a in screen.suggested_actions if a.label.endswith(". " + name)), None)
                     if label:
                         return choose(who, screen, label)
-                    screen = choose(who, screen, "Далее →")
+                    screen = choose(who, screen, "Далее" if who.channel == "vk" else "Далее →")
 
             tg, vk = self.owner_tg, self.guest
             first = catalog(vk)
-            self.assertLessEqual(len(json.loads(_serialize_vk_inline_keyboard(first))["buttons"]), 6)
-            middle = choose(vk, first, "Далее →")
-            self.assertEqual(len(json.loads(_serialize_vk_inline_keyboard(middle))["buttons"]), 6)
+            self.assertTrue(first.view_delivery.screen_actions_in_menu)
+            middle = choose(vk, first, "Далее")
+            rows = _vk_screen_action_rows(middle, max_rows=10)
+            self.assertEqual([button["action"]["label"] for button in rows[4]], ["Ранее", "Далее"])
             self.assertEqual(middle.view_delivery.target_message_id, first.view_delivery.target_message_id)
             choose(vk, middle, "Создать категорию")
             created = self._send(processor, vk, "  Для  кота ")
@@ -548,7 +548,7 @@ class FamilyChannelsTest(unittest.TestCase):
                 positions = choose(card, "Изменить категорию")
                 self.assertFalse(any("Без детализации" in a.label for a in positions.suggested_actions))
                 categories = choose(positions, "2. Наполнитель")
-                more = choose(categories, "Далее →")
+                more = choose(categories, "Далее" if who.channel == "vk" else "Далее →")
                 card = choose(more, next(a.label for a in more.suggested_actions if ". Питомцы" in a.label))
                 self.assertIn("Питомцы — 440 ₽", response_text(card))
                 self.assertIn("Без детализации — 0,10 ₽", response_text(card))

@@ -272,30 +272,35 @@ class FamilyExpenseRepositoryTest(unittest.TestCase):
         self.assertEqual(line.saved_line, ExpenseLineRef(key, 2, 1))
         self.assertIsNone(line.product)
         self.assertIsNone(adjustment.saved_line)
-        self.repo.set_item_category(self.owner, line.saved_line, own["Дом и быт"].id)
-        self.repo.set_item_category(self.author, line.saved_line, own["Дом и быт"].id)
+        self.repo.set_item_category(self.owner, line.saved_line, own["Дом и быт"])
+        self.repo.set_item_category(self.author, line.saved_line, own["Дом и быт"])
         updated = self.repo.card(self.author, key)
         self.assertEqual(updated.items[0], first)
         self.assertEqual(updated.items[2], adjustment)
         self.assertEqual(updated.receipt_total, before.receipt_total)
         self.assertEqual((updated.items[1].amount, updated.items[1].category), (10000, "Дом и быт"))
         with self.assertRaises(InvalidCategory):
-            self.repo.set_item_category(self.author, line.saved_line, own["Прочее"].id)
+            self.repo.set_item_category(self.author, line.saved_line, own["Прочее"])
         fresh = updated.items[1].saved_line
         foreign = self.repo.categories(self.other)[0]
         self.repo.set_category_hidden(self.owner, own["Транспорт"], True)
-        for actor, ref, category in ((self.other, fresh, foreign.id), (self.author, fresh, foreign.id),
-                                     (self.owner, fresh, own["Транспорт"].id),
-                                     (self.owner, ExpenseLineRef(key, 3, 1), own["Прочее"].id)):
+        for actor, ref, category in ((self.other, fresh, foreign), (self.author, fresh, foreign),
+                                     (self.owner, fresh, own["Транспорт"]),
+                                     (self.owner, ExpenseLineRef(key, 3, 1), own["Прочее"])):
             with self.assertRaises(InvalidCategory):
                 self.repo.set_item_category(actor, ref, category)
         self.assertEqual(self.repo.card(self.author, key), updated)
-        self.repo.set_item_category(self.owner, fresh, own["Питомцы"].id)
+        current = self.repo.rename_category(self.author, own["Питомцы"], "Кот")
+        with self.assertRaisesRegex(InvalidCategory, "Категория недоступна"):
+            self.repo.set_item_category(self.owner, fresh, own["Питомцы"])
+        self.assertEqual(self.repo.card(self.author, key), updated)
+        self.repo.set_item_category(self.owner, fresh, current)
+        self.assertEqual(self.repo.card(self.author, key).items[1].category, "Кот")
         with self.assertRaises(InvalidCategory):
-            self.repo.set_item_category(self.owner, line.saved_line, own["Прочее"].id)
+            self.repo.set_item_category(self.owner, line.saved_line, own["Прочее"])
         self.members.leave(2, self.author.family_id, actor_joined_at=self.author.joined_at)
         with self.assertRaises(FamilyAccessEnded):
-            self.repo.set_item_category(self.author, fresh, own["Прочее"].id)
+            self.repo.set_item_category(self.author, fresh, own["Прочее"])
 
     def test_concurrent_reclassification_accepts_one_of_two_new_categories(self) -> None:
         """Независимые соединения изменяют одну исходную редакцию ровно один раз."""
@@ -308,7 +313,7 @@ class FamilyExpenseRepositoryTest(unittest.TestCase):
             with connect_database(self.path) as db:
                 barrier.wait(timeout=5)
                 try:
-                    SQLiteExpenseRepository(db).set_item_category(self.owner, ref, category.id)
+                    SQLiteExpenseRepository(db).set_item_category(self.owner, ref, category)
                 except InvalidCategory:
                     return None
                 return category.id

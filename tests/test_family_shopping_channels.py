@@ -22,6 +22,7 @@ from compadre_assistant.bootstrap import (
 from compadre_assistant.capabilities.family.data.sqlite_expenses import SQLiteExpenseRepository
 from compadre_assistant.capabilities.family.data.sqlite_family_repository import SQLiteFamilyRepository
 from compadre_assistant.capabilities.family.domain.expenses import ExpenseAccess, ExpenseItem, ExpensePurchase, ExpenseSource
+from compadre_assistant.capabilities.family.domain.invitations import ManageInvitations
 from compadre_assistant.capabilities.family.domain.shopping import ManageShopping, ShoppingItem, ShoppingItemStatus
 from compadre_assistant.capabilities.family.presentation.handler import FamilyCapability
 from compadre_assistant.capabilities.family.presentation.shopping import (
@@ -876,6 +877,128 @@ class VkFamilyShoppingTest(unittest.TestCase):
         self._single_reply(lambda: self._send("Europe/Moscow"), "Расходы семьи")
         self.assertGreater(self.last_cmid, cmid)
         self._expense_menu_edit("Часовой пояс", self.last_cmid, "Europe/Moscow")
+
+    def test_expense_category_catalog_uses_menu_and_restores_parent_page(self) -> None:
+        """Каталог сохраняет страницы, различает длинные имена и защищает системную категорию."""
+        self._send("/family")
+        self._send("/family_create")
+        self._send("Дом")
+        common = "Длинное название семейной категории, общее начало"
+        first, second = f"{common} один", f"{common} два"
+        with connect_database(self.database) as db:
+            member = db.execute("SELECT * FROM family_members").fetchone()
+            access = ExpenseAccess(member["family_id"], member["app_user_id"], datetime.fromisoformat(member["joined_at"]))
+            repo = SQLiteExpenseRepository(db)
+            for name in ("Узоры", first, second, "Назад"):
+                repo.create_category(access, name)
+
+        self._menu_press("Расходы")
+        cmid = self.last_cmid
+        self._expense_menu_edit("Настроить категории", cmid, "Страница 1 из 4")
+        for page in (2, 3, 4):
+            catalog = self._expense_menu_edit("Далее", cmid, f"Страница {page} из 4")
+        self.assertIn(f"13. {first}\n14. {second}\n15. Назад", catalog["message"])
+        numbered = list(self._visible_menu())[:3]
+        self.assertEqual(numbered[0][4:], numbered[1][4:])
+        self.assertTrue(all(len(label) <= 40 for label in numbered))
+        self.assertEqual(numbered[2], "15. Назад")
+        self._expense_menu_edit(numbered[1], cmid, f"{second}\nДоступна для новых трат.")
+        self._expense_menu_edit("Скрыть", cmid, f"«{second}» скрыта. Прежние расходы остались в отчётах.")
+        self._expense_menu_edit("Создать категорию", cmid, "Введи название новой категории.")
+        self._single_reply(lambda: self._send(second), "Категория уже есть в скрытых.",
+                           labels=["Отмена", "Помощь"])
+        self._single_reply(lambda: self._menu_press("Отмена"), "Ввод отменён.", labels=["Вернуться", "Помощь"])
+        self._single_reply(lambda: self._menu_press("Вернуться"), "Страница 4 из 4")
+        cmid = self.last_cmid
+        self._expense_menu_edit("Скрытые", cmid, f"1. {second}")
+        selected = next(label for label in self._visible_menu() if label.startswith("1. "))
+        self._expense_menu_edit(selected, cmid, "Скрыта из списка для новых трат.")
+        self._expense_menu_edit("Переименовать", cmid, "Введи новое название. Оно появится и в прошлых чеках.")
+        self._single_reply(lambda: self._send("продукты"), "В семье уже есть категория с таким названием.",
+                           labels=["Отмена", "Помощь"])
+        self._single_reply(lambda: self._send("Зоомагазин"), "Зоомагазин\nСкрыта из списка для новых трат.",
+                           labels=["Переименовать", "Вернуть", "Назад", "Помощь"])
+        cmid = self.last_cmid
+        self._expense_menu_edit("Вернуть", cmid, "Скрытых категорий пока нет.")
+        self.assertEqual(list(self._visible_menu()), ["Назад", "Помощь"])
+        self._expense_menu_edit("Назад", cmid, "Страница 4 из 4")
+        self._expense_menu_edit("Создать категорию", cmid, "Введи название новой категории.")
+        self._single_reply(lambda: self._send("  зоомагазин  "), "Зоомагазин\nДоступна для новых трат.")
+        cmid = self.last_cmid
+        self._expense_menu_edit("Назад", cmid, "Страница 4 из 4")
+        self._expense_menu_edit("Ранее", cmid, "Страница 3 из 4")
+        self._expense_menu_edit("11. Прочее", cmid, "Бот выбирает эту категорию, если не может определить другую.")
+        self.assertEqual(list(self._visible_menu()), ["Назад", "Помощь"])
+        self._expense_menu_edit("Назад", cmid, "Страница 3 из 4")
+        self._expense_menu_edit("Назад", cmid, "Расходы семьи")
+
+    def test_saved_expense_category_menu_checks_concurrent_line_and_category_changes(self) -> None:
+        """По чеку сохраняется только выбранная строка с актуальной категорией."""
+        self._send("/family")
+        self._send("/family_create")
+        self._send("Дом")
+        product = "Длинное название сохранённой позиции, одинаковое начало"
+        with connect_database(self.database) as db:
+            member = db.execute("SELECT * FROM family_members").fetchone()
+            access = ExpenseAccess(member["family_id"], member["app_user_id"], datetime.fromisoformat(member["joined_at"]))
+            guest = create_user_identity_service(db).register_with_name(IncomingIdentity("telegram", "301", "301"),
+                                                                        display_name="Участник")
+            invites = ManageInvitations(SQLiteFamilyRepository(db))
+            invites.join(guest.id, invites.issue(access.app_user_id, access.family_id).code)
+            joined_at = db.execute("SELECT joined_at FROM family_members WHERE app_user_id=?", (guest.id,)).fetchone()[0]
+            guest_access = ExpenseAccess(access.family_id, guest.id, datetime.fromisoformat(joined_at))
+            repo = SQLiteExpenseRepository(db)
+            categories = {category.name: category for category in repo.categories(access)}
+            repo.set_category_hidden(access, categories["Кафе и доставка еды"], True)
+            items = tuple(ExpenseItem("Продукты", f"Товар {i}", 10000) for i in range(1, 5))
+            items += (ExpenseItem("Продукты", f"{product} один", 10000),
+                      ExpenseItem("Продукты", f"{product} два", 10000))
+            purchase = repo.save(access, "saved-for-edit", 1, ExpensePurchase(
+                date(2026, 11, 23), ExpenseSource.PHOTO, items, "Сохранённый чек", 70000,
+            ))
+
+        self._menu_press("Расходы")
+        cmid = self.last_cmid
+        self._expense_menu_edit("Выбрать период", cmid, "Период отчёта")
+        self._expense_menu_edit("Другой месяц", cmid, "Введи месяц и год цифрами")
+        self._single_reply(lambda: self._send("11.2026"), "Всего 700 ₽")
+        cmid = self.last_cmid
+        self._expense_menu_edit("История покупок", cmid, "История покупок · ноябрь 2026")
+        self._expense_menu_edit("1. 23.11 Сохранённый чек · 700 ₽", cmid, "Итог чека — 700 ₽")
+        self._expense_menu_edit("Изменить категорию", cmid, "Страница 1 из 2")
+        positions = self._expense_menu_edit("Далее", cmid, "Страница 2 из 2")
+        self.assertIn(f"5. {product} один — 100 ₽", positions["message"])
+        self.assertIn(f"6. {product} два — 100 ₽", positions["message"])
+        numbered = list(self._visible_menu())[:2]
+        self.assertEqual(numbered[0][3:], numbered[1][3:])
+        self._expense_menu_edit(numbered[0], cmid, f"5. {product} один")
+        self.assertFalse(any("Кафе и доставка еды" in label for label in self._visible_menu()))
+        self._expense_menu_edit("Назад", cmid, "Страница 2 из 2")
+        self._expense_menu_edit(numbered[0], cmid, "Выбери новую категорию.")
+
+        with connect_database(self.database) as db:
+            repo = SQLiteExpenseRepository(db)
+            before = repo.card(access, purchase)
+            repo.set_item_category(guest_access, before.items[4].saved_line, categories["Досуг"])
+        conflict = self._expense_menu_edit("2. Транспорт", cmid, "Позиция уже изменилась.")
+        self.assertIn("Досуг — 100 ₽", conflict["message"])
+        self.assertIn("Итог чека — 700 ₽", conflict["message"])
+        self._expense_menu_edit("Изменить категорию", cmid, "Выбери позицию")
+        self._expense_menu_edit("Далее", cmid, "Страница 2 из 2")
+        self._expense_menu_edit(numbered[0], cmid, "Выбери новую категорию.")
+        with connect_database(self.database) as db:
+            SQLiteExpenseRepository(db).rename_category(guest_access, categories["Транспорт"], "Дорога")
+        self._expense_menu_edit("2. Транспорт", cmid, "Категория недоступна. Выбери другую.")
+        saved = self._expense_menu_edit("2. Дорога", cmid, "Категория позиции сохранена.")
+        self.assertIn("Дорога — 100 ₽", saved["message"])
+        self.assertIn("Итог чека — 700 ₽", saved["message"])
+        self._expense_menu_edit("Назад", cmid, "История покупок · ноябрь 2026")
+        with connect_database(self.database) as db:
+            after = SQLiteExpenseRepository(db).card(access, purchase)
+            self.assertEqual(after.receipt_total, before.receipt_total)
+            self.assertEqual(after.items[:4] + after.items[5:], before.items[:4] + before.items[5:])
+            self.assertEqual(after.items[4].category, "Дорога")
+            self.assertEqual(after.items[4].saved_line.revision, before.items[4].saved_line.revision + 2)
 
     def test_expense_entry_offers_stepwise_input_in_bottom_menu(self) -> None:
         """VK доставляет запрос чека и выбор способа ввода одним сообщением."""
