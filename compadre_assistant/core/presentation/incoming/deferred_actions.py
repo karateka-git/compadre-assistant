@@ -8,7 +8,7 @@ from threading import Event, Lock
 from uuid import uuid4
 
 from compadre_assistant.core.presentation.incoming.events import ReplyAddress
-from compadre_assistant.core.presentation.incoming.ports import IncomingResponse
+from compadre_assistant.core.presentation.incoming.ports import CancellableAction, IncomingResponse, PreparedResult
 from compadre_assistant.core.presentation.message_content import text_content
 
 
@@ -25,6 +25,9 @@ class DeferredAction:
     request_id: str = field(default_factory=lambda: uuid4().hex)  # Привязывает кнопку отмены к работе.
     cancelled: Event = field(default_factory=Event, repr=False)
     submitted: bool = False  # Исполнитель занял слот до выхода сетевого вызова.
+    exits: tuple[str, ...] = ()  # Разрешённые владельцем переходы без отмены работы.
+    detached: bool = False  # Чат освобождён, слот пула остаётся за работой.
+    result_claimed: bool = False  # Отделённый результат также может быть принят только один раз.
 
 
 class DeferredActions:
@@ -44,15 +47,23 @@ class DeferredActions:
         with self._lock:
             return self._actions.get(address)
 
-    def reserve(self, address: ReplyAddress, app_user_id: int, external_user_id: str | None) -> DeferredAction | None:
+    def reserve(self, address: ReplyAddress, app_user_id: int, external_user_id: str | None,
+                *, exits: tuple[str, ...] = ()) -> DeferredAction | None:
         """Занимает место до отправки квитанции; None означает отсутствие свободного слота."""
         with self._lock:
             if self._closed or len(self._slots) >= self._capacity or address in self._actions:
                 return None
-            action = DeferredAction(address, app_user_id, external_user_id)
+            action = DeferredAction(address, app_user_id, external_user_id, exits=exits)
             self._slots.add(action)
             self._actions[address] = action
             return action
+
+    def detach(self, action: DeferredAction) -> None:
+        """Освобождает чат для разрешённого перехода, сохраняя работу в пуле."""
+        with self._lock:
+            if self._actions.get(action.address) is action:
+                del self._actions[action.address]
+                action.detached = True
 
     def cancel(self, action: DeferredAction) -> bool:
         """Снимает только переданное поколение и помечает его результат недействительным."""
@@ -60,9 +71,10 @@ class DeferredActions:
             return self._cancel_locked(action)
 
     def _cancel_locked(self, action: DeferredAction) -> bool:
-        if self._actions.get(action.address) is not action:
+        if self._actions.get(action.address) is action:
+            del self._actions[action.address]
+        elif not action.detached or action not in self._slots:
             return False
-        del self._actions[action.address]
         action.cancelled.set()
         if not action.submitted:
             self._slots.discard(action)
@@ -70,8 +82,8 @@ class DeferredActions:
 
     def after_delivery(
         self, action: DeferredAction, delivered: bool,
-        work: Callable[[Callable[[], bool]], IncomingResponse],
-        finish: Callable[[IncomingResponse], None],
+        work: CancellableAction,
+        finish: Callable[[IncomingResponse | PreparedResult], None],
         on_released: Callable[[], None] | None = None,
     ) -> None:
         """Запускает работу после успешной квитанции либо освобождает её место.
@@ -84,7 +96,7 @@ class DeferredActions:
             on_released: Уведомление об освобождении чата без команды отмены.
         """
         with self._lock:
-            if self._actions.get(action.address) is not action or action.submitted:
+            if action not in self._slots or action.cancelled.is_set() or action.submitted:
                 return
             if not delivered:
                 self._cancel_locked(action)
@@ -97,18 +109,23 @@ class DeferredActions:
                     self._cancel_locked(action)
                     self._slots.discard(action)
                     _LOGGER.error("Deferred input executor could not start work")
-        self._notify_released(on_released)
+        if not action.detached:
+            self._notify_released(on_released)
 
     def claim_result(self, action: DeferredAction) -> bool:
         """Освобождает чат в момент передачи результата, если отмена не успела первой."""
         with self._lock:
-            if self._actions.get(action.address) is not action:
+            if action not in self._slots or action.cancelled.is_set() or action.result_claimed:
                 return False
-            del self._actions[action.address]
+            if self._actions.get(action.address) is action:
+                del self._actions[action.address]
+            elif not action.detached:
+                return False
+            action.result_claimed = True
             return True
 
-    def _run(self, action: DeferredAction, work: Callable[[Callable[[], bool]], IncomingResponse],
-             finish: Callable[[IncomingResponse], None], on_released: Callable[[], None] | None) -> None:
+    def _run(self, action: DeferredAction, work: CancellableAction,
+             finish: Callable[[IncomingResponse | PreparedResult], None], on_released: Callable[[], None] | None) -> None:
         try:
             if action.cancelled.is_set():
                 return
@@ -123,7 +140,7 @@ class DeferredActions:
             _LOGGER.error("Deferred input reply failed: error_type=%s", type(error).__name__)
         finally:
             with self._lock:
-                notify = not action.cancelled.is_set()
+                notify = not action.detached and not action.cancelled.is_set()
                 self._cancel_locked(action)
                 self._slots.discard(action)
             if notify:
@@ -144,6 +161,6 @@ class DeferredActions:
         """Останавливает приём, отменяет текущие поколения и ждёт выхода исполнителей."""
         with self._lock:
             self._closed = True
-            for action in tuple(self._actions.values()):
+            for action in tuple(self._slots):
                 self._cancel_locked(action)
         self._executor.shutdown(wait=True)

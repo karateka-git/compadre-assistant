@@ -1236,6 +1236,74 @@ class VkFamilyShoppingTest(unittest.TestCase):
                                         "family_expense_categories c ON c.id=i.category_id").fetchone()[:],
                              ("Продукты", 45000))
 
+    def test_late_expense_recognition_keeps_shopping_menu_and_only_offers_current_draft(self) -> None:
+        """Уход в покупки освобождает чат, а отмена и новый расход исключают старый результат."""
+        self._send("/family")
+        self._send("/family_create")
+        self._send("Дом")
+        started, release, finished = Event(), Event(), Event()
+        now = 0
+        entry = self.processor._registry.by_id("family")._expense_entry
+        self.enterContext(patch.object(entry, "_clock", lambda: now))
+        purchase = ExpensePurchase(date(2026, 11, 24), ExpenseSource.TEXT, (ExpenseItem("Продукты", "Хлеб", 10000),))
+        fail = False
+
+        def recognize(*args):
+            started.set()
+            if not release.wait(5):
+                raise RuntimeError("Тест не освободил распознаватель")
+            if fail:
+                raise ExpenseRecognitionError
+            return purchase
+
+        run = self.processor._deferred_actions._run
+
+        def run_and_signal(*args):
+            try:
+                run(*args)
+            finally:
+                finished.set()
+
+        self.enterContext(patch("compadre_assistant.bootstrap.ReceiptRecognizer.recognize", side_effect=recognize))
+        self.enterContext(patch.object(self.processor._deferred_actions, "_run", side_effect=run_and_signal))
+        for scenario in ("cancel", "new", "error", "late"):
+            with self.subTest(scenario=scenario):
+                started.clear()
+                release.clear()
+                finished.clear()
+                fail = scenario == "error"
+                self._send("/family_expenses")
+                self._menu_press("Добавить расход")
+                self._send("Хлеб 100")
+                self.assertTrue(started.wait(5))
+                if scenario == "cancel":
+                    self._single_reply(lambda: self._menu_press("Отмена"), "Обработка отменена")
+                self._send("/family_shopping")
+                self.assertIn("Добавить", self._visible_menu())
+                if scenario == "new":
+                    self._send("/family_expenses")
+                    self._menu_press("Добавить расход")
+                if scenario == "late":
+                    self._menu_press("Добавить")
+                    now += 601
+                menu = self._visible_menu().copy()
+                before = len(self.calls)
+                release.set()
+                self.assertTrue(finished.wait(5))
+                self.assertEqual(self._visible_menu(), menu)
+                self.assertFalse(self.calls[before:])
+                if scenario == "late":
+                    self._send("Овсянка")
+                    self.assertTrue(any("Овсянка" in str(call) for call in self.calls[before:]))
+                    now += 599
+                self._send("/family_expenses")
+                self.assertEqual("Продолжить черновик" in self._visible_menu(), scenario == "late")
+        self._menu_press("Продолжить черновик")
+        self.assertIn("Сохранить", self._visible_menu())
+        now += 1
+        self._send("/family_expenses")
+        self.assertNotIn("Продолжить черновик", self._visible_menu())
+
     def test_expense_photo_input_retries_extra_attachment_and_recovers_from_recognition_error(self) -> None:
         """Лишние фото не запускают разбор, а одно фото даёт результат и новое меню."""
         self._send("/family")

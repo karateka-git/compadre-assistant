@@ -472,8 +472,19 @@ class CapabilityMode(StrEnum):
     COMPLETE = "complete"  # Завершить текущий сценарий; одноразовый вход сохраняет прежний режим.
 
 
+@dataclass(frozen=True, slots=True)
+class PreparedResult:
+    """Применяет подготовленный результат после окончательной проверки допуска и отмены.
+
+    apply получает True для ещё открытого шага. После ухода с него владелец
+    может оставить доступный результат без доставки в занятый другим экраном чат.
+    """
+
+    apply: Callable[[bool], IncomingResponse | None]
+
+
 # Исполнитель получает предикат отмены текущего поколения.
-CancellableAction = Callable[[Callable[[], bool]], IncomingResponse]
+CancellableAction = Callable[[Callable[[], bool]], IncomingResponse | PreparedResult]
 
 
 @dataclass(frozen=True, slots=True)
@@ -541,6 +552,9 @@ class PendingInputResult:
     action: Callable[[], IncomingResponse] | None = None  # Долгое действие после атомарного принятия ввода.
     # Возвращает ответ исполнителя; переданный предикат сообщает об отмене.
     cancellable_action: CancellableAction | None = field(default=None, repr=False)
+
+    # Явные переходы владельца, при которых принятая работа продолжается в фоне.
+    background_exits: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         """Запрещает внешнее действие до окончательного принятия значения."""

@@ -531,7 +531,12 @@ class FamilyCapability(
                 family = families.find_for_member(app_user_id)
                 try:
                     access = self._expense_access(families, family, app_user_id)
-                    return self._expense_entry.continue_input(context, event, access, pending)
+                    result = self._expense_entry.continue_input(context, event, access, pending)
+                    if result.cancellable_action is not None:
+                        return replace(result, background_exits=(
+                            self.descriptor.entry.name, SHOPPING_COMMAND, EXPENSES, MEMBERS_COMMAND, _INVITE, "/exit",
+                        ))
+                    return result
                 except FamilyAccessEnded:
                     return PendingInputResult(self._expense_access_ended(event), PendingInputOutcome.COMPLETE)
         if command == ADD_COMMAND:

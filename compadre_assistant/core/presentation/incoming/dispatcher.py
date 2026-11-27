@@ -25,7 +25,7 @@ from compadre_assistant.core.presentation.incoming.ports import (
     PendingConfirmation, ConfirmationQueryResult, PendingConfirmationQueryPort, CommandMenu,
     CommandMenuUpdate, CommandMenuUpdateHandler, ReplyAction,
     CapabilityHelp, CommandSuggestion, ContextualCommandQueryPort, HelpSection,
-    ReplyActionRecoveryPort, ResponseView, ScreenHelpPort, SectionActionsQueryPort,
+    PreparedResult, ReplyActionRecoveryPort, ResponseView, ScreenHelpPort, SectionActionsQueryPort,
 )
 from compadre_assistant.core.presentation.incoming.pending_input import PendingInput, PendingInputStore
 from compadre_assistant.core.presentation.incoming.registry import CapabilityRegistry
@@ -788,7 +788,7 @@ class IncomingMessageDispatcher:
         if isinstance(result, PendingInputResult):
             try:
                 if result.cancellable_action is not None:
-                    return result.cancellable_action(lambda: False)
+                    return self._run_immediately(event, result.cancellable_action)
                 return result.action() if result.action is not None else result.response
             except Exception as error:
                 LOGGER.exception("Accepted pending input action failed")
@@ -827,6 +827,11 @@ class IncomingMessageDispatcher:
                 text = ""
         parsed = ParsedChatCommand.parse(text) if allow_cancel else None
         is_author = event.external_user_id is not None and action.external_user_id == event.external_user_id
+        if allow_cancel and is_author and text.strip() in action.exits:
+            user = self._user_identity_service.resolve_without_touch(_incoming_identity_from_event(event))
+            if user and user.id == action.app_user_id:
+                actions.detach(action)
+                return None
         if parsed is not None and parsed.command is ChatCommand.HELP:
             user = self._user_identity_service.resolve_without_touch(_incoming_identity_from_event(event)) if is_author else None
             can_cancel = user is not None and user.id == action.app_user_id
@@ -1278,10 +1283,18 @@ class IncomingMessageDispatcher:
         if result.cancellable_action is not None and self._can_defer(event, completion_handler):
             return self._defer_action(
                 event, user.id, pending.owner_id, pending.required_mode, result.response,
-                result.cancellable_action, completion_handler, pending=pending,
+                result.cancellable_action, completion_handler, pending=pending, exits=result.background_exits,
             )
         if result.outcome is PendingInputOutcome.COMPLETE:
             self._pending_inputs.clear(event.reply_address, pending.request_id)
+        return result
+
+    def _run_immediately(self, event: IncomingEvent, work: CancellableAction) -> IncomingResponse:
+        result = work(lambda: False)
+        if isinstance(result, PreparedResult):
+            return result.apply(True) or self.resume_navigation(event, IncomingResponse(
+                text_content("Этот шаг уже закрыт. Выбери действие в текущем разделе.")
+            ))
         return result
 
     def _can_defer(self, event: IncomingEvent, completion_handler: ChannelCompletionHandler | None) -> bool:
@@ -1292,11 +1305,12 @@ class IncomingMessageDispatcher:
         self, event: IncomingEvent, app_user_id: int, capability_id: str,
         required_mode: str | None, receipt: IncomingResponse, work: CancellableAction,
         completion_handler: ChannelCompletionHandler | None, *, pending: PendingInput | None = None,
+        exits: tuple[str, ...] = (),
     ) -> IncomingResponse:
         """Под блокировкой чата резервирует работу и возвращает квитанцию без сети."""
         actions, may_finish = self._deferred_actions, self._deferred_access
         assert actions is not None and completion_handler is not None and may_finish is not None
-        action = actions.reserve(event.reply_address, app_user_id, event.external_user_id)
+        action = actions.reserve(event.reply_address, app_user_id, event.external_user_id, exits=exits)
         if action is None:
             return self.resume_navigation(event, IncomingResponse(text_content(
                 "Обработка сейчас занята. Попробуй ещё раз немного позже."
@@ -1310,13 +1324,15 @@ class IncomingMessageDispatcher:
         pending_inputs = self._pending_inputs
         refresh_menu = self._deferred_menu_refresh
 
-        def finish(response: IncomingResponse) -> None:
+        def finish(result: IncomingResponse | PreparedResult) -> None:
             with pending_inputs.lock(action.address):
                 if action.cancelled.is_set() or not may_finish(origin, app_user_id, capability_id, required_mode):
                     return
                 if not actions.claim_result(action):
                     return
-            completion_handler(BackgroundReply(action.address, response))
+                response = result.apply(not action.detached) if isinstance(result, PreparedResult) else result
+            if response is not None and not action.detached:
+                completion_handler(BackgroundReply(action.address, response))
 
         def refresh_after_release() -> None:
             if refresh_menu is not None:
@@ -1586,7 +1602,7 @@ class IncomingMessageDispatcher:
             result = capability.handle(context, event)
             if result.cancellable_action is not None:
                 if not self._can_defer(event, completion_handler):
-                    return result.cancellable_action(lambda: False)
+                    return self._run_immediately(event, result.cancellable_action)
                 with self._pending_inputs.lock(event.reply_address):
                     if busy := self._busy_response(event, allow_cancel=False):
                         return busy

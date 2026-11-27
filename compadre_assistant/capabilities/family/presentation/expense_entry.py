@@ -8,6 +8,7 @@ from decimal import Decimal, InvalidOperation
 from threading import RLock
 from time import monotonic
 from uuid import uuid4
+from weakref import WeakValueDictionary
 from zoneinfo import ZoneInfo
 
 from ..domain.expenses import ExpenseAccess, ExpenseCategoryUnavailable, ExpenseItem, ExpensePurchase, ExpenseRepository, ExpenseSource, InvalidExpense
@@ -20,7 +21,7 @@ from compadre_assistant.core.presentation.incoming.menu import HELP_SECTION_ACTI
 from compadre_assistant.core.presentation.incoming.pending_input import PendingInput
 from compadre_assistant.core.presentation.incoming.ports import (
     CANCEL_SECTION_ACTION, HandlerContext, IncomingResponse, PendingInputOutcome, PendingInputResult, ReplyAction,
-    ResponseView,
+    PreparedResult, ResponseView,
 )
 from compadre_assistant.core.presentation.message_content import compose_content, text_content
 from .expense_browser import ExpenseBrowser, ReportScreen
@@ -84,7 +85,7 @@ class _CategoryPicker:
     back: _DraftScreen | None = None
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, weakref_slot=True)
 class _Session:
     access: ExpenseAccess
     mode: int | None
@@ -99,6 +100,7 @@ class _Session:
     deadline: float = 0
     request: str | None = None
     manual_available: bool = False
+    recognizing: bool = False  # До готовности результата срок черновика ещё не начался.
     manual_date: date | None = None
     manual_name: str | None = None
     browser: ExpenseBrowser | None = None
@@ -147,10 +149,12 @@ class ExpenseEntry:
         self._lock = RLock()
         self._sessions: dict[ReplyAddress, _Session] = {}
         self._drafts: dict[ReplyAddress, _Draft] = {}
+        # Поколение доступно, пока сеанс удерживает текущий экран или исполнитель.
+        self._latest_entry: WeakValueDictionary[ReplyAddress, _Session] = WeakValueDictionary()
 
     def _fresh(self, address: ReplyAddress, access: ExpenseAccess, mode: int | None) -> _Session:
         for key, old in list(self._sessions.items()):
-            if old.deadline <= self._clock():
+            if old.deadline <= self._clock() and not old.recognizing:
                 del self._sessions[key]
         for key, draft in list(self._drafts.items()):
             if draft.deadline <= self._clock():
@@ -378,12 +382,14 @@ class ExpenseEntry:
                     draft = self._available_draft(session)
                     if draft is None:
                         return self._expired(access)
+                    self._latest_entry[session.address] = session
                     session.draft = draft
                     session.deadline = draft.deadline
                     session.browser = None
                     return self._show_draft(session, _DraftScreen("view"), update=session.address.channel != "vk")
                 session.deadline = self._clock() + _TTL
                 if target.kind == "add":
+                    self._latest_entry[session.address] = session
                     session.browser = None
                     return self._ask(context, event, session, "recognize", _RECOGNIZE_PROMPT, images=True, update=True)
                 if target.kind in ("create_category", "rename_category"):
@@ -679,7 +685,7 @@ class ExpenseEntry:
         session.picker = None
         return self._update(session, purchase, update_screen=update)
 
-    def _update(self, session, purchase, *, update_screen=False):
+    def _store_draft(self, session, purchase):
         purchase.reconciled_items()
         session.deadline = self._clock() + _TTL
         previous = session.draft
@@ -687,6 +693,9 @@ class ExpenseEntry:
                                previous.revision + 1 if previous else 1, purchase, session.deadline)
         self._drafts[session.address] = session.draft
         session.request = None
+
+    def _update(self, session, purchase, *, update_screen=False):
+        self._store_draft(session, purchase)
         return self._show_draft(session, _DraftScreen("view", session.review_page), update=update_screen)
 
     def continue_input(self, context: HandlerContext, event: IncomingEvent, access: ExpenseAccess,
@@ -781,8 +790,6 @@ class ExpenseEntry:
                     return self._retry(session, "Пришли одно фото или текст.", self._manual_action(session))
                 with self._repository() as repo:
                     today = datetime.now(ZoneInfo(repo.timezone(access))).date()
-                session.request = None
-                session.manual_available = False
                 return PendingInputResult(_reply("Разбираю расход."), PendingInputOutcome.COMPLETE,
                     cancellable_action=lambda cancelled: self._recognize(event, session, today, cancelled))
             try:
@@ -826,6 +833,11 @@ class ExpenseEntry:
         return self._update(session, purchase)
 
     def _recognize(self, event, session, today, cancelled):
+        # При занятом пуле ядро оставляет исходный запрос для повтора.
+        with self._lock:
+            session.request = None
+            session.manual_available = False
+            session.recognizing = True
         try:
             if self._recognizer is None or cancelled():
                 raise ExpenseRecognitionError
@@ -833,27 +845,46 @@ class ExpenseEntry:
                 categories = repo.categories(session.access)
             value = event.images[0].read_bytes() if event.images else event.text
             purchase = self._recognizer.recognize(value, today, categories)
-            with self._lock:
-                if cancelled() or self._sessions.get(event.reply_address) is not session:
-                    return self._expired(session.access)
-                with self._repository() as repo:
-                    current = {c.id: c.name for c in repo.categories(session.access)}
-                purchase = replace(purchase, items=tuple(
-                    replace(item, category=current[item.category_id]) if item.category_id in current else item
-                    for item in purchase.items))
-                return self._update(session, purchase)
+            purchase.reconciled_items()
         except (ImageLoadError, ExpenseRecognitionError, FamilyAccessEnded, InvalidExpense):
+            purchase = None
+        finally:
             with self._lock:
-                if cancelled() or self._sessions.get(event.reply_address) is not session:
-                    return self._expired(session.access)
-                session.manual_available = True
-                session.deadline = self._clock() + _TTL
-                in_menu = session.address.channel == "vk"
-                expenses = expenses_action(session.access.family_id)
-                actions = (_action("Ввести пошагово", "manual " + session.token), expenses)
-                if in_menu:
-                    actions = (actions[0], replace(expenses, scope=ActionScope.SCREEN), _MENU_HELP)
-                response = _reply("Не удалось разобрать расход.\n\n"
-                                  "Выбери «Ввести пошагово» или открой «Расходы» → «Добавить расход», чтобы отправить его ещё раз.",
-                                  *actions)
-                return session.screen(response, actions_in_menu=True) if in_menu else response
+                session.recognizing = False
+                if not cancelled():
+                    session.deadline = self._clock() + _TTL
+        return PreparedResult(lambda foreground: self._finish_recognition(session, purchase, foreground))
+
+    def _finish_recognition(self, session: _Session, purchase: ExpensePurchase | None,
+                            foreground: bool) -> IncomingResponse | None:
+        with self._lock:
+            if self._latest_entry.get(session.address) is not session:
+                return None
+            current_screen = foreground and self._sessions.get(session.address) is session
+            try:
+                with self._repository() as repo:
+                    categories = {c.id: c.name for c in repo.categories(session.access)}
+            except FamilyAccessEnded:
+                return _reply("Доступ к семье завершён. Открой семью для актуальных действий.",
+                              ReplyAction("Семья", "/family")) if current_screen else None
+            if purchase is not None:
+                purchase = replace(purchase, items=tuple(
+                    replace(item, category=categories[item.category_id]) if item.category_id in categories else item
+                    for item in purchase.items))
+                if current_screen:
+                    return self._update(session, purchase)
+                self._store_draft(session, purchase)
+                return None
+            if not current_screen:
+                return None
+            session.manual_available = True
+            session.deadline = self._clock() + _TTL
+            in_menu = session.address.channel == "vk"
+            expenses = expenses_action(session.access.family_id)
+            actions = (_action("Ввести пошагово", "manual " + session.token), expenses)
+            if in_menu:
+                actions = (actions[0], replace(expenses, scope=ActionScope.SCREEN), _MENU_HELP)
+            response = _reply("Не удалось разобрать расход.\n\n"
+                              "Выбери «Ввести пошагово» или открой «Расходы» → «Добавить расход», чтобы отправить его ещё раз.",
+                              *actions)
+            return session.screen(response, actions_in_menu=True) if in_menu else response
