@@ -439,12 +439,6 @@ class VkApiClient:
         params = {"peer_ids": str(peer_id)}
         if format_data is not None:
             params["format_data"] = format_data
-        without_inline = keyboard is None
-        if keyboard is not None:
-            try:
-                without_inline = json.loads(keyboard).get("inline") is False
-            except (ValueError, AttributeError):
-                pass
         result = self._send_message(params, text=text, random_id=random_id, keyboard=keyboard)
         item = result[0] if isinstance(result, list) and len(result) == 1 else None
         if isinstance(item, dict) and type(item.get("peer_id")) is int and item["peer_id"] == peer_id:
@@ -456,11 +450,7 @@ class VkApiClient:
                 raise VkBotError("VK did not send editable message to its recipient")
             cmid = item.get("conversation_message_id")
             if type(cmid) is int and cmid > 0:
-                if without_inline:
-                    with self._inline_lock:
-                        self._managed_without_inline[peer_id, cmid] = None
-                        if len(self._managed_without_inline) > 4096:
-                            self._managed_without_inline.popitem(last=False)
+                self._remember_managed_keyboard(peer_id, cmid, keyboard)
                 return cmid
         raise VkBotError("VK send returned no confirmed conversation message ID")
 
@@ -477,13 +467,13 @@ class VkApiClient:
     def edit_message(
         self, *, peer_id: int, conversation_message_id: int, text: str, keyboard: str | None,
     ) -> None:
-        """За один вызов заменяет обычный текст сообщения и его inline-кнопки.
+        """За один вызов заменяет текст сообщения и переданную клавиатуру.
 
         Args:
             peer_id: Диалог, в котором был доставлен редактируемый ответ.
             conversation_message_id: ID сообщения внутри этого диалога.
             text: Новый текст без format_data.
-            keyboard: Новая inline-клавиатура или None для снятия кнопок.
+            keyboard: Новая клавиатура сообщения или меню, либо None для снятия кнопок.
 
         Raises:
             VkBotError: VK не подтвердил изменение сообщения.
@@ -494,9 +484,25 @@ class VkApiClient:
         }).get("response")
         if type(result) is not int or result != 1:
             raise VkBotError("VK did not confirm message edit")
+        self._remember_managed_keyboard(peer_id, conversation_message_id, keyboard)
+
+    def _remember_managed_keyboard(self, peer_id: int, cmid: int, keyboard: str | None) -> None:
+        """Учитывает подтверждённое расположение кнопок для последующей очистки."""
+        without_inline = keyboard is None
         if keyboard is not None:
-            with self._inline_lock:
-                self._managed_without_inline.pop((peer_id, conversation_message_id), None)
+            try:
+                without_inline = json.loads(keyboard).get("inline") is False
+            except (ValueError, AttributeError):
+                pass
+        with self._inline_lock:
+            key = peer_id, cmid
+            if without_inline:
+                self._managed_without_inline[key] = None
+                self._managed_without_inline.move_to_end(key)
+                if len(self._managed_without_inline) > 4096:
+                    self._managed_without_inline.popitem(last=False)
+            else:
+                self._managed_without_inline.pop(key, None)
 
     def answer_message_event(self, *, event_id: str, user_id: int, peer_id: int) -> None:
         """Подтверждает нажатие callback-кнопки до обработки действия.
@@ -538,6 +544,9 @@ class VkApiClient:
         if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
             return
         message = items[0]
+        stored_keyboard = message.get("keyboard")
+        if managed and isinstance(stored_keyboard, dict) and stored_keyboard.get("inline") is False:
+            return
         message_id = message.get("id")
         if not isinstance(message_id, int) or isinstance(message_id, bool):
             return
@@ -679,7 +688,7 @@ def _handle_update(
         peer_id=peer_id,
         response=result,
         logger=logger,
-        deliver_menu=_menu_delivery_for_event(deliver_menu, incoming_message),
+        deliver_menu=_menu_delivery_for_event(deliver_menu, incoming_message, result),
     )
 
 
@@ -738,7 +747,9 @@ def _handle_message_event(
     if not callable(select_action):
         return
     cmid = data.get("conversation_message_id")
-    source_id = str(cmid) if type(cmid) is int and cmid > 0 else None
+    if cmid is not None and (type(cmid) is not int or cmid <= 0):
+        return
+    source_id = str(cmid) if cmid is not None else None
     event = IncomingEvent(
         channel="vk", chat_id=str(peer_id), message_id=event_id,
         text=token, external_user_id=str(user_id), callback_message_id=source_id,
@@ -756,7 +767,7 @@ def _handle_message_event(
         logger.error("VK action selection failed: %s", result.error)
     managed_target = result.view_delivery.target_message_id if result.view_delivery is not None else None
     delivered = _safe_send_vk_message(client, peer_id=peer_id, response=result, logger=logger,
-                                     deliver_menu=_menu_delivery_for_event(deliver_menu, event))
+                                     deliver_menu=_menu_delivery_for_event(deliver_menu, event, result))
     if delivered and source_id is not None and not result.preserve_source_actions and source_id != managed_target:
         try:
             client.clear_inline_keyboard(peer_id=peer_id, conversation_message_id=int(source_id))
@@ -765,7 +776,7 @@ def _handle_message_event(
 
 
 _SendWithMenu = Callable[[CommandMenuUpdate | None], tuple[bool, bool | None]]
-_DeliverMenu = Callable[[IncomingEvent, _SendWithMenu], bool]
+_DeliverMenu = Callable[[IncomingEvent, _SendWithMenu, IncomingResponse], bool]
 
 
 def _response_menu_delivery(
@@ -775,14 +786,20 @@ def _response_menu_delivery(
     if handler is None or not callable(deliver):
         return None
 
-    def deliver_reply(event: IncomingEvent, send: _SendWithMenu) -> bool:
+    def deliver_reply(event: IncomingEvent, send: _SendWithMenu, response: IncomingResponse) -> bool:
+        if response.view_delivery is not None and response.view_delivery.screen_actions_in_menu:
+            return deliver(event, handler, send, screen_actions_in_menu=True)
+        if response.preserve_source_actions and response.view_delivery is None and response.retire_views_after_delivery is None:
+            return deliver(event, handler, send, preserve_screen_menu=True)
         return deliver(event, handler, send)
 
     return deliver_reply
 
 
-def _menu_delivery_for_event(deliver: _DeliverMenu | None, event: IncomingEvent) -> Callable[[_SendWithMenu], bool] | None:
-    return (lambda send: deliver(event, send)) if deliver is not None else None
+def _menu_delivery_for_event(
+    deliver: _DeliverMenu | None, event: IncomingEvent, response: IncomingResponse,
+) -> Callable[[_SendWithMenu], bool] | None:
+    return (lambda send: deliver(event, send, response)) if deliver is not None else None
 
 
 def _serialize_vk_command_menu(update: CommandMenuUpdate) -> str:
@@ -937,7 +954,8 @@ def _safe_send_vk_message(
             except VkBotError as error:
                 logger.warning("VK image delivery failed: %s", type(error).__name__)
                 response = response.image_unavailable()
-        reconcile_menu = deliver_menu is not None and response.command_menu_delivery is SectionMenuDelivery.RECONCILE
+        has_screen_menu = response.view_delivery is not None and response.view_delivery.screen_actions_in_menu
+        reconcile_menu = deliver_menu is not None and (has_screen_menu or response.command_menu_delivery is SectionMenuDelivery.RECONCILE)
         delivered = deliver_menu(send) if reconcile_menu else send(None)[0]
         if replacement_confirmed and response.retire_views_after_delivery is not None:
             _clear_vk_managed_keyboards(client, peer_id, response.retire_views_after_delivery(), logger)
@@ -971,6 +989,22 @@ def _send_vk_view(
     if delivery.start():
         try:
             chunks = render_vk_content(response.content, limit=limit)
+            if delivery.screen_actions_in_menu:
+                try:
+                    enabled = VK_INLINE_ACTIONS_ENABLED if include_bound_actions is None else include_bound_actions
+                    rows = _vk_screen_action_rows(response, max_rows=10) if enabled else []
+                except ValueError:
+                    logger.warning("VK screen menu omitted: invalid action layout")
+                    # Сохраняем ручной путь; finish(None) не активирует эти токены.
+                    return _send_vk_message(client, peer_id=peer_id, response=response, logger=logger,
+                                            sleeper=sleeper, limit=limit, include_bound_actions=False,
+                                            menu_keyboard=None, plain=True)
+                keyboard = json.dumps({"one_time": False, "inline": False, "buttons": rows},
+                                      ensure_ascii=False, separators=(",", ":"))
+                # Это меню занимает место обычных действий раздела на последней части.
+                menu_keyboard = None
+            else:
+                keyboard = _optional_vk_inline_keyboard(response, logger, include_bound_actions)
             multipart = len(chunks) > 1
             finish_replacement = delivery.finish_replacement
             if finish_replacement is not None and (
@@ -979,12 +1013,11 @@ def _send_vk_view(
             ):
                 finish = lambda message_id: finish_replacement(message_id, multipart)
                 confirmed_id, menu_delivered = _send_vk_view_replacement(
-                    client, peer_id=peer_id, chunks=chunks, response=response, logger=logger,
-                    sleeper=sleeper, include_bound_actions=include_bound_actions, menu_keyboard=menu_keyboard,
+                    client, peer_id=peer_id, chunks=chunks, logger=logger,
+                    sleeper=sleeper, keyboard=keyboard, menu_keyboard=menu_keyboard,
                 )
             elif len(chunks) == 1:
                 text = chunks[0].text
-                keyboard = _optional_vk_inline_keyboard(response, logger, include_bound_actions)
                 random_id = randint(1, 2_147_483_647)
 
                 def publish() -> None:
@@ -1024,6 +1057,8 @@ def _send_vk_view(
             _clear_vk_managed_keyboards(client, peer_id, finish(confirmed_id), logger)
 
     if confirmed_id is not None:
+        if delivery.screen_actions_in_menu:
+            return True, True
         if menu_keyboard is None or menu_delivered is True:
             return True, menu_delivered
         # При edit одна клавиатура занята выбором. Отдельное сообщение называет
@@ -1047,12 +1082,11 @@ def _send_vk_view(
 
 
 def _send_vk_view_replacement(
-    client: Any, *, peer_id: int, chunks: tuple[VkChunk, ...], response: IncomingResponse,
-    logger: logging.Logger, sleeper: Callable[[float], None], include_bound_actions: bool | None,
+    client: Any, *, peer_id: int, chunks: tuple[VkChunk, ...],
+    logger: logging.Logger, sleeper: Callable[[float], None], keyboard: str | None,
     menu_keyboard: str | None,
 ) -> tuple[str | None, bool | None]:
     """Публикует части с кнопками на последней и подтверждает финальный cmid."""
-    keyboard = _optional_vk_inline_keyboard(response, logger, include_bound_actions)
     menu_index = len(chunks) - (2 if keyboard is not None else 1)
     menu_delivered = False if menu_keyboard is not None and menu_index >= 0 else None
     confirmed_id = None
@@ -1176,12 +1210,19 @@ def _serialize_vk_inline_keyboard(response: IncomingResponse) -> str | None:
         ValueError: Если действия нарушают ограничения VK или относятся к
             разным ответам.
     """
+    rows = _vk_screen_action_rows(response, max_rows=VK_ACTION_LAYOUT.max_rows)
+    return json.dumps({"one_time": False, "inline": True, "buttons": rows},
+                      ensure_ascii=False, separators=(",", ":")) if rows else None
+
+
+def _vk_screen_action_rows(response: IncomingResponse, *, max_rows: int) -> list[list[dict[str, object]]]:
+    """Группирует проверенные адресные действия для клавиатуры выбранного вида."""
     actions = tuple(action for action in response.bound_actions if action.scope == ActionScope.SCREEN)
     if not actions:
-        return None
-    # Для inline VK поддерживает до 6 строк и 5 кнопок в строке.
-    if len(actions) > 30:
-        raise ValueError("VK inline keyboard supports at most 30 buttons")
+        return []
+    max_buttons = max_rows * VK_ACTION_LAYOUT.max_columns
+    if len(actions) > max_buttons:
+        raise ValueError(f"VK keyboard supports at most {max_buttons} buttons")
     if len({action.response_id for action in actions}) != 1:
         raise ValueError("VK inline buttons must belong to one response")
     seen_tokens: set[str] = set()
@@ -1191,8 +1232,8 @@ def _serialize_vk_inline_keyboard(response: IncomingResponse) -> str | None:
     previous_row = None
     previous_purpose = None
     for action in actions:
-        if action.row is not None and (type(action.row) is not int or not 0 <= action.row < VK_ACTION_LAYOUT.max_rows):
-            raise ValueError("VK inline keyboard row must be between 0 and 5")
+        if action.row is not None and (type(action.row) is not int or not 0 <= action.row < max_rows):
+            raise ValueError("VK keyboard row is out of bounds")
         if explicit_rows:
             new_row = action.row is None or action.row != previous_row
             if new_row and action.row is not None and action.row in seen_rows:
@@ -1203,8 +1244,8 @@ def _serialize_vk_inline_keyboard(response: IncomingResponse) -> str | None:
                        or action.purpose == ActionPurpose.SELECTION or previous_purpose == ActionPurpose.SELECTION)
         if new_row:
             rows.append([])
-        if len(rows) > VK_ACTION_LAYOUT.max_rows:
-            raise ValueError("VK inline keyboard supports at most 6 rows")
+        if len(rows) > max_rows:
+            raise ValueError("Too many VK keyboard rows")
         if action.row is not None:
             seen_rows.add(action.row)
         previous_row, previous_purpose = action.row, action.purpose
@@ -1231,11 +1272,7 @@ def _serialize_vk_inline_keyboard(response: IncomingResponse) -> str | None:
                 "action": {"type": "callback", "label": action.label, "payload": payload},
                 "color": "secondary",
             })
-    return json.dumps(
-        {"one_time": False, "inline": True, "buttons": rows},
-        ensure_ascii=False,
-        separators=(",", ":"),
-    )
+    return rows
 
 
 def _vk_link_action(label: str, url: str) -> dict[str, str]:
@@ -1271,7 +1308,7 @@ def _create_vk_completion_handler(
             peer_id=int(reply.address.chat_id),
             response=reply.response,
             logger=logger,
-            deliver_menu=_menu_delivery_for_event(deliver_menu, origin)
+            deliver_menu=_menu_delivery_for_event(deliver_menu, origin, reply.response)
             if origin is not None and reply.address == origin.reply_address else None,
         )
 

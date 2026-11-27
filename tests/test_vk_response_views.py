@@ -178,6 +178,64 @@ class VkResponseViewsTest(unittest.TestCase):
         self.assertEqual(json.loads(edits[-1]["keyboard"]), {"inline": True, "buttons": []})
         self.assertIn("Выбрано: <A, B>.", edits[-1]["message"])
         self.assertEqual(len(self.requests("messages.send")), sent + 1)
+
+    def test_bottom_callback_edits_card_and_restores_the_section_menu_on_exit(self) -> None:
+        """Проверяет публикацию, ACK и edit с меню, затем восстановление семейства команд."""
+        self.capability.screen_actions_in_menu = True
+        self.capability.cleanup_previous = True
+        self.send("/selected", with_menu=True)
+        self.calls.clear()
+        self.send("/show_view", with_menu=True)
+        opening, = self.requests("messages.send")
+        self.assertEqual(self.bottom_labels(opening), {"A", "B", "C"})
+        action = json.loads(opening["keyboard"])["buttons"][0][0]["action"]
+        self.assertEqual(action["type"], "callback")
+        self.assertEqual(opening["peer_ids"], "2002")
+        token = json.loads(action["payload"])["token"]
+        self.press(token, cmid=None, with_menu=True)
+        self.assertEqual([method for method, _ in self.calls],
+                         ["messages.send", "messages.sendMessageEventAnswer", "messages.edit"])
+        edit, = self.requests("messages.edit")
+        self.assertEqual((edit["peer_id"], edit["cmid"]), ("2002", "42"))
+        self.assertIn("Выбрано: <A>.", edit["message"])
+        self.assertEqual(self.bottom_labels(edit), {"B", "C"})
+        self.press(token, cmid=None, with_menu=True)
+        rejection = self.requests("messages.send")[-1]
+        self.assertIn("больше недоступна", rejection["message"])
+        if "keyboard" in rejection:
+            self.assertTrue(json.loads(rejection["keyboard"])["inline"])
+        self.send("/exit", with_menu=True)
+        self.assertIn("keyboard", self.requests("messages.send")[-1])
+        self.assertNotEqual(self.bottom_labels(self.requests("messages.send")[-1]), {"B", "C"})
+        self.assertEqual(len(self.requests("messages.edit")), 1)
+        self.assertEqual(self.requests("messages.getByConversationMessageId"), [])
+
+    def test_callback_from_failed_bottom_menu_edit_cannot_choose_the_next_action(self) -> None:
+        """Кнопки непринятого VK редактирования не проходят серверную проверку."""
+        self.capability.screen_actions_in_menu = True
+        self.send("/show_view", with_menu=True)
+        opening, = self.requests("messages.send")
+        token = json.loads(json.loads(opening["keyboard"])["buttons"][0][0]["action"]["payload"])["token"]
+        self.edit_response = 0
+        self.press(token, with_menu=True)
+        failed, = self.requests("messages.edit")
+        next_token = json.loads(json.loads(failed["keyboard"])["buttons"][0][0]["action"]["payload"])["token"]
+        self.press(next_token, cmid=None, with_menu=True)
+        self.assertEqual(self.capability.choices, ["A"])
+        self.assertEqual(len(self.requests("messages.edit")), 1)
+
+    def test_same_section_menu_returns_after_screen_menu_even_with_unchanged_labels(self) -> None:
+        """Периодическая сверка сохраняет карточку, обычный ответ возвращает прежние команды."""
+        self.send("/selected", with_menu=True)
+        initial_labels = self.bottom_labels(self.requests("messages.send")[-1])
+        self.capability.screen_actions_in_menu = True
+        self.send("/show_view", with_menu=True)
+        updates = []
+        self.processor.reconcile_menus(updates.append)
+        self.assertEqual(updates, [])
+        self.capability.screen_actions_in_menu = False
+        self.send("/show_view", with_menu=True)
+        self.assertEqual(self.bottom_labels(self.requests("messages.send")[-1]), initial_labels)
         self.assertEqual(self.requests("messages.getByConversationMessageId"), [])
 
     def test_changed_lower_menu_is_sent_separately_from_inline_edit(self) -> None:

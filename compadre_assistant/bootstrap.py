@@ -216,6 +216,8 @@ class ChannelMessageProcessor:
         # Одна блокировка сохраняет порядок публикаций при параллельных событиях.
         self._menu_lock = RLock()
         self._published_menus: dict[ReplyAddress, CommandMenuUpdate] = {}
+        # Снимок раздела на момент доставки адресных кнопок вместо обычного меню.
+        self._screen_menu_snapshots: dict[ReplyAddress, tuple[CommandMenuUpdate, bool, int | None]] = {}
         self._menu_failures: dict[ReplyAddress, str] = {}
         self._unregistered_menu_events: dict[ReplyAddress, IncomingEvent] = {}
         self._expiry_attempts: dict[ReplyAddress, tuple[str, CommandMenuUpdate]] = {}
@@ -424,6 +426,8 @@ class ChannelMessageProcessor:
             if snapshot is None:
                 return
             update, complete, _ = snapshot
+            if send is None and self._same_menu_snapshot(self._screen_menu_snapshots.get(address), snapshot):
+                return
             if not complete:
                 # Скрываем /confirm, пока источник подтверждений недоступен.
                 self._menu_failures.setdefault(address, INCOMPLETE_MENU_SNAPSHOT)
@@ -472,6 +476,7 @@ class ChannelMessageProcessor:
         return previous is not None and previous[1:] == current[1:] and cls._same_menu_projection(previous[0], current[0])
 
     def _record_menu_delivery(self, update: CommandMenuUpdate, complete: bool) -> None:
+        self._screen_menu_snapshots.pop(update.address, None)
         if complete:
             self._acknowledge_menu(update)
         else:
@@ -533,6 +538,7 @@ class ChannelMessageProcessor:
     def deliver_response_menu(
         self, event: IncomingEvent, handler: CommandMenuUpdateHandler,
         send: Callable[[CommandMenuUpdate | None], tuple[bool, bool | None]],
+        *, screen_actions_in_menu: bool = False, preserve_screen_menu: bool = False,
     ) -> bool:
         """Доставляет ответ и по возможности актуальное меню исходного чата.
 
@@ -541,6 +547,8 @@ class ChannelMessageProcessor:
             handler: Адресная доставка меню, если её поддерживает канал.
             send: Доставка ответа. Возвращает успех всего ответа и успех
                 доставки меню либо None при отсутствии подходящей части.
+            screen_actions_in_menu: Ответ сам заменяет меню адресными кнопками экрана.
+            preserve_screen_menu: При отказе или справке сохранить действующее меню карточки.
 
         Returns:
             Успех ответа, независимый от результата адресной доставки меню.
@@ -555,6 +563,29 @@ class ChannelMessageProcessor:
             return menu_delivered
 
         with self._menu_lock:
+            address = event.reply_address
+            if screen_actions_in_menu:
+                delivered, menu_delivered = send(None)
+                if menu_delivered:
+                    self._published_menus.pop(address, None)
+                    self._menu_failures.pop(address, None)
+                    self._screen_menu_snapshots.pop(address, None)
+                    # Подтверждение карточки могло изменить предметное состояние.
+                    try:
+                        snapshot = self._read_menu_snapshot(event, allow_unknown=True)
+                        if snapshot is not None:
+                            self._screen_menu_snapshots[address] = snapshot
+                    except Exception:
+                        LOGGER.exception("Could not read section menu after screen delivery")
+                return delivered
+            if preserve_screen_menu and address in self._screen_menu_snapshots:
+                try:
+                    snapshot = self._read_menu_snapshot(event, allow_unknown=True)
+                except Exception:
+                    LOGGER.exception("Could not verify active screen menu")
+                    snapshot = None
+                if snapshot is not None and self._same_menu_snapshot(self._screen_menu_snapshots[address], snapshot):
+                    return send(None)[0]
             if not self._deferred_menu_closed.is_set():
                 self._reconcile_menu_event(event, handler, allow_unknown=True, send=send_with_menu)
         return send(None)[0] if delivered is None else delivered
