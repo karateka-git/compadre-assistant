@@ -139,7 +139,7 @@ class ExpenseBrowser:
                 button("По категориям", ReportScreen("groups"), 0)
                 button("Назад", ReportScreen("back"), 1)
                 return IncomingResponse(text_content("\n".join(lines)), suggested_actions=tuple(actions), png_image=png)
-            actions.append(ReplyAction("Добавить расход", f"/family_expenses add {token}", row=0))
+            button("Добавить расход", ReportScreen("add"), 0)
             if can_resume:
                 button("Продолжить черновик", ReportScreen("resume"), 0)
             button("По категориям", ReportScreen("groups"), 1)

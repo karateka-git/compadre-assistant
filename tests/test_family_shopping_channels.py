@@ -11,6 +11,7 @@ import json
 import logging
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -25,6 +26,7 @@ from compadre_assistant.capabilities.family.data.sqlite_expenses import SQLiteEx
 from compadre_assistant.capabilities.family.data.sqlite_family_repository import SQLiteFamilyRepository
 from compadre_assistant.capabilities.family.domain.expenses import ExpenseAccess, ExpenseItem, ExpensePurchase, ExpenseSource
 from compadre_assistant.capabilities.family.domain.invitations import ManageInvitations
+from compadre_assistant.capabilities.family.domain.recognition import ExpenseRecognitionError
 from compadre_assistant.capabilities.family.domain.shopping import ManageShopping, ShoppingItem, ShoppingItemStatus
 from compadre_assistant.capabilities.family.presentation.handler import FamilyCapability
 from compadre_assistant.capabilities.family.presentation.shopping import (
@@ -37,7 +39,7 @@ from compadre_assistant.core.presentation.incoming.action_contracts import (
     ActionLayoutLimits, ActionPurpose, ActionScope, ScreenDestination,
 )
 from compadre_assistant.core.presentation.incoming.action_selection import ResponseActionStore
-from compadre_assistant.core.presentation.incoming.events import IncomingEvent
+from compadre_assistant.core.presentation.incoming.events import IncomingEvent, ReplyAddress
 from compadre_assistant.presentation.telegram.bot import (
     _create_telegram_menu_update_handler, _register_handlers, safe_send_telegram_reply,
 )
@@ -657,9 +659,11 @@ class VkFamilyShoppingTest(unittest.TestCase):
             logger=self.logger, menu_update_handler=self.menu,
         )
 
-    def _send(self, text: str, *, payload: str | dict | None = None, peer_id: int = 201) -> None:
+    def _send(self, text: str, *, payload: str | dict | None = None, peer_id: int = 201,
+              attachments: list[dict] | None = None) -> None:
         self._handle({"type": "message_new", "object": {"message": {
             "peer_id": peer_id, "from_id": 201, "id": next(self.updates), "text": text, "payload": payload,
+            "attachments": attachments,
         }}})
 
     def _press(self, token: str, cmid: int | None, *, peer_id: int = 201, user_id: int = 201) -> None:
@@ -1141,47 +1145,97 @@ class VkFamilyShoppingTest(unittest.TestCase):
             self.assertEqual(after.items[4].saved_line.revision, before.items[4].saved_line.revision + 2)
 
     def test_expense_entry_offers_stepwise_input_in_bottom_menu(self) -> None:
-        """VK доставляет запрос чека и выбор способа ввода одним сообщением."""
+        """Кнопки меняют текущую карточку, а ответ на ручной ввод приходит ниже значения."""
         self._send("/family")
         self._send("/family_create")
         self._send("Дом")
         self._menu_press("Расходы")
-        self._single_reply(lambda: self._menu_press("Добавить расход"), "одно фото чека",
-                           labels=["Ввести пошагово", "Отмена", "Помощь"])
-        payload = self._visible_menu()["Ввести пошагово"]
-        self._single_reply(lambda: self._menu_press("Ввести пошагово"), "название покупки",
-                           labels=["Отмена", "Помощь"])
-        self._single_reply(lambda: self._send("Ввести пошагово", payload=payload), "устарела")
-        self._single_reply(lambda: self._send("Такси"), "сумму в рублях")
-        self._send("450")
-        categories = next(p for method, p in reversed(self.calls)
-                          if method == "messages.send" and "Выбери категорию" in p["message"])
-        category_id = next(cmid for cmid, msg in self.sent_messages.items() if msg["text"] == categories["message"])
-        self._single_reply(lambda: self._press(self._actions(categories)["Транспорт"], category_id), "Такси",
-                           labels=["Сохранить", "Исправить", "Отменить", "Помощь"])
-        old_save = json.loads(self._visible_menu()["Сохранить"])["token"]
+        cmid = self.last_cmid
+        self._expense_menu_edit("Добавить расход", cmid, "одно фото чека")
+        self.assertEqual(list(self._visible_menu()), ["Ввести пошагово", "Отмена", "Помощь"])
+        token = json.loads(self._visible_menu()["Ввести пошагово"])["token"]
+        self._expense_menu_edit("Ввести пошагово", cmid, "название покупки")
+        self.assertEqual(list(self._visible_menu()), ["Отмена", "Помощь"])
+        self._single_reply(lambda: self._press(token, None), "больше недоступна")
+        self._single_reply(lambda: self._send(" "), "Введи название до 256 символов.")
+        self._single_reply(lambda: self._send("Такси"), "сумму в рублях", labels=["Отмена", "Помощь"])
+        self.assertGreater(self.last_cmid, cmid)
+        address = ReplyAddress("vk", "201")
+        waiting = self.processor._pending_inputs.get(address)
+        self._single_reply(lambda: self._send("много"), "Введи сумму в рублях")
+        self.assertEqual(self.processor._pending_inputs.get(address), waiting)
+        self._single_reply(lambda: self._send("450"), "Выбери категорию")
+        category_id = self.last_cmid
+        self._expense_menu_edit("Далее", category_id, "Страница 2 из")
+        self._expense_menu_edit("Ранее", category_id, "Страница 1 из")
+        self._expense_menu_edit("Создать категорию", category_id, "Семья увидит её после сохранения расхода")
+        self._single_reply(lambda: self._send("Без детализации"), "используется для разницы чека")
+        self._single_reply(lambda: self._menu_press("Отмена"), "Ввод отменён", labels=["Вернуться", "Помощь"])
+        self.assertIn("token", json.loads(self._visible_menu()["Вернуться"]))
+        self._single_reply(lambda: self._menu_press("Вернуться"), "Выбери категорию")
+        category_id = self.last_cmid
         with connect_database(self.database) as db, db:
             db.execute("UPDATE family_expense_categories SET hidden=1, revision=revision+1 WHERE name='Транспорт'")
-        before = len(self.calls)
-        self._menu_press("Сохранить")
-        conflict = next(p for method, p in self.calls[before:] if method in ("messages.send", "messages.edit")
-                        and "Категория позиции 1 недоступна" in p.get("message", ""))
-        conflict_id = next(cmid for cmid, msg in self.sent_messages.items() if msg["text"] == conflict["message"])
-        self.assertNotIn("Транспорт", self._actions(conflict))
-        self._press(old_save, 0)
+        self._expense_menu_edit("Транспорт", category_id, "Категорию скрыли. Выбери другую.")
+        self.assertNotIn("Транспорт", self._visible_menu())
+        self._expense_menu_edit("Дом и быт", category_id, "Такси — 450 ₽")
+        self.assertEqual(list(self._visible_menu()), ["Сохранить", "Исправить", "Отменить", "Помощь"])
+        old_save = json.loads(self._visible_menu()["Сохранить"])["token"]
+        with connect_database(self.database) as db, db:
+            db.execute("UPDATE family_expense_categories SET hidden=1, revision=revision+1 WHERE name='Дом и быт'")
+        self._expense_menu_edit("Сохранить", category_id, "Категория позиции 1 недоступна")
+        self.assertNotIn("Дом и быт", self._visible_menu())
+        self._press(old_save, None)
         with connect_database(self.database) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM family_expenses").fetchone()[0], 0)
-        self._press(self._actions(conflict)["Дом и быт"], conflict_id)
+        self._expense_menu_edit("Продукты", category_id, "Такси — 450 ₽")
         self._menu_press("Сохранить")
         with connect_database(self.database) as db:
             self.assertEqual(db.execute("SELECT c.name, i.amount FROM family_expense_items i JOIN "
                                         "family_expense_categories c ON c.id=i.category_id").fetchone()[:],
-                             ("Дом и быт", 45000))
+                             ("Продукты", 45000))
+
+    def test_expense_photo_input_retries_extra_attachment_and_recovers_from_recognition_error(self) -> None:
+        """Лишние фото не запускают разбор, а одно фото даёт результат и новое меню."""
+        self._send("/family")
+        self._send("/family_create")
+        self._send("Дом")
+        self._menu_press("Расходы")
+        self._expense_menu_edit("Добавить расход", self.last_cmid, "одно фото чека")
+        photo = {"type": "photo", "photo": {"sizes": [
+            {"url": "https://photo.userapi.com/receipt.jpg", "width": 100, "height": 200},
+        ]}}
+        recognize = self.enterContext(patch("compadre_assistant.bootstrap.ReceiptRecognizer.recognize",
+                                            side_effect=ExpenseRecognitionError))
+        loader = self.enterContext(patch("compadre_assistant.presentation.vk.photos._download", return_value=b"receipt"))
+        self._single_reply(lambda: self._send("", attachments=[photo, photo]), "Пришли одно фото или текст.",
+                           labels=["Ввести пошагово", "Отмена", "Помощь"])
+        recognize.assert_not_called()
+        loader.assert_not_called()
+
+        ready = Event()
+        deliver = self.processor.deliver_response_menu
+
+        def notify(*args, **kwargs):
+            result = deliver(*args, **kwargs)
+            if "Расходы" in self._visible_menu() and "Ввести пошагово" in self._visible_menu():
+                ready.set()
+            return result
+
+        self.enterContext(patch.object(self.processor, "deliver_response_menu", side_effect=notify))
+        before = len(self.calls)
+        self._send("", attachments=[photo])
+        self.assertTrue(ready.wait(5))
+        self.assertEqual(recognize.call_args.args[0], b"receipt")
+        sent = [params["message"] for method, params in self.calls[before:] if method == "messages.send"]
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(sent[0], "Разбираю расход.")
+        self.assertTrue(sent[1].startswith("Не удалось разобрать расход."))
+        self.assertEqual(list(self._visible_menu()), ["Ввести пошагово", "Расходы", "Помощь"])
+        self._expense_menu_edit("Ввести пошагово", self.last_cmid, "название покупки")
 
     def test_expense_review_uses_versioned_bottom_menu(self) -> None:
         """Фоновый чек и меню приходят вместе; старая кнопка не сохраняет новый чек."""
-        from threading import Event
-
         receipts = [ExpensePurchase(date(2026, 11, 24), ExpenseSource.TEXT,
                     tuple(ExpenseItem("Продукты", f"Товар {index}", 10000) for index in range(size)))
                     for size in (8, 15)]

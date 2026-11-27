@@ -31,8 +31,10 @@ EXPENSES = "/family_expenses"  # Один вход и адресные дейс�
 _TTL = 600  # Десять минут после показа редакции.
 _PAGE = 4  # Страница выбора с отдельной кнопкой для каждого варианта.
 _MONTH_PROMPT = "Введи месяц и год цифрами, например 11.2026."
-_REPORT_MENU_HELP = replace(HELP_SECTION_ACTION, scope=ActionScope.SCREEN)
-_REPORT_MENU_CANCEL = replace(CANCEL_SECTION_ACTION, scope=ActionScope.SCREEN)
+_MENU_HELP = replace(HELP_SECTION_ACTION, scope=ActionScope.SCREEN)
+_MENU_CANCEL = replace(CANCEL_SECTION_ACTION, scope=ActionScope.SCREEN)
+_RECOGNIZE_PROMPT = "Пришли одно фото чека или опиши покупку сообщением в течение 10 минут."
+_MANUAL_NAME_PROMPT = "Введи название покупки или услуги, например «Такси домой»."
 
 
 def _reply(text: str, *actions: ReplyAction, close_screen: bool = False) -> IncomingResponse:
@@ -86,6 +88,7 @@ class _Session:
     draft: _Draft | None = None
     deadline: float = 0
     request: str | None = None
+    manual_available: bool = False
     manual_date: date | None = None
     manual_name: str | None = None
     browser: ExpenseBrowser | None = None
@@ -160,7 +163,7 @@ class ExpenseEntry:
         if notice:
             response = replace(response, content=compose_content(text_content(notice), response.content))
         if in_menu:
-            response = replace(response, suggested_actions=(*response.suggested_actions, _REPORT_MENU_HELP))
+            response = replace(response, suggested_actions=(*response.suggested_actions, _MENU_HELP))
         return session.screen(response, update=update, actions_in_menu=in_menu)
 
     def section_menu(self, address: ReplyAddress, mode: int, access: ExpenseAccess) -> tuple[ReplyAction, ...]:
@@ -172,7 +175,7 @@ class ExpenseEntry:
             access: Проверенное действующее членство в семье.
 
         Returns:
-            Возврат после закрытия ожидания отчёта либо действия проверки черновика.
+            Действия проверки черновика или переход после отмены ожидаемого значения.
         """
         with self._lock:
             session = self._sessions.get(address)
@@ -182,6 +185,9 @@ class ExpenseEntry:
             if session.browser is not None and session.request is not None:
                 return (ReplyAction("Вернуться", self._report_return_command(session), scope=ActionScope.SECTION),
                         HELP_SECTION_ACTION)
+            if session.picker is not None and session.picker.allowed == ("return",) and session.request is not None:
+                return (ReplyAction("Вернуться", self._picker_return_command(session), scope=ActionScope.SECTION,
+                                    callback_in_menu=True, menu_revision=session.picker.revision), HELP_SECTION_ACTION)
             if session.purchase is None or session.request or session.picker or session.review_in_menu:
                 return ()
             revision = f"{session.token}.{session.draft.revision}"
@@ -199,30 +205,37 @@ class ExpenseEntry:
     def _expired(access: ExpenseAccess) -> IncomingResponse:
         return _reply("Этот экран уже закрыт. Открой «Расходы».", expenses_action(access.family_id))
 
+    @staticmethod
+    def _manual_action(session: _Session) -> ReplyAction:
+        return ReplyAction("Ввести пошагово", f"{EXPENSES} manual {session.token}", scope=ActionScope.SECTION)
+
     def _ask(self, context, event, session, kind: str, prompt: str, *, images=False, return_command=EXPENSES,
-             report_menu=False):
+             update=False):
         if context.pending_inputs is None:
             return self._expired(session.access)
-        menu_actions = (ReplyAction("Ввести пошагово", f"{EXPENSES} manual {session.token}",
-                                    scope=ActionScope.SECTION),) if images else ()
+        menu_actions = (self._manual_action(session),) if images else ()
         waiting = context.pending_inputs.begin(event.reply_address, "family", "expense:" + kind,
             app_user_id=context.app_user.id, required_mode="family", value_label=prompt, retry_command=EXPENSES,
-            accepts_images=images, cancel_only_menu=True, cancel_return_command=return_command, menu_actions=menu_actions)
+            accepts_images=images, cancel_only_menu=True, cancel_return_command=return_command,
+            external_user_id=event.external_user_id, menu_actions=menu_actions)
         session.request = waiting.request_id
-        if report_menu:
-            return self._report_prompt(session, prompt, update=True)
-        return _reply(prompt, *menu_actions, CANCEL_SECTION_ACTION, close_screen=True)
+        session.manual_available = images
+        if session.draft is None:
+            session.deadline = self._clock() + _TTL
+        return self._input_prompt(session, prompt, *menu_actions, update=update, close_screen=True)
 
     @staticmethod
-    def _report_prompt(session: _Session, prompt: str, *, update: bool = False) -> IncomingResponse:
+    def _input_prompt(session: _Session, prompt: str, *actions: ReplyAction, update: bool = False,
+                      close_screen: bool = False) -> IncomingResponse:
+        if session.address.channel != "vk":
+            return _reply(prompt, *actions, CANCEL_SECTION_ACTION, close_screen=close_screen)
+        screen_actions = tuple(replace(action, scope=ActionScope.SCREEN) for action in actions)
         return session.screen(
-            _reply(prompt, _REPORT_MENU_CANCEL, _REPORT_MENU_HELP), update=update, actions_in_menu=True,
+            _reply(prompt, *screen_actions, _MENU_CANCEL, _MENU_HELP), update=update, actions_in_menu=True,
         )
 
-    def _report_retry(self, session: _Session, prompt: str) -> PendingInputResult:
-        response = (self._report_prompt(session, prompt) if session.address.channel == "vk"
-                    else _reply(prompt, CANCEL_SECTION_ACTION))
-        return PendingInputResult(response, PendingInputOutcome.RETRY)
+    def _retry(self, session: _Session, prompt: str, *actions: ReplyAction) -> PendingInputResult:
+        return PendingInputResult(self._input_prompt(session, prompt, *actions), PendingInputOutcome.RETRY)
 
     def _ask_report(self, context, event, session, kind, prompt, *, restore_screen=False):
         in_menu = session.address.channel == "vk"
@@ -230,7 +243,7 @@ class ExpenseEntry:
         if in_menu or restore_screen:
             session.browser.targets.clear()
             return_command = self._report_return_command(session)
-        return self._ask(context, event, session, kind, prompt, return_command=return_command, report_menu=in_menu)
+        return self._ask(context, event, session, kind, prompt, return_command=return_command, update=in_menu)
 
     @staticmethod
     def _report_return_command(session: _Session) -> str:
@@ -287,6 +300,9 @@ class ExpenseEntry:
                     session.browser = None
                     return self._review(session, update=session.address.channel != "vk")
                 session.deadline = self._clock() + _TTL
+                if target.kind == "add":
+                    session.browser = None
+                    return self._ask(context, event, session, "recognize", _RECOGNIZE_PROMPT, images=True, update=True)
                 if target.kind in ("create_category", "rename_category"):
                     prompt = ("Введи название новой категории." if target.kind == "create_category"
                               else f"{target.selected_category.label}\n\nВведи новое название. Оно появится и в прошлых чеках.")
@@ -328,16 +344,10 @@ class ExpenseEntry:
                         browser.navigate(target)
                     update = target.kind != "chart" or session.address.channel == "vk"
                     return self._report(session, repo, update=update)
-            if args[0] == "manual" and session.purchase is None:
-                session = self._fresh(event.reply_address, access, context.mode_revision)
+            if args[0] == "manual" and len(args) == 2 and session.manual_available:
                 with self._repository() as repo:
                     session.manual_date = datetime.now(ZoneInfo(repo.timezone(access))).date()
-                return self._ask(context, event, session, "manual_name",
-                                 "Введи название покупки или услуги, например «Такси домой».")
-            if args[0] == "add" and session.browser:
-                session = self._fresh(event.reply_address, access, context.mode_revision)
-                return self._ask(context, event, session, "recognize",
-                                 "Пришли одно фото чека или опиши покупку сообщением в течение 10 минут.", images=True)
+                return self._ask(context, event, session, "manual_name", _MANUAL_NAME_PROMPT, update=True)
             if session.draft is None or len(args) < 3 or args[2] != str(session.draft.revision):
                 return self._expired(access)
             try:
@@ -485,18 +495,20 @@ class ExpenseEntry:
         first = picker.page * _PAGE
         lines = [f"{picker.item.product or 'Без детализации'} — {_money(picker.item.amount)}", "",
                  notice or "Выбери категорию."]
+        in_menu = session.address.channel == "vk"
+        previous, following = ("Ранее", "Далее") if in_menu else ("← Ранее", "Далее →")
         buttons = []
         for row, category in enumerate(categories[first:first + _PAGE]):
             label = category.label
-            if len(label) > 40 or label in ("← Ранее", "Далее →", "Создать категорию", "Назад", "Отменить"):
+            if len(label) > 40 or label in (previous, following, "Создать категорию", "Назад", "Отменить", "Помощь"):
                 label = f"{first + row + 1}. {label}"
                 lines.append(label)
             buttons.append((label[:40], str(category.id), row))
         nav = len(buttons)
         if picker.page:
-            buttons.append(("← Ранее", "previous", nav))
+            buttons.append((previous, "previous", nav))
         if picker.page < pages - 1:
-            buttons.append(("Далее →", "next", nav))
+            buttons.append((following, "next", nav))
         if pages > 1:
             lines.append(f"Страница {picker.page + 1} из {pages}")
             nav += 1
@@ -505,7 +517,13 @@ class ExpenseEntry:
         picker.allowed = tuple(action for _, action, _ in buttons)
         actions = tuple(ReplyAction(label, f"{EXPENSES} pick {session.token} {picker.revision} {action}", row=row)
                         for label, action, row in buttons)
-        return session.screen(_reply("\n".join(lines), *actions), update=update)
+        if in_menu:
+            actions = (*actions, replace(_MENU_HELP, row=nav + 1))
+        return session.screen(_reply("\n".join(lines), *actions), update=update, actions_in_menu=in_menu)
+
+    @staticmethod
+    def _picker_return_command(session: _Session) -> str:
+        return f"{EXPENSES} pick {session.token} {session.picker.revision} return"
 
     def _picker_action(self, context, event, session, operation):
         picker = session.picker
@@ -513,11 +531,11 @@ class ExpenseEntry:
             picker.allowed = ("return",)
             return self._ask(context, event, session, "new_draft_category",
                              "Введи название категории. Семья увидит её после сохранения расхода.",
-                             return_command=f"{EXPENSES} pick {session.token} {picker.revision} return")
+                             return_command=self._picker_return_command(session), update=True)
         if operation == "back":
             session.picker = None
             if session.purchase:
-                return self._review(session, session.review_page, update=session.address.channel != "vk")
+                return self._review(session, session.review_page, update=True)
             self._sessions.pop(session.address)
             return _reply("Ввод расхода отменён.", expenses_action(session.access.family_id), close_screen=True)
         if operation in ("previous", "next", "return"):
@@ -550,8 +568,7 @@ class ExpenseEntry:
                                previous.revision + 1 if previous else 1, purchase, session.deadline)
         self._drafts[session.address] = session.draft
         session.request = None
-        # В VK обновлённую нижнюю клавиатуру доставляет новое сообщение с исправленным чеком.
-        return self._review(session, update=update_screen and session.address.channel != "vk")
+        return self._review(session, update=update_screen)
 
     def continue_input(self, context: HandlerContext, event: IncomingEvent, access: ExpenseAccess,
                        pending: PendingInput) -> PendingInputResult:
@@ -569,7 +586,7 @@ class ExpenseEntry:
                         if not matched and any(c.name.casefold() == name.casefold() for c in repo.categories(access, hidden=True)):
                             raise InvalidCategory("Эта категория скрыта. Введи другое название или верни её в настройках.")
                 except InvalidCategory as error:
-                    return PendingInputResult(_reply(str(error), CANCEL_SECTION_ACTION), PendingInputOutcome.RETRY)
+                    return self._retry(session, str(error))
                 response = self._apply_category(session, matched.name if matched else name, matched.id if matched else None,
                                                 update=False)
                 return PendingInputResult(response, PendingInputOutcome.COMPLETE)
@@ -587,7 +604,7 @@ class ExpenseEntry:
                         notice = str(error)
                         browser.navigate(ReportScreen("back"))
                     except InvalidCategory as error:
-                        return self._report_retry(session, str(error) + "\nВведи другое название.")
+                        return self._retry(session, str(error) + "\nВведи другое название.")
                     response = self._report(session, repo, notice)
                 session.request = None
                 session.deadline = self._clock() + _TTL
@@ -595,7 +612,7 @@ class ExpenseEntry:
             if kind == "search_input" and session.browser:
                 query = event.text.strip()
                 if not 0 < len(query) <= 256:
-                    return self._report_retry(session, "Введи название до 256 символов.")
+                    return self._retry(session, "Введи название до 256 символов.")
                 with self._repository() as repo:
                     session.browser.find(repo, access, query)
                     session.request = None
@@ -617,17 +634,15 @@ class ExpenseEntry:
                 except (ValueError, InvalidExpense):
                     prompt = (_MONTH_PROMPT if kind == "month_input"
                               else "Пояс не найден. Введи название IANA, например Asia/Omsk.")
-                    return self._report_retry(session, prompt)
+                    return self._retry(session, prompt)
                 session.request = None
                 session.deadline = self._clock() + _TTL
                 return PendingInputResult(response, PendingInputOutcome.COMPLETE)
             if kind == "manual_name":
                 name = event.text.strip()
                 if not name or len(name) > 256:
-                    return PendingInputResult(_reply("Введи название до 256 символов.", CANCEL_SECTION_ACTION),
-                                              PendingInputOutcome.RETRY)
+                    return self._retry(session, "Введи название до 256 символов.")
                 session.manual_name = name
-                session.deadline = self._clock() + _TTL
                 response = self._ask(context, event, session, "manual_amount",
                                      f"{name}\n\nВведи сумму в рублях, например 450,50.")
                 return PendingInputResult(response, PendingInputOutcome.COMPLETE)
@@ -635,26 +650,24 @@ class ExpenseEntry:
                 try:
                     amount = _cents(event.text)
                 except (ValueError, InvalidOperation):
-                    return PendingInputResult(_reply(pending.value_label, CANCEL_SECTION_ACTION),
-                                              PendingInputOutcome.RETRY)
+                    return self._retry(session, pending.value_label)
                 session.request = None
                 session.deadline = self._clock() + _TTL
                 session.picker = _CategoryPicker(ExpenseItem(None, session.manual_name, amount), 0)
                 return PendingInputResult(self._categories(session), PendingInputOutcome.COMPLETE)
             if kind == "recognize":
                 if len(event.images) > 1 or not (event.images or event.text.strip()):
-                    return PendingInputResult(_reply("Пришли одно фото или текст.", CANCEL_SECTION_ACTION),
-                                              PendingInputOutcome.RETRY)
+                    return self._retry(session, "Пришли одно фото или текст.", self._manual_action(session))
                 with self._repository() as repo:
                     today = datetime.now(ZoneInfo(repo.timezone(access))).date()
                 session.request = None
+                session.manual_available = False
                 return PendingInputResult(_reply("Разбираю расход."), PendingInputOutcome.COMPLETE,
                     cancellable_action=lambda cancelled: self._recognize(event, session, today, cancelled))
             try:
                 result = self._edit(session, kind, event.text.strip())
             except (InvalidExpense, ValueError, InvalidOperation, IndexError):
-                return PendingInputResult(_reply(pending.value_label, CANCEL_SECTION_ACTION),
-                                          PendingInputOutcome.RETRY)
+                return self._retry(session, pending.value_label)
             return PendingInputResult(result, PendingInputOutcome.COMPLETE)
 
     def _edit(self, session, kind, text):
@@ -705,6 +718,17 @@ class ExpenseEntry:
                     for item in purchase.items))
                 return self._update(session, purchase)
         except (ImageLoadError, ExpenseRecognitionError, FamilyAccessEnded, InvalidExpense):
-            return _reply("Не удалось разобрать расход.\n\n"
-                          "Выбери «Ввести пошагово» или открой «Расходы» → «Добавить расход», чтобы отправить его ещё раз.",
-                          _action("Ввести пошагово", "manual " + session.token), expenses_action(session.access.family_id))
+            with self._lock:
+                if cancelled() or self._sessions.get(event.reply_address) is not session:
+                    return self._expired(session.access)
+                session.manual_available = True
+                session.deadline = self._clock() + _TTL
+                in_menu = session.address.channel == "vk"
+                expenses = expenses_action(session.access.family_id)
+                actions = (_action("Ввести пошагово", "manual " + session.token), expenses)
+                if in_menu:
+                    actions = (actions[0], replace(expenses, scope=ActionScope.SCREEN), _MENU_HELP)
+                response = _reply("Не удалось разобрать расход.\n\n"
+                                  "Выбери «Ввести пошагово» или открой «Расходы» → «Добавить расход», чтобы отправить его ещё раз.",
+                                  *actions)
+                return session.screen(response, actions_in_menu=True) if in_menu else response
