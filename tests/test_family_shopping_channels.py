@@ -44,7 +44,7 @@ from compadre_assistant.presentation.telegram.bot import (
     _create_telegram_menu_update_handler, _register_handlers, safe_send_telegram_reply,
 )
 from compadre_assistant.presentation.vk.bot import (
-    VkApiClient, _create_vk_menu_update_handler, _handle_update, _safe_send_vk_message,
+    VkApiClient, VkTransientError, _create_vk_menu_update_handler, _handle_update, _safe_send_vk_message,
 )
 from tests.response_assertions import response_text
 from tests.test_telegram_bot import FakeAiogram
@@ -846,6 +846,63 @@ class VkFamilyShoppingTest(unittest.TestCase):
         retry_notice = self.calls[-1][1]
         self.assertNotIn("attachment", retry_notice)
         self.assertIn("Не удалось обновить экран.", retry_notice["message"])
+        self.assertEqual(list(self._visible_menu()), ["Расходы", "Помощь"])
+        self._single_reply(lambda: self._menu_press("Расходы"), "Расходы семьи")
+        self.assertIn("Добавить расход", self._visible_menu())
+
+    def test_deleted_expense_card_recovers_input_and_rejects_previous_page_selection(self) -> None:
+        """После отказа редактирования одна кнопка восстанавливает раздел и закрывает прежний ввод."""
+        self._send("/family")
+        self._send("/family_create")
+        self._send("Дом")
+        self._menu_press("Расходы")
+        cmid = self.last_cmid
+        self._expense_menu_edit("Настроить категории", cmid, "Страница 1 из")
+        old_selection = json.loads(next(value for label, value in self._visible_menu().items()
+                                        if label.startswith("1. ")))["token"]
+        self._expense_menu_edit("Далее", cmid, "Страница 2 из")
+        self.reject_edits.add(cmid)
+        with self.assertLogs(self.logger, level="ERROR"):
+            self._single_reply(lambda: self._menu_press("Создать категорию"), "Не удалось обновить экран.",
+                               labels=["Расходы", "Помощь"])
+        self._single_reply(lambda: self._menu_press("Расходы"), "Расходы семьи")
+        self.assertIsNone(self.processor._pending_inputs.get(ReplyAddress("vk", "201")))
+        self._menu_press("Настроить категории")
+        self._menu_press("Далее")
+        current = self._visible_menu().copy()
+        self._single_reply(lambda: self._press(old_selection, None), "больше недоступна")
+        self.assertEqual(self._visible_menu(), current)
+        self.assertTrue(any(label.startswith("5. ") for label in current))
+        self._single_reply(lambda: self._send("/family_expenses browse closed 1 0"), "Этот экран уже закрыт.",
+                           labels=["Расходы", "Помощь"])
+        self._single_reply(lambda: self._menu_press("Расходы"), "Расходы семьи")
+
+    def test_lost_edit_response_after_category_change_keeps_one_mutation_and_one_recovery(self) -> None:
+        """Потеря квитанции применённой редакции не повторяет запись и оставляет вход в расходы."""
+        self._send("/family")
+        self._send("/family_create")
+        self._send("Дом")
+        self._menu_press("Расходы")
+        self._menu_press("Настроить категории")
+        self._menu_press(next(label for label in self._visible_menu() if label.endswith(". Транспорт")))
+        with connect_database(self.database) as db:
+            revision = db.execute("SELECT revision FROM family_expense_categories WHERE name='Транспорт'").fetchone()[0]
+        old = json.loads(self._visible_menu()["Скрыть"])["token"]
+        edit = self.client.edit_message
+
+        def lose_receipt(**params):
+            edit(**params)
+            raise VkTransientError("Квитанция потеряна после редактирования")
+
+        with patch.object(self.client, "edit_message", side_effect=lose_receipt) as calls, self.assertLogs(self.logger):
+            self._single_reply(lambda: self._menu_press("Скрыть"), "Не удалось обновить экран.",
+                               labels=["Расходы", "Помощь"])
+            calls.assert_called_once()
+        self._menu_press("Расходы")
+        self._single_reply(lambda: self._press(old, None), "больше недоступна")
+        with connect_database(self.database) as db:
+            result = db.execute("SELECT hidden, revision FROM family_expense_categories WHERE name='Транспорт'").fetchone()
+            self.assertEqual(tuple(result), (1, revision + 1))
 
     def test_expense_menu_entry_rejects_replay_and_checks_current_family_and_mode(self) -> None:
         """Семейная кнопка действует один раз и только в исходном личном чате с доступом."""

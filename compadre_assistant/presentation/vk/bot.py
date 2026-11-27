@@ -1026,7 +1026,8 @@ def _send_vk_view(
     confirmed_id = None
     menu_delivered = None
     finish = delivery.finish
-    if delivery.start():
+    started = delivery.start()
+    if started:
         try:
             chunks = render_vk_content(response.content, limit=limit)
             attachment = ""
@@ -1034,7 +1035,7 @@ def _send_vk_view(
             if delivery.screen_actions_in_menu:
                 try:
                     enabled = VK_INLINE_ACTIONS_ENABLED if include_bound_actions is None else include_bound_actions
-                    rows = _vk_screen_action_rows(response, max_rows=10) if enabled else []
+                    keyboard = _vk_screen_menu(response, enabled)
                 except ValueError:
                     logger.warning("VK screen menu omitted: invalid action layout")
                     # Сохраняем ручной путь; finish(None) не активирует эти токены.
@@ -1042,8 +1043,6 @@ def _send_vk_view(
                     return _send_vk_message(client, peer_id=peer_id, response=plain_response, logger=logger,
                                             sleeper=sleeper, limit=limit, include_bound_actions=False,
                                             menu_keyboard=None, plain=True)
-                keyboard = json.dumps({"one_time": False, "inline": False, "buttons": rows},
-                                      ensure_ascii=False, separators=(",", ":"))
                 # Это меню занимает место обычных действий раздела на последней части.
                 menu_keyboard = None
                 if response.png_image is not None:
@@ -1120,7 +1119,8 @@ def _send_vk_view(
                 safe_send(
                     write_with_image_fallback if attachment else write,
                     logger=logger, channel="VK", target_id=str(peer_id),
-                    retry_delay_resolver=_vk_retry_delay, sleeper=sleeper,
+                    retry_delay_resolver=(_vk_confirmed_edit_retry if target is not None and delivery.screen_actions_in_menu
+                                          else _vk_retry_delay), sleeper=sleeper,
                 )
             elif target is None:
                 # Несколько сообщений сохраняют ручной путь без активных inline-кнопок.
@@ -1149,6 +1149,19 @@ def _send_vk_view(
         )
         return True, menu_delivered
     if target is not None and delivery.unavailable is not None:
+        if delivery.screen_actions_in_menu:
+            if not started:
+                # Запоздалая доставка может пояснить отказ, но не заменяет более свежее меню.
+                _send_vk_message(client, peer_id=peer_id, response=IncomingResponse(delivery.unavailable),
+                                 logger=logger, sleeper=sleeper, limit=limit, include_bound_actions=False,
+                                 menu_keyboard=None)
+                return False, None
+            recovery = IncomingResponse(delivery.unavailable, bound_actions=delivery.unavailable_actions)
+            recovered_id, _ = _send_vk_view_replacement(
+                client, peer_id=peer_id, chunks=render_vk_content(recovery.content, limit=limit),
+                logger=logger, sleeper=sleeper, keyboard=_vk_screen_menu(recovery, enabled), menu_keyboard=None,
+            )
+            return False, recovered_id is not None
         _, menu_delivered = _send_vk_message(
             client, peer_id=peer_id, response=IncomingResponse(delivery.unavailable, bound_actions=delivery.unavailable_actions),
             logger=logger, sleeper=sleeper, limit=limit, include_bound_actions=include_bound_actions, menu_keyboard=menu_keyboard,
@@ -1291,6 +1304,12 @@ def _serialize_vk_inline_keyboard(response: IncomingResponse) -> str | None:
                       ensure_ascii=False, separators=(",", ":")) if rows else None
 
 
+def _vk_screen_menu(response: IncomingResponse, enabled: bool) -> str:
+    rows = _vk_screen_action_rows(response, max_rows=10) if enabled else []
+    return json.dumps({"one_time": False, "inline": False, "buttons": rows},
+                      ensure_ascii=False, separators=(",", ":"))
+
+
 def _vk_screen_action_rows(response: IncomingResponse, *, max_rows: int) -> list[list[dict[str, object]]]:
     """Группирует проверенные адресные действия для клавиатуры выбранного вида."""
     actions = tuple(action for action in response.bound_actions if action.scope == ActionScope.SCREEN)
@@ -1358,6 +1377,11 @@ def _vk_link_action(label: str, url: str) -> dict[str, str]:
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         raise ValueError("VK link button requires an HTTP(S) URL")
     return {"type": "open_link", "label": label, "link": url}
+
+
+def _vk_confirmed_edit_retry(error: Exception, failed_attempt: int) -> float | None:
+    # После таймаута VK мог уже применить меню. Лимит явно отклоняет запрос до записи.
+    return _vk_retry_delay(error, failed_attempt) if isinstance(error, VkRateLimitError) else None
 
 
 def _vk_retry_delay(error: Exception, failed_attempt: int) -> float | None:

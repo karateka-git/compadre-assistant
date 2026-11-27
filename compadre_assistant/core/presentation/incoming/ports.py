@@ -205,6 +205,7 @@ class ResponseView:
             меню может публиковать новый ответ при переходе между областями.
         screen_actions_in_menu: Просит показать адресные действия экрана
             в меню у поля ввода, если личный канал поддерживает такую доставку.
+        recovery_action: Безопасная команда повторного открытия этого раздела после сбоя.
     """
 
     key: str
@@ -215,6 +216,7 @@ class ResponseView:
     allow_multiple_messages: bool = False
     action_scope: ActionScope | None = None
     screen_actions_in_menu: bool = False
+    recovery_action: ReplyAction | None = None
 
     def __post_init__(self) -> None:
         """Требует устойчивое имя и подсказку для недоступного обновления."""

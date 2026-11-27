@@ -338,7 +338,7 @@ class IncomingMessageDispatcher:
                     return unavailable(view)
                 delivery = prepared.delivery
                 if delivery.target_message_id is not None and delivery.unavailable is not None:
-                    action = self._current_recovery_action(event, context.mode_id)
+                    action = view.recovery_action or self._current_recovery_action(event, context.mode_id)
                     options = (_HELP_SCREEN_ACTION,)
                     if action is not None and action.command and self._suggestion_allowed(action.command, context):
                         options = (action, *options)

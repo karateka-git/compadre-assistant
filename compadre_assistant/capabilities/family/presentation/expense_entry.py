@@ -134,6 +134,7 @@ class _Session:
             action_scope=ActionScope.SCREEN, allow_multiple_messages=True,
             screen_actions_in_menu=actions_in_menu,
             unavailable=text_content("Не удалось обновить экран. Открой «Расходы» заново."),
+            recovery_action=replace(expenses_action(self.access.family_id), scope=ActionScope.SCREEN),
         ))
 
 
@@ -289,8 +290,15 @@ class ExpenseEntry:
         return None
 
     @staticmethod
-    def _expired(access: ExpenseAccess) -> IncomingResponse:
-        return _reply("Этот экран уже закрыт. Открой «Расходы».", expenses_action(access.family_id))
+    def _expired(access: ExpenseAccess, address: ReplyAddress) -> IncomingResponse:
+        message = "Этот экран уже закрыт. Открой «Расходы»."
+        reopen = expenses_action(access.family_id)
+        if address.channel != "vk":
+            return _reply(message, reopen)
+        return replace(_reply(message, replace(reopen, scope=ActionScope.SCREEN), _MENU_HELP), view=ResponseView(
+            "family-expenses-recovery", cleanup_previous=True, action_scope=ActionScope.SCREEN,
+            screen_actions_in_menu=True,
+        ))
 
     @staticmethod
     def _manual_action(session: _Session) -> ReplyAction:
@@ -299,7 +307,7 @@ class ExpenseEntry:
     def _ask(self, context, event, session, kind: str, prompt: str, *, images=False, return_command=EXPENSES,
              update=False):
         if context.pending_inputs is None:
-            return self._expired(session.access)
+            return self._expired(session.access, session.address)
         menu_actions = (self._manual_action(session),) if images else ()
         waiting = context.pending_inputs.begin(event.reply_address, "family", "expense:" + kind,
             app_user_id=context.app_user.id, required_mode="family", value_label=prompt, retry_command=EXPENSES,
@@ -359,11 +367,11 @@ class ExpenseEntry:
                     return self._report(session, repo)
             session = self._current(event, context, access)
             if session is None or len(args) < 2 or args[1] != session.token:
-                return self._expired(access)
+                return self._expired(access, event.reply_address)
             if session.picker is not None:
                 if (args[0] != "pick" or len(args) != 4 or args[2] != session.picker.revision
                         or args[3] not in session.picker.allowed):
-                    return self._expired(access)
+                    return self._expired(access, event.reply_address)
                 return self._picker_action(context, event, session, args[3], family_home)
             if args[0] == "report_return" and session.browser and args[2:] == [str(session.browser.revision)]:
                 session.request = None
@@ -373,7 +381,7 @@ class ExpenseEntry:
                 browser = session.browser
                 if (len(args) != 4 or args[2] != str(browser.revision) or not args[3].isascii()
                         or not args[3].isdigit() or len(args[3]) > 2 or int(args[3]) >= len(browser.targets)):
-                    return self._expired(access)
+                    return self._expired(access, event.reply_address)
                 target = browser.targets[int(args[3])]
                 if target.kind == "family":
                     self._sessions.pop(session.address)
@@ -381,7 +389,7 @@ class ExpenseEntry:
                 if target.kind == "resume":
                     draft = self._available_draft(session)
                     if draft is None:
-                        return self._expired(access)
+                        return self._expired(access, event.reply_address)
                     self._latest_entry[session.address] = session
                     session.draft = draft
                     session.deadline = draft.deadline
@@ -444,11 +452,11 @@ class ExpenseEntry:
                 return self._show_draft(session, session.draft_screen)
             if (session.draft is None or command not in session.draft_commands
                     or self._available_draft(session) is not session.draft):
-                return self._expired(access)
+                return self._expired(access, event.reply_address)
             try:
                 return self._draft_action(context, event, session, args[0], args[4:], family_home)
             except InvalidExpense:
-                return self._expired(access)
+                return self._expired(access, event.reply_address)
 
     def _draft_action(self, context, event, session, verb, args, family_home):
         draft = session.draft
@@ -499,7 +507,7 @@ class ExpenseEntry:
             session.edit_return_command = f"{EXPENSES} edit_return {session.token} {session.screen_revision}"
             return self._ask(context, event, session, f"{verb}:{index}", prompts[verb],
                              return_command=session.edit_return_command, update=True)
-        return self._expired(session.access)
+        return self._expired(session.access, session.address)
 
     def _finish(self, session: _Session, family_home: Callable[[], IncomingResponse], message: str) -> IncomingResponse:
         self._sessions.pop(session.address)
@@ -704,7 +712,7 @@ class ExpenseEntry:
         with self._lock:
             session = self._current(event, context, access)
             if session is None or session.request != pending.request_id:
-                return PendingInputResult(self._expired(access), PendingInputOutcome.COMPLETE)
+                return PendingInputResult(self._expired(access, event.reply_address), PendingInputOutcome.COMPLETE)
             kind = pending.input_kind.removeprefix("expense:")
             if kind == "new_draft_category" and session.picker:
                 try:
