@@ -628,12 +628,14 @@ class ExpenseEntry:
                  notice or "Выбери категорию."]
         in_menu = session.address.channel == "vk"
         previous, following = ("Ранее", "Далее") if in_menu else ("← Ранее", "Далее →")
+        category_lines = []
         buttons = []
         for row, category in enumerate(categories[first:first + _PAGE]):
             label = category.label
+            numbered_label = f"{first + row + 1}. {label}"
+            category_lines.append(numbered_label)
             if len(label) > 40 or label in (previous, following, "Создать категорию", "Назад", "Отменить", "Помощь"):
-                label = f"{first + row + 1}. {label}"
-                lines.append(label)
+                label = numbered_label
             buttons.append((label[:40], str(category.id), row))
         nav = len(buttons)
         if picker.page:
@@ -643,6 +645,8 @@ class ExpenseEntry:
         if pages > 1:
             lines.append(f"Страница {picker.page + 1} из {pages}")
             nav += 1
+        if category_lines:
+            lines.extend(("", *category_lines))
         buttons.extend((("Создать категорию", "new", nav),
                         ("Назад" if session.purchase else "Отменить", "back", nav)))
         picker.allowed = tuple(action for _, action, _ in buttons)

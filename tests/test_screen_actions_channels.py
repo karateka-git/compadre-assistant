@@ -1567,5 +1567,91 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(cancelled, [True])
 
 
+    async def test_expense_category_pages_show_full_names_in_both_channels(self):
+        """Список повторяет порядок кнопок при перелистывании и возврате к выбору."""
+        from html import unescape
+
+        from compadre_assistant.capabilities.family.data.sqlite_expenses import SQLiteExpenseRepository
+        from compadre_assistant.capabilities.family.domain.expenses import ExpenseAccess
+
+        self.open_channels({}, capabilities=(create_family_capability(self.path, lambda ids: {
+            identifier: f"Участник {identifier}" for identifier in ids
+        }),))
+        prefix = "Длинное <составное> название категории с общим началом"
+        first_name, second_name = f"{prefix} один", f"{prefix} два"
+        for channel in ("telegram", "vk"):
+            with self.subTest(channel=channel):
+                def visible_actions():
+                    """Читает токены из кнопок сообщения Telegram или нижнего меню VK."""
+                    _, actions, message_id = self.last(channel)
+                    if channel == "telegram":
+                        return dict(actions), message_id
+                    return {label: payload["token"] for label, button in self.bottom("1001").items()
+                            if "token" in (payload := json.loads(button["payload"]))}, None
+
+                async def choose(label):
+                    """Нажимает кнопку через фактический callback адаптера."""
+                    actions, message_id = visible_actions()
+                    self.assertEqual(await self.press(channel, actions[label], message_id), [None])
+
+                await self.send(channel, "/family")
+                await self.send(channel, "/family_create")
+                await self.send(channel, "Дом")
+                with connect_database(self.path) as connection:
+                    user = create_user_identity_service(connection).resolve_without_touch(
+                        IncomingIdentity(channel, "1001", "1001"),
+                    )
+                    member = connection.execute(
+                        "SELECT * FROM family_members WHERE app_user_id=?", (user.id,),
+                    ).fetchone()
+                    access = ExpenseAccess(member["family_id"], user.id, datetime.fromisoformat(member["joined_at"]))
+                    repository = SQLiteExpenseRepository(connection)
+                    for name in ("Книги", first_name, second_name, "Назад"):
+                        repository.create_category(access, name)
+                    hidden = repository.create_category(access, "Скрытая категория")
+                    repository.set_category_hidden(access, hidden, True)
+                    names = [item.label for item in repository.categories(access)]
+
+                def check_page(page):
+                    """Сверяет полный текст после заголовка, счётчика и пустой строки."""
+                    text, _, _ = self.last(channel)
+                    start = (page - 1) * 4
+                    categories = names[start:start + 4]
+                    expected = [f"{index}. {name}" for index, name in enumerate(categories, start + 1)]
+                    self.assertEqual(unescape(text).splitlines()[2:],
+                                     ["Выбери категорию.", f"Страница {page} из 4", "", *expected])
+                    actions, _ = visible_actions()
+                    labels = list(actions)[:len(categories)]
+                    if page < 4:
+                        self.assertEqual(labels, categories)
+                    else:
+                        self.assertEqual(labels, [f"13. {first_name}"[:40], f"14. {second_name}"[:40],
+                                                  "15. Назад"])
+                    return text
+
+                await choose("Расходы")
+                await choose("Добавить расход")
+                await choose("Ввести пошагово")
+                await self.send(channel, "Молоко")
+                await self.send(channel, "50")
+                previous, following = ("Ранее", "Далее") if channel == "vk" else ("← Ранее", "Далее →")
+                check_page(1)
+                self.assertNotIn(previous, visible_actions()[0])
+                for page in (2, 3, 4):
+                    await choose(following)
+                    last_text = check_page(page)
+                self.assertNotIn(following, visible_actions()[0])
+                await choose(previous)
+                check_page(3)
+                await choose(following)
+                self.assertEqual(check_page(4), last_text)
+                await choose("Создать категорию")
+                await choose("Отмена")
+                await choose("Вернуться")
+                self.assertEqual(check_page(4), last_text)
+                await choose(f"14. {second_name}"[:40])
+                self.assertIn(second_name, unescape(self.last(channel)[0]))
+
+
 if __name__ == "__main__":
     unittest.main()
