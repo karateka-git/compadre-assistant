@@ -8,7 +8,6 @@ import time
 from collections.abc import Awaitable, Callable
 from concurrent.futures import Future, InvalidStateError
 from concurrent.futures import TimeoutError as FutureTimeoutError
-from functools import partial
 from io import BytesIO
 from typing import Any
 from urllib.parse import urlsplit
@@ -371,18 +370,18 @@ def _register_handlers(
     @router.callback_query()
     async def handle_action(callback: Any) -> None:
         """Подтверждает нажатие и передаёт непрозрачный token общему маршруту."""
-        acknowledged = False
+        callback_answer = getattr(callback, "answer", None)
 
         async def acknowledge(notice: str | None = None) -> None:
-            nonlocal acknowledged
-            if acknowledged:
+            nonlocal callback_answer
+            if callback_answer is None:
                 return
-            acknowledged = True
+            answer, callback_answer = callback_answer, None
             try:
                 if notice is None:
-                    await callback.answer()
+                    await answer()
                 else:
-                    await callback.answer(text=notice)
+                    await answer(text=notice)
             except Exception:
                 logger.exception("Telegram callback acknowledgement failed")
 
@@ -413,34 +412,32 @@ def _register_handlers(
         target = _TelegramReplyTarget(callback.bot, event.chat_id)
         loop = asyncio.get_running_loop()
         completion_handler = _create_telegram_completion_handler(
-            callback, loop=loop, logger=logger,
+            target, loop=loop, logger=logger, on_reply_sent=acknowledge,
         )
         token = callback.data if isinstance(getattr(callback, "data", None), str) else ""
         select_action = getattr(incoming_message_processor, "select_callback", None)
-        if callable(select_action):
-            def acknowledge_from_worker() -> None:
-                future = asyncio.run_coroutine_threadsafe(acknowledge(), loop)
-                try:
-                    future.result(timeout=15)
-                except FutureTimeoutError:
-                    logger.warning("Telegram callback acknowledgement timed out")
-
-            select_action = partial(select_action, acknowledge=acknowledge_from_worker)
-        else:
-            await acknowledge()
+        if not callable(select_action):
             select_action = incoming_message_processor.select_action
-        result = await _process_telegram_update(select_action, (event, token, completion_handler), menu_update_handler)
+        try:
+            result = await _process_telegram_update(select_action, (event, token, completion_handler), menu_update_handler)
+        except Exception:
+            await acknowledge()
+            raise
         if result.callback_outcome is not None:
             if (notice := result.callback_outcome.notice) is not None:
                 await acknowledge(notice)
             return
-        if result.error is not None:
-            logger.error("Telegram callback processing failed: %s", result.error)
-        managed_target = result.view_delivery.target_message_id if result.view_delivery is not None else None
-        delivered = await safe_send_telegram_reply(target, result, logger=logger)
-        if (delivered and source_id is not None and not result.preserve_source_actions
-                and source_id != managed_target):
-            await _clear_telegram_inline_keyboard(target, source_id, logger)
+        try:
+            if result.error is not None:
+                logger.error("Telegram callback processing failed: %s", result.error)
+            managed_target = result.view_delivery.target_message_id if result.view_delivery is not None else None
+            delivered = await safe_send_telegram_reply(target, result, logger=logger, on_reply_sent=acknowledge)
+            if (delivered and source_id is not None and not result.preserve_source_actions
+                    and source_id != managed_target):
+                await _clear_telegram_inline_keyboard(target, source_id, logger)
+        finally:
+            # Даже если публикация не удалась, пробуем снять индикатор.
+            await acknowledge()
 
     dispatcher.include_router(router)
 
@@ -558,10 +555,12 @@ def _create_telegram_completion_handler(
     *,
     loop: asyncio.AbstractEventLoop,
     logger: logging.Logger,
+    on_reply_sent: Callable[[], Awaitable[None]] | None = None,
 ) -> ChannelCompletionHandler:
     """Создаёт thread-safe callback фонового результата в исходный Telegram chat."""
 
     bot = message.bot
+    origin_chat_id = str(message.chat.id) if on_reply_sent is not None else None
 
     def notify(reply: BackgroundReply) -> None:
         """Планирует доставку нейтрального ответа в сохранённый Telegram-адрес."""
@@ -570,7 +569,10 @@ def _create_telegram_completion_handler(
         target = _TelegramReplyTarget(bot, reply.address.chat_id)
         try:
             asyncio.run_coroutine_threadsafe(
-                safe_send_telegram_reply(target, reply.response, logger=logger),
+                safe_send_telegram_reply(
+                    target, reply.response, logger=logger,
+                    on_reply_sent=on_reply_sent if reply.address.chat_id == origin_chat_id else None,
+                ),
                 loop,
             )
         except RuntimeError as error:
@@ -777,6 +779,7 @@ async def safe_send_telegram_reply(
     limit: int = TELEGRAM_SAFE_MESSAGE_LIMIT,
     sleeper: Callable[[float], Awaitable[None]] = asyncio.sleep,
     include_bound_actions: bool | None = None,
+    on_reply_sent: Callable[[], Awaitable[None]] | None = None,
 ) -> bool:
     """Доставляет Telegram-ответ и подтверждает управляемое представление.
 
@@ -788,6 +791,8 @@ async def safe_send_telegram_reply(
         sleeper: Асинхронное ожидание между тестируемыми retry-попытками.
         include_bound_actions: Показывать ли inline-кнопки общего ответа.
             None использует тот же флаг канала, что и расчёт вместимости входа.
+        on_reply_sent: Уведомление после принятой каналом части ответа,
+            перед дальнейшей отправкой, очисткой и запуском фоновой работы.
 
     Returns:
         Успех доставки всех частей. Управляемое обновление требует
@@ -807,10 +812,13 @@ async def safe_send_telegram_reply(
             except Exception as error:
                 logger.warning("Telegram image delivery failed: %s", type(error).__name__)
                 response = response.image_unavailable()
+            else:
+                if on_reply_sent is not None:
+                    await on_reply_sent()
         send = _send_telegram_view if response.view_delivery is not None else _send_telegram_reply
         delivered = await send(
             message, response, logger=logger, limit=limit, sleeper=sleeper,
-            include_bound_actions=include_bound_actions,
+            include_bound_actions=include_bound_actions, on_reply_sent=on_reply_sent,
         )
         if delivered and response.retire_views_after_delivery is not None:
             for message_id in response.retire_views_after_delivery():
@@ -839,6 +847,7 @@ def _telegram_message_id(message: Any) -> str | None:
 async def _send_telegram_view(
     message: Any, response: IncomingResponse, *, logger: logging.Logger, limit: int,
     sleeper: Callable[[float], Awaitable[None]], include_bound_actions: bool,
+    on_reply_sent: Callable[[], Awaitable[None]] | None = None,
 ) -> bool:
     """Подтверждает ID сообщения с кнопками и даёт ручной путь при сбое."""
     delivery = response.view_delivery
@@ -858,6 +867,7 @@ async def _send_telegram_view(
                 confirmed_id = await _send_telegram_view_replacement(
                     message, chunks, response, logger=logger, sleeper=sleeper,
                     include_bound_actions=include_bound_actions,
+                    on_reply_sent=on_reply_sent if multipart else None,
                 )
                 if confirmed_id is not None or target is None:
                     return confirmed_id is not None
@@ -896,16 +906,21 @@ async def _send_telegram_view(
                 # Разбитый на части ответ сохраняет ручной путь, но не получает цель редактирования.
                 return await _send_telegram_reply(
                     message, response, logger=logger, limit=limit,
-                    sleeper=sleeper, include_bound_actions=False,
+                    sleeper=sleeper, include_bound_actions=False, on_reply_sent=on_reply_sent,
                 )
         finally:
-            for message_id in finish(confirmed_id):
+            retired = finish(confirmed_id)
+            # Новые кнопки уже видны. Подтверждаем их поколение до запроса ACK.
+            if confirmed_id is not None and on_reply_sent is not None:
+                await on_reply_sent()
+            for message_id in retired:
                 await _clear_telegram_inline_keyboard(message, message_id, logger)
 
     if delivery.unavailable is not None and target is not None:
         await _send_telegram_reply(
             message, IncomingResponse(delivery.unavailable, bound_actions=delivery.unavailable_actions),
             logger=logger, limit=limit, sleeper=sleeper, include_bound_actions=include_bound_actions,
+            on_reply_sent=on_reply_sent,
         )
     return False
 
@@ -913,6 +928,7 @@ async def _send_telegram_view(
 async def _send_telegram_view_replacement(
     message: Any, chunks: tuple[TelegramChunk, ...], response: IncomingResponse, *,
     logger: logging.Logger, sleeper: Callable[[float], Awaitable[None]], include_bound_actions: bool,
+    on_reply_sent: Callable[[], Awaitable[None]] | None = None,
 ) -> str | None:
     """Отправляет части новой публикации и подтверждает ID сообщения с кнопками."""
     keyboard = _optional_telegram_inline_keyboard(response, logger) if include_bound_actions else None
@@ -932,12 +948,15 @@ async def _send_telegram_view_replacement(
         )
         if not sent or confirmed_id is None:
             return None
+        if on_reply_sent is not None:
+            await on_reply_sent()
     return confirmed_id
 
 
 async def _send_telegram_reply(
     message: Any, response: IncomingResponse, *, logger: logging.Logger, limit: int,
     sleeper: Callable[[float], Awaitable[None]], include_bound_actions: bool,
+    on_reply_sent: Callable[[], Awaitable[None]] | None = None,
 ) -> bool:
     """Доставляет все части ответа и возвращает факт успешной доставки."""
     chunks = render_telegram_content(response.content, limit=limit)
@@ -971,6 +990,8 @@ async def _send_telegram_reply(
                 time.monotonic() - started_at,
             )
             return False
+        if on_reply_sent is not None:
+            await on_reply_sent()
     logger.info(
         "Telegram response send completed: chat_id=%s duration_seconds=%.3f",
         target_id,

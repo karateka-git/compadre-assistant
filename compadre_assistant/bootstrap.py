@@ -709,8 +709,7 @@ class ChannelMessageProcessor:
     def select_callback(self, event: IncomingEvent, token: str,
                         completion_handler: ChannelCompletionHandler | None = None,
                         menu_update_handler: CommandMenuUpdateHandler | None = None, *,
-                        defer_origin_menu: bool = False,
-                        acknowledge: Callable[[], None]) -> IncomingResponse:
+                        defer_origin_menu: bool = False) -> IncomingResponse:
         """Принимает нажатие с уникальным ID события и выбирает адресное действие.
 
         Args:
@@ -719,22 +718,19 @@ class ChannelMessageProcessor:
             completion_handler: Доставка фоновых ответов.
             menu_update_handler: Доставка изменившегося меню.
             defer_origin_menu: Сверить меню при доставке ответа в исходный чат.
-            acknowledge: Подтверждает обычное нажатие до выполнения команды.
 
         Returns:
             Ответ выбора, подсказка для нажатия либо признак повторной доставки.
         """
         if not self._response_actions.accept_callback_event(event):
             return IncomingResponse.for_callback(CallbackOutcome.DUPLICATE_EVENT)
-        return self._process(event, completion_handler, menu_update_handler,
-                             token=token if isinstance(token, str) else "",
-                             defer_origin_menu=defer_origin_menu, acknowledge=acknowledge)
+        return self.select_action(event, token, completion_handler, menu_update_handler,
+                                  defer_origin_menu=defer_origin_menu)
 
     def _process(self, incoming_message: IncomingEvent,
                  completion_handler: ChannelCompletionHandler | None,
                  menu_update_handler: CommandMenuUpdateHandler | None,
-                 *, token: str | None = None, defer_origin_menu: bool = False,
-                 acknowledge: Callable[[], None] | None = None) -> IncomingResponse:
+                 *, token: str | None = None, defer_origin_menu: bool = False) -> IncomingResponse:
         action_store = self._response_actions
         generation = action_store.event_generation()
         menu_choice = None
@@ -812,16 +808,12 @@ class ChannelMessageProcessor:
             if token is None:
                 response = dispatcher.execute(incoming_message, completion, menu_handler)
             elif menu_choice is not None and menu_choice[0] == original_context:
-                if acknowledge is not None:
-                    acknowledge()
                 command_event = replace(incoming_message, text=menu_choice[1], images=(),
                                         menu_choice=False, menu_revision=None)
                 response = dispatcher.execute(command_event, completion, menu_handler)
                 response = replace(response, preserve_source_actions=True)
             elif token.startswith("notice.") and original_context is not None and (
                     destination := dispatcher.notification_destination(incoming_message, token)) is not None:
-                if acknowledge is not None:
-                    acknowledge()
                 capability_id, entry_command, section_command = destination
                 # Переход вызывает те же вход и команду раздела, что и ручная навигация.
                 response = dispatcher.execute(replace(incoming_message, text=entry_command), completion, menu_handler)
@@ -835,7 +827,7 @@ class ChannelMessageProcessor:
                 if section_callback and (outcome := action_store.menu_outcome(incoming_message, token, original_context)):
                     return IncomingResponse.for_callback(outcome)
                 response = dispatcher.select_action(
-                    incoming_message, token, action_store, completion, menu_handler, acknowledge=acknowledge,
+                    incoming_message, token, action_store, completion, menu_handler,
                 )
                 if response.callback_outcome is not None:
                     return response

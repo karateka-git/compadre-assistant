@@ -91,7 +91,7 @@ class ResponseActionSelectionTest(unittest.TestCase):
 
         def choose(index):
             return self.processor.select_callback(replace(event, message_id=str(index)),
-                                                  buttons[index % 2].token, acknowledge=lambda: None)
+                                                  buttons[index % 2].token)
 
         with ThreadPoolExecutor(max_workers=8) as pool:
             outcomes = [item.callback_outcome for item in pool.map(choose, range(16))]

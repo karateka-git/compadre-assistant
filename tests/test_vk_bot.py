@@ -247,19 +247,40 @@ class VkBotTest(unittest.TestCase):
         self.assertEqual(len(client.keyboards), 2)
         self.assertTrue(all(__import__("json").loads(value)["inline"] for value in client.keyboards))
 
-    def test_message_event_acks_first_and_selects_only_payload_token(self) -> None:
-        """Callback подтверждается до общего выбора с фактическими ID VK."""
-        client = FakeVkClient()
+    def test_message_event_selects_only_payload_token_and_acks_after_the_reply(self) -> None:
+        """Callback подтверждается после отправки с фактическими ID VK."""
         seen = []
+        order = []
+
+        class Client(FakeVkClient):
+            def send_message(self, **kwargs):
+                order.append("send")
+                super().send_message(**kwargs)
+
+            def answer_message_event(self, **kwargs):
+                order.append("ack")
+                super().answer_message_event(**kwargs)
+
+        client = Client()
+        test = self
 
         class Processor:
             def select_action(self, event, token, completion, menu=None):
-                self_outer.assertEqual(client.acks[-1], (event.message_id, 33, 22))
+                order.append("select")
                 seen.append((event, token, menu))
-                completion(BackgroundReply(event.reply_address, IncomingResponse(text_content("Фон"))))
-                return IncomingResponse(text_content("Готово"))
+                if token == "second":
+                    completion(BackgroundReply(ReplyAddress("vk", "51"), IncomingResponse(text_content("Другой чат"))))
+                    test.assertEqual(order, ["select", "send"])
+                    completion(BackgroundReply(event.reply_address, IncomingResponse(text_content("Квитанция"))))
+                    test.assertEqual(order, ["select", "send", "send", "ack"])
+                    return IncomingResponse(text_content("Готово"))
 
-        self_outer = self
+                def after_delivery(delivered):
+                    if delivered:
+                        completion(BackgroundReply(event.reply_address, IncomingResponse(text_content("Фон"))))
+
+                return IncomingResponse(text_content("Готово"), after_delivery=after_delivery)
+
         _handle_update({"type": "message_event", "object": {
             "peer_id": 22, "user_id": 33, "event_id": "event-1",
             "conversation_message_id": 44,
@@ -268,6 +289,7 @@ class VkBotTest(unittest.TestCase):
             logger=logging.getLogger("test.vk.event"))
         self.assertEqual(seen, [])
         self.assertEqual(client.acks, [("event-1", 33, 22)])
+        order.clear()
 
         _handle_update({"type": "message_event", "object": {
             "peer_id": 22, "user_id": 33, "event_id": "event-1",
@@ -282,8 +304,10 @@ class VkBotTest(unittest.TestCase):
         self.assertEqual((event.text, token, menu), ("opaque", "opaque", None))
         self.assertEqual(event.images, ())
         self.assertEqual(client.cleared, [(22, 44)])
-        self.assertEqual(client.messages[-2:], [(22, "Фон"), (22, "Готово")])
+        self.assertEqual(client.messages[-2:], [(22, "Готово"), (22, "Фон")])
+        self.assertEqual(order, ["select", "send", "ack", "send"])
 
+        order.clear()
         _handle_update({"type": "message_event", "object": {
             "peer_id": 22, "user_id": 33, "event_id": "event-2",
             "conversation_message_id": 45,
@@ -293,6 +317,7 @@ class VkBotTest(unittest.TestCase):
         self.assertEqual(seen[-1][1], "second")
         self.assertEqual(client.acks[-1], ("event-2", 33, 22))
         self.assertEqual(client.cleared[-1], (22, 45))
+        self.assertEqual(order, ["select", "send", "send", "ack", "send"])
 
     def test_message_event_rejects_malformed_payload_and_cleanup_error_is_nonfatal(self) -> None:
         """Некорректный payload не исполняется; сбой очистки не теряет ответ."""

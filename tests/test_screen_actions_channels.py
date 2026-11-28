@@ -49,7 +49,7 @@ from compadre_assistant.core.presentation.message_content import text_content
 from compadre_assistant.presentation.telegram.bot import (
     _create_telegram_menu_update_handler, _register_handlers, _send_telegram_notification,
 )
-from compadre_assistant.presentation.vk.bot import _create_vk_menu_update_handler, _handle_update, _send_vk_notification
+from compadre_assistant.presentation.vk.bot import VkBotError, _create_vk_menu_update_handler, _handle_update, _send_vk_notification
 from tests.test_incoming_boundary import FakeCapability
 from tests.test_telegram_bot import FakeAiogram
 from tests.test_vk_screen_actions import ProjectionClient
@@ -155,14 +155,17 @@ class ObservedVkClient(ProjectionClient):
         self.texts = {}
         self.peer_ids = {}
         self.notices = []
+        self.operations = []
 
     def answer_message_event(self, *, event_id, user_id, peer_id, notice=None):
         """Запоминает единственный ответ канала и текст подсказки."""
         super().answer_message_event(event_id=event_id, user_id=user_id, peer_id=peer_id)
         self.notices.append(notice)
+        self.operations.append("ack")
 
     def send_message(self, **kwargs):
         """Запоминает текст подтверждённой публикации."""
+        self.operations.append("send")
         message_id = super().send_message(**kwargs)
         self.texts[message_id] = kwargs["text"]
         self.peer_ids[message_id] = kwargs["peer_id"]
@@ -170,6 +173,7 @@ class ObservedVkClient(ProjectionClient):
 
     def edit_message(self, **kwargs):
         """Запоминает текст подтверждённого редактирования."""
+        self.operations.append("edit")
         super().edit_message(**kwargs)
         self.texts[kwargs["conversation_message_id"]] = kwargs["text"]
         self.peer_ids[kwargs["conversation_message_id"]] = kwargs["peer_id"]
@@ -203,25 +207,32 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
         self.ids = count(42)
         self.clicks = count(1)
         self.telegram = []
+        self.telegram_operations = []
         self.telegram_cleared = []
         self.menus = []
 
         async def send(**kwargs):
+            self.telegram_operations.append("send")
             message_id = next(self.ids)
             self.telegram.append((message_id, kwargs))
             return SimpleNamespace(message_id=message_id)
 
         async def edit(**kwargs):
+            self.telegram_operations.append("edit")
             self.telegram.append((kwargs["message_id"], kwargs))
             return SimpleNamespace(message_id=kwargs["message_id"])
 
         async def clear(**kwargs):
             self.telegram_cleared.append(kwargs["message_id"])
 
+        async def acknowledge(**_kwargs):
+            self.telegram_operations.append("ack")
+
         self.bot = SimpleNamespace(send_message=AsyncMock(side_effect=send),
                                    edit_message_text=AsyncMock(side_effect=edit),
                                    set_my_commands=AsyncMock(return_value=True),
                                    edit_message_reply_markup=AsyncMock(side_effect=clear))
+        self.telegram_acknowledge = acknowledge
         publish = _create_telegram_menu_update_handler(self.bot, loop=asyncio.get_running_loop(),
                                                        aiogram=aiogram, logger=self.logger)
 
@@ -264,7 +275,7 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
             callback = SimpleNamespace(
                 id=event_id, data=token, from_user=SimpleNamespace(id=int(author)),
                 message=SimpleNamespace(chat=SimpleNamespace(id=int(chat)), message_id=message_id),
-                bot=self.bot, answer=AsyncMock(),
+                bot=self.bot, answer=AsyncMock(side_effect=self.telegram_acknowledge),
             )
             await self.router.callback_handler(callback)
             return [call.kwargs.get("text") for call in callback.answer.await_args_list]
@@ -1398,6 +1409,128 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await self.press(channel, token, message_id), ["Это меню уже устарело"])
                 self.assertEqual(len(self.owner.selected), before)
                 self.assertEqual(self.last(channel), history)
+
+    async def test_callback_acknowledges_first_reply_before_following_parts(self):
+        """Длинный ответ снимает индикатор после первой принятой части."""
+        class LongReplyCapability(NeutralScreenCapability):
+            def enter(self, context, event, arguments):
+                """Показывает кнопку отправки большого ответа."""
+                return CapabilityResult(IncomingResponse(
+                    text_content("Готово к отправке"), suggested_actions=(ReplyAction("Получить", "/note"),),
+                ))
+
+            def handle(self, context, event):
+                """Возвращает текст длиннее лимитов обоих каналов."""
+                return CapabilityResult(IncomingResponse(text_content("я" * 9000)))
+
+        for channel in ("telegram", "vk"):
+            with self.subTest(channel=channel):
+                self.open_channels({}, capabilities=(LongReplyCapability(),))
+                await self.send(channel, "/screens")
+                action = self.inline_action(channel, "Получить")
+                operations = self.telegram_operations if channel == "telegram" else self.vk.operations
+                operations.clear()
+                self.assertEqual(await self.press(channel, *action), [None])
+                self.assertEqual(operations, ["send", "ack", "send", "send"])
+
+                # Если выбор завершился ошибкой до ответа, индикатор всё равно снимается.
+                await self.send(channel, "/screens")
+                action = self.inline_action(channel, "Получить")
+                operations.clear()
+                with patch.object(self.processor, "select_action", side_effect=RuntimeError("fake select failure")):
+                    with self.assertRaisesRegex(RuntimeError, "fake select failure"):
+                        await self.press(channel, *action, event_id="failed-select")
+                    self.assertEqual(await self.press(channel, *action, event_id="failed-select"), [])
+                self.assertEqual(operations, ["ack"])
+
+                async def fail_send(**_kwargs):
+                    operations.append("send")
+                    raise RuntimeError("fake send failure")
+
+                if channel == "telegram":
+                    self.bot.send_message.side_effect = fail_send
+                else:
+                    self.vk.fail_send = True
+                operations.clear()
+                with self.assertLogs(self.logger, level="ERROR"):
+                    self.assertEqual(await self.press(channel, *action, event_id="failed-send"), [None])
+                self.assertEqual(await self.press(channel, *action, event_id="failed-send"), [])
+                self.assertEqual(operations, ["send", "ack"])
+
+    async def test_callback_edit_stays_selected_when_acknowledgement_fails(self):
+        """Ошибка API подтверждения не повторяет доставленную редакцию или команду."""
+        for channel in ("telegram", "vk"):
+            with self.subTest(channel=channel):
+                self.open_channels({})
+                await self.send(channel, "/screens")
+                await self.send(channel, "/objects")
+                action = self.inline_action(channel, "Дальше")
+                operations = self.telegram_operations if channel == "telegram" else self.vk.operations
+                operations.clear()
+                pages_before = len(self.owner.pages)
+
+                async def reject_telegram_ack(**_kwargs):
+                    operations.append("ack")
+                    raise RuntimeError("fake Telegram ack failure")
+
+                def reject_vk_ack(**_kwargs):
+                    operations.append("ack")
+                    raise VkBotError("fake VK ack failure")
+
+                instance, method, reject = ((self, "telegram_acknowledge", reject_telegram_ack)
+                                            if channel == "telegram"
+                                            else (self.vk, "answer_message_event", reject_vk_ack))
+                with patch.object(instance, method, reject), self.assertLogs(self.logger, level="WARNING"):
+                    await self.press(channel, *action, event_id="failed-ack")
+                self.assertEqual(operations, ["edit", "ack"])
+                self.assertEqual(await self.press(channel, *action, event_id="failed-ack"), [])
+                self.assertEqual(operations, ["edit", "ack"])
+                self.assertEqual(await self.press(channel, *action), ["Действие уже выбрано"])
+                self.assertEqual(operations, ["edit", "ack", "ack"])
+                self.assertEqual(len(self.owner.pages), pages_before + 1)
+
+    async def test_callback_delivers_receipt_and_acknowledges_before_background_work_then_cancels(self):
+        """Нажатие запускает задачу после квитанции, её можно отменить с нового экрана."""
+        class SlowCapability(NeutralScreenCapability):
+            def enter(self, context, event, arguments):
+                """Выводит действие, которое владелец выполняет в фоне."""
+                return CapabilityResult(IncomingResponse(
+                    text_content("Готово к запуску"), suggested_actions=(ReplyAction("Запустить", "/note"),),
+                ))
+
+            def handle(self, context, event):
+                """Возвращает квитанцию и резервирует проверяемую фоновую работу."""
+                return CapabilityResult(IncomingResponse(text_content("Обработка началась.")), cancellable_action=work)
+
+        for channel in ("telegram", "vk"):
+            with self.subTest(channel=channel):
+                self.open_channels({}, capabilities=(SlowCapability(),))
+                started, release, finished = Event(), Event(), Event()
+                operations = self.telegram_operations if channel == "telegram" else self.vk.operations
+                cancelled = []
+
+                def work(is_cancelled):
+                    operations.append("work")
+                    started.set()
+                    release.wait(5)
+                    cancelled.append(is_cancelled())
+                    finished.set()
+                    return IncomingResponse(text_content("Фоновый результат."))
+
+                try:
+                    await self.send(channel, "/screens")
+                    action = self.inline_action(channel, "Запустить")
+                    operations.clear()
+                    self.assertEqual(await self.press(channel, *action), [None])
+                    self.assertTrue(await asyncio.to_thread(started.wait, 5))
+                    self.assertEqual(operations, ["send", "ack", "work"])
+                    self.assertIn("Обработка началась.", self.last(channel)[0])
+                    await self.choose_section(channel, "Отмена", "1001")
+                    self.assertIn("Обработка отменена", self.last(channel)[0])
+                finally:
+                    release.set()
+                self.assertTrue(await asyncio.to_thread(finished.wait, 5))
+                self.assertEqual(cancelled, [True])
 
 
 if __name__ == "__main__":
