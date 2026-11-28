@@ -23,7 +23,7 @@ from compadre_assistant.core.domain.users.entities import IncomingIdentity
 from compadre_assistant.core.presentation.incoming.action_contracts import ActionLayoutLimits, ActionPurpose, ActionScope
 from compadre_assistant.core.presentation.incoming.events import IncomingEvent
 from compadre_assistant.core.presentation.incoming.menu import HELP_SECTION_ACTION
-from compadre_assistant.core.presentation.incoming.ports import IncomingResponse
+from compadre_assistant.core.presentation.incoming.ports import CallbackOutcome, IncomingResponse
 from compadre_assistant.presentation.telegram.bot import TELEGRAM_ACTION_LAYOUT, _serialize_telegram_inline_keyboard
 from compadre_assistant.presentation.vk.bot import VK_ACTION_LAYOUT
 from tests.response_assertions import response_text
@@ -706,7 +706,9 @@ class FamilyChannelsTest(unittest.TestCase):
                     self.assertIn("закрыт", response_text(self._send(processor, identity, old_save.command)))
                     old_event = replace(self._event(identity, "callback"),
                                         callback_message_id=None if identity.channel == "vk" else old_id)
-                    self.assertIn("больше недоступна", response_text(processor.select_action(old_event, old_button.token)))
+                    stale = processor.select_action(old_event, old_button.token)
+                    self.assertEqual(stale.callback_outcome, CallbackOutcome.STALE_MENU)
+                    self.assertEqual(response_text(stale), "")
                     saved = self._choose(processor, identity, resumed, "Сохранить")
                     self.assertIn("сохранён", response_text(saved))
                     save_again = next(a.command for a in resumed.suggested_actions if a.label == "Сохранить")
@@ -1367,7 +1369,8 @@ class FamilyChannelsTest(unittest.TestCase):
             reopened.view_delivery.finish(None)
             event = replace(self._event(self.guest, "callback"), callback_message_id="40")
             stale = processor.select_action(event, old_choice.token)
-            self.assertIn("больше недоступна", response_text(stale))
+            self.assertEqual(stale.callback_outcome, CallbackOutcome.STALE_MENU)
+            self.assertEqual(response_text(stale), "")
             self.assertIsNone(stale.view_delivery)
 
             recovery = self._send(processor, self.guest, "/buy")
@@ -1651,9 +1654,9 @@ class FamilyChannelsTest(unittest.TestCase):
             self._deliver(previous, "41")
             latest = self._send(processor, self.owner_vk, "/family_members")
             self._deliver(latest, "42")
-            self.assertIn("больше недоступна", response_text(processor.select_action(
-                replace(at_source, callback_message_id="41"), choice.token,
-            )))
+            stale = processor.select_action(replace(at_source, callback_message_id="41"), choice.token)
+            self.assertEqual(stale.callback_outcome, CallbackOutcome.STALE_MENU)
+            self.assertEqual(response_text(stale), "")
 
             no_inline = replace(self._event(self.owner_vk, "/family_members"),
                                 action_layout=ActionLayoutLimits())
