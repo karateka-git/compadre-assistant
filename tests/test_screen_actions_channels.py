@@ -390,18 +390,22 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(reader.read_period.call_count, 1)
                 monthly_report = report_text()
                 await choose("Часовой пояс")
+                reader.reset_mock()
                 await choose("Отмена")
-                await self.press(channel, *self.inline_action(channel, "Вернуться"))
                 self.assertEqual(latest_text(), monthly_report)
+                reader.read_period.assert_not_called()
+                reader.read_request_count.assert_not_called()
                 await self.press(channel, *self.inline_action(channel, "Сводка"))
                 self.assertIn("Сегодня —", report_text())
                 self.assertIn("Europe/Moscow", report_text())
                 summary_report = report_text()
                 await choose("Часовой пояс")
+                reader.reset_mock()
                 await choose("Отмена")
                 self.assertIsNone(self.processor._pending_inputs.get(address))
-                await self.press(channel, *self.inline_action(channel, "Вернуться"))
                 self.assertEqual(latest_text(), summary_report)
+                reader.read_period.assert_not_called()
+                reader.read_request_count.assert_not_called()
                 await choose("Часовой пояс")
                 pending = self.processor._pending_inputs.get(address)
                 now = pending.expires_at + timedelta(seconds=1)
@@ -419,6 +423,13 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("Сегодня —", report_text())
                 await choose("Часовой пояс")
                 reader.reset_mock()
+                allowed.clear()
+                await self.send(channel, "/cancel")
+                self.assertNotIn("Timeweb", latest_text())
+                reader.read_period.assert_not_called()
+                allowed.add(owner.id)
+                await self.send(channel, "/admin")
+                await choose("Часовой пояс")
                 allowed.clear()
                 await self.send(channel, "Europe/Moscow")
                 self.assertIsNone(self.processor._pending_inputs.get(address))
@@ -438,26 +449,49 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 reader.read_period.assert_not_called()
 
     async def test_admin_report_failure_and_unconfigured_source_keep_navigation(self):
-        """Недоступная статистика оставляет повтор, пояс, помощь и выход без команд в тексте."""
+        """Отмена из меню и после ошибки источника даёт один ответ с меню без запроса статистики."""
         for channel in ("telegram", "vk"):
             for configured in (True, False):
                 with self.subTest(channel=channel, configured=configured):
                     reader = Mock()
                     reader.read_period.side_effect = CostSourceError("private-detail")
-                    report = GetGatewayCostReport(reader if configured else None, currency="RUB" if configured else None,
-                                                  clock=lambda: datetime(2026, 1, 2, 18, tzinfo=UTC))
+                    report = Mock(wraps=GetGatewayCostReport(
+                        reader if configured else None, currency="RUB" if configured else None,
+                        clock=lambda: datetime(2026, 1, 2, 20, tzinfo=UTC),
+                    ))
                     self.open_channels({}, capabilities=(AdminCapability(report),), profile_access={"admin": lambda _: True})
                     await self.send(channel, "/admin")
+
+                    async def check_cancel():
+                        """Проверяет фактические отправки и кнопки, принятые адаптером."""
+                        await self.choose_section(channel, "Часовой пояс", "1001")
+                        self.assertIn("Europe/Moscow", self.last(channel)[0])
+                        report.execute.reset_mock()
+                        if channel == "telegram":
+                            before = len(self.telegram)
+                        else:
+                            before = len(self.vk.events)
+                        await self.choose_section(channel, "Отмена", "1001")
+                        if channel == "telegram":
+                            sent = [kwargs["text"] for _, kwargs in self.telegram[before:]]
+                            labels = {label for label, _ in self.last(channel)[1]}
+                        else:
+                            sent = [self.vk.texts[message_id] for kind, message_id, _ in self.vk.events[before:]
+                                    if kind == "send"]
+                            labels = set(self.bottom("1001"))
+                            self.assertEqual(self.last(channel)[1], [])
+                        self.assertEqual(sent, ["Ввод отменён."])
+                        self.assertEqual(labels, {"Показать расходы ИИ", "Часовой пояс", "Помощь", "Выйти из режима"})
+                        self.assertIsNone(self.processor._pending_inputs.get(ReplyAddress(channel, "1001")))
+                        report.execute.assert_not_called()
+
+                    await check_cancel()
                     await self.choose_section(channel, "Показать расходы ИИ", "1001")
                     status = "временно недоступна" if configured else "не настроена"
                     self.assertIn(status, self.last(channel)[0])
                     self.assertNotIn("/llm_", self.last(channel)[0])
                     self.assertNotIn("private-detail", self.last(channel)[0])
-                    await self.choose_section(channel, "Часовой пояс", "1001")
-                    self.assertIn("Europe/Moscow", self.last(channel)[0])
-                    await self.choose_section(channel, "Отмена", "1001")
-                    await self.press(channel, *self.inline_action(channel, "Вернуться"))
-                    self.assertIn(status, self.last(channel)[0])
+                    await check_cancel()
                     await self.choose_section(channel, "Помощь", "1001")
                     self.assertIn("/llm_costs", self.last(channel)[0])
 

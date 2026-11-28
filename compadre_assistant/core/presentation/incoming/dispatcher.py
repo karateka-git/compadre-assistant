@@ -904,6 +904,13 @@ class IncomingMessageDispatcher:
                 return IncomingResponse(text_content("Чтобы закончить ввод, выбери «Отмена»."),
                                         suggested_actions=(CANCEL_SECTION_ACTION, HELP_SECTION_ACTION))
             cleared = pending is not None and self._pending_inputs.clear(event.reply_address, pending.request_id)
+            if cleared and pending is not None and pending.cancel_response is not None:
+                context = self.action_context(event)
+                if (context.app_user_id == pending.app_user_id and context.mode_id == pending.required_mode
+                        and context.mode_revision == pending.cancel_mode_revision
+                        and any(owner == pending.owner_id and server and enabled and allowed
+                                for owner, server, enabled, allowed in context.access)):
+                    return pending.cancel_response
             if cleared and pending is not None and pending.cancel_return_action is not None:
                 return IncomingResponse(
                     text_content("Ввод отменён. Можно вернуться к предыдущему экрану."),
