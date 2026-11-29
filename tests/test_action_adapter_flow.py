@@ -66,17 +66,17 @@ class ActionAdapterFlowTest(unittest.TestCase):
         class Callback:
             """Передаёт фактические данные Telegram callback."""
 
-            def __init__(self, token: str, bot: Bot) -> None:
+            def __init__(self, token: str, bot: Bot, event_id: str) -> None:
                 self.bot = bot
                 self.data = token
-                self.id = "click"
+                self.id = event_id
                 self.from_user = SimpleNamespace(id=1001)
                 self.message = SimpleNamespace(chat=SimpleNamespace(id=1001), message_id=7)
-                self.acked = False
+                self.acks = []
 
-            async def answer(self) -> None:
+            async def answer(self, *, text: str | None = None) -> None:
                 """Отмечает подтверждение callback."""
-                self.acked = True
+                self.acks.append(text)
 
         response = IncomingResponse(text_content("Выбери имя"), suggested_actions=(
             ReplyAction("Сменить", "/name Новое"),
@@ -91,20 +91,20 @@ class ActionAdapterFlowTest(unittest.TestCase):
         _register_handlers(aiogram.dispatcher, aiogram, incoming_message_processor=self.processor,
                            logger=logging.getLogger("test.action.telegram"))
         async def choose() -> None:
-            for _ in range(2):
-                callback = Callback(token, bot)
+            for event_id, answers in (("first", [None]), ("second", ["Действие уже выбрано"]), ("second", [])):
+                callback = Callback(token, bot, event_id)
                 await aiogram.dispatcher.included_router.callback_handler(callback)
-                self.assertTrue(callback.acked)
+                self.assertEqual(callback.acks, answers)
 
         asyncio.run(choose())
         self.assertEqual(self.name("telegram", "1001"), "Новое")
-        self.assertIn("больше недоступна", bot.sent[-1]["text"])
+        self.assertEqual(len(bot.sent), 1)
         self.assertEqual(bot.edits, [{"chat_id": 1001, "message_id": 7, "reply_markup": None}])
 
         with patch.object(IncomingMessageDispatcher, "execute", return_value=response):
             old = self.processor(event).bound_actions[0].token
         self.processor(IncomingEvent("telegram", "1001", "2", "/exit", "1001"))
-        asyncio.run(aiogram.dispatcher.included_router.callback_handler(Callback(old, bot)))
+        asyncio.run(aiogram.dispatcher.included_router.callback_handler(Callback(old, bot, "old")))
         self.assertEqual(self.name("telegram", "1001"), "Новое")
         self.assertIn("больше недоступна", bot.sent[-1]["text"])
         self.assertEqual(len(bot.edits), 1)
@@ -131,9 +131,10 @@ class ActionAdapterFlowTest(unittest.TestCase):
         _handle_update(event, incoming_message_processor=self.processor, client=client,
                        logger=logging.getLogger("test.action.vk"))
         self.assertEqual(self.name("vk", "2002"), "Кнопка")
+        sent, acks = len(client.messages), len(client.acks)
         _handle_update(event, incoming_message_processor=self.processor, client=client,
                        logger=logging.getLogger("test.action.vk"))
-        self.assertIn("больше недоступна", client.messages[-1][1])
+        self.assertEqual((len(client.messages), len(client.acks)), (sent, acks))
 
         # Каналу без API кнопок достаточно точной команды из текста ответа.
         self.assertIn("/name Кнопка", response_text(response))

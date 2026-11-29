@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from secrets import token_urlsafe
 from threading import RLock
 from time import monotonic
 
+from compadre_assistant.core.domain.users.entities import is_private_chat_address
 from compadre_assistant.core.presentation.incoming.action_contracts import ActionScope
 from compadre_assistant.core.presentation.incoming.events import IncomingEvent, ReplyAddress
 from compadre_assistant.core.presentation.incoming.ports import (
-    BoundReplyAction, ConfirmationAction, PendingConfirmation, ReplyAction, ResponseView, ResponseViewDelivery,
+    BoundReplyAction, CallbackOutcome, ConfirmationAction, PendingConfirmation, ReplyAction, ResponseView,
+    ResponseViewDelivery,
 )
 
 
@@ -25,6 +27,15 @@ class ActionContext:
     access: tuple[tuple[str, bool, bool, bool], ...]
     pending_request_id: str | None
     deferred_request_id: str | None = None
+
+    def same_access(self, current: ActionContext | None) -> bool:
+        """Проверяет владельца и доступ к возможности после смены экрана."""
+        if current is None or self.app_user_id != current.app_user_id:
+            return False
+        return self.mode_id is None or any(
+            name == self.mode_id and available and enabled and visible
+            for name, available, enabled, visible in current.access
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,6 +51,18 @@ class RegisteredAction:
     confirmation: PendingConfirmation | None = None
     action: ConfirmationAction | None = None
     view: PreparedResponseView | None = None
+    delivered_message_id: str | None = None
+    selected: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _MenuSelection:
+    """Хранит владельца опубликованного нижнего меню на срок показа подсказок."""
+
+    origin: ReplyAddress
+    context: ActionContext
+    expires_at: float
+    outcome: CallbackOutcome
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,8 +124,49 @@ class ResponseActionStore:
         self._entries: dict[str, RegisteredAction] = {}
         self._views: dict[_ViewScope, _ViewSlot] = {}
         self._retirements: dict[_ViewOwner, tuple[int, float]] = {}
+        self._menu_selections: dict[str, _MenuSelection] = {}
+        self._callback_events: dict[tuple[ReplyAddress, str | None, str], float] = {}
         self._generation = 0
         self._lock = RLock()
+
+    def accept_callback_event(self, event: IncomingEvent) -> bool:
+        """Резервирует уникальное событие канала до исполнения или подсказки."""
+        key = (event.reply_address, event.external_user_id, event.message_id)
+        with self._lock:
+            now = self._clock()
+            while self._callback_events:
+                first = next(iter(self._callback_events))
+                if self._callback_events[first] > now:
+                    break
+                del self._callback_events[first]
+            if key in self._callback_events:
+                return False
+            if len(self._callback_events) >= self._limit:
+                del self._callback_events[next(iter(self._callback_events))]
+            self._callback_events[key] = now + self._ttl
+            return True
+
+    def remember_menu(self, origin: ReplyAddress, context: ActionContext, tokens: tuple[str, ...], *,
+                      selected: bool = False) -> None:
+        """Запоминает доставленные кнопки личного меню и принятый выбор автора."""
+        outcome = CallbackOutcome.ALREADY_SELECTED if selected else CallbackOutcome.STALE_MENU
+        with self._lock:
+            self._prune()
+            for token in tokens:
+                if token not in self._menu_selections and len(self._menu_selections) >= self._limit:
+                    del self._menu_selections[next(iter(self._menu_selections))]
+                self._menu_selections[token] = _MenuSelection(origin, context, self._clock() + self._ttl, outcome)
+
+    def menu_outcome(self, event: IncomingEvent, token: str, context: ActionContext | None) -> CallbackOutcome | None:
+        """Читает исход известного меню только для владельца с теми же допусками."""
+        if not is_private_chat_address(event.channel, event.external_user_id, event.chat_id):
+            return None
+        with self._lock:
+            self._prune()
+            entry = self._menu_selections.get(token)
+            if entry is None or entry.origin != event.reply_address or not entry.context.same_access(context):
+                return None
+            return entry.outcome
 
     def event_generation(self) -> int:
         """Выдаёт порядковый номер до вызова обработчика события."""
@@ -173,6 +237,8 @@ class ResponseActionStore:
             target_has_multiple_messages=target_has_parts,
             finish_replacement=finish_replacement,
             section_transition=section_transition,
+            screen_actions_in_menu=(view.screen_actions_in_menu and event.channel == "vk"
+                                    and is_private_chat_address(event.channel, event.external_user_id, event.chat_id)),
         )
         return PreparedResponseView(scope, generation, delivery)
 
@@ -205,6 +271,9 @@ class ResponseActionStore:
                 return tuple(dict.fromkeys(value for value in (previous_id, message_id if confirmed else None) if value))
             retired = ()
             if confirmed:
+                for token, entry in self._entries.items():
+                    if entry.view is not None and entry.view.scope == scope and entry.view.generation == generation:
+                        self._entries[token] = replace(entry, delivered_message_id=message_id)
                 slot.delivered_generation = generation
                 slot.delivered_message_id = message_id
                 slot.delivered_in_parts = multipart
@@ -271,6 +340,28 @@ class ResponseActionStore:
                 return None
             return entry.context.mode_id
 
+    def menu_source_message_id(self, event: IncomingEvent, token: str) -> str | None:
+        """Находит карточку, когда канал прислал нажатие в меню без ID сообщения.
+
+        Args:
+            event: Адрес чата и автор события выбора.
+            token: Непрозрачный токен нажатой кнопки.
+
+        Returns:
+            Подтверждённый ID карточки исходного автора и поколения меню
+            либо None. Допуск к команде отдельно и атомарно проверяет claim.
+        """
+        with self._lock:
+            self._prune()
+            entry = self._entries.get(token)
+            if (entry is None or entry.origin != event.reply_address or entry.external_user_id != event.external_user_id
+                    or entry.view is None or not entry.view.delivery.screen_actions_in_menu):
+                return None
+            slot = self._views.get(entry.view.scope)
+            if slot is None or slot.delivered_generation != entry.view.generation:
+                return None
+            return slot.delivered_message_id
+
     def protects_keyboard(self, event: IncomingEvent, token: str) -> bool:
         """Проверяет, могло ли нажатие прийти с управляемой клавиатуры."""
         if event.callback_message_id is None:
@@ -323,7 +414,7 @@ class ResponseActionStore:
     def claim(
         self, event: IncomingEvent, token: str, *, context: ActionContext | None = None,
         allowed_commands: frozenset[str] | None = None,
-    ) -> RegisteredAction | None:
+    ) -> RegisteredAction | CallbackOutcome | None:
         """Атомарно принимает один выбор, обезвреживая соседние кнопки.
 
         Чужой автор не потребляет токен владельца. После допуска к проверке
@@ -333,11 +424,11 @@ class ResponseActionStore:
         Args:
             event: Адрес, автор и ID фактически нажатого сообщения.
             token: Непрозрачный токен действия.
-            context: Проверенный текущий контекст управляемого представления.
+            context: Проверенный текущий контекст автора кнопки.
             allowed_commands: Команды, которые чат может принять в текущем состоянии.
 
         Returns:
-            Действие после одноразового допуска либо None.
+            Действие после допуска, подсказка владельцу известного экрана либо None.
         """
         if not isinstance(token, str) or len(token) != 32:
             return None
@@ -346,23 +437,35 @@ class ResponseActionStore:
             entry = self._entries.get(token)
             if entry is None or entry.origin != event.reply_address or entry.external_user_id != event.external_user_id:
                 return None
-            if allowed_commands is not None and entry.command not in allowed_commands:
-                return None
+            if entry.selected or entry.view is not None:
+                in_menu = entry.view is not None and entry.view.delivery.screen_actions_in_menu
+                matches_source = (event.callback_message_id == entry.delivered_message_id
+                                  or event.callback_message_id is None and in_menu)
+                if entry.delivered_message_id is None or not matches_source or not entry.context.same_access(context):
+                    return None
+                if entry.selected:
+                    return CallbackOutcome.ALREADY_SELECTED
             if entry.view is not None:
                 slot = self._views.get(entry.view.scope)
-                if (context != entry.context or slot is None or slot.sending or slot.retired
-                        or slot.delivered_generation != entry.view.generation
-                        or event.callback_message_id != slot.delivered_message_id):
+                if (context != entry.context or slot is None or slot.retired
+                        or slot.delivered_generation != entry.view.generation):
+                    return CallbackOutcome.STALE_MENU
+                if slot.sending or event.callback_message_id != slot.delivered_message_id:
                     return None
+            if allowed_commands is not None and entry.command not in allowed_commands:
+                return None
             # Справка читает текущий контекст. Она оставляет кнопки шага действующими.
             if entry.command == "/help" and entry.confirmation is None:
                 return entry
+            selected_source = event.callback_message_id if context == entry.context else None
             for key, other in tuple(self._entries.items()):
                 same_confirmation = (entry.confirmation is not None
                                      and other.origin == entry.origin
                                      and other.context.app_user_id == entry.context.app_user_id
                                      and other.confirmation == entry.confirmation)
-                if other.response_id == entry.response_id or same_confirmation:
+                if other.response_id == entry.response_id and selected_source is not None:
+                    self._entries[key] = replace(other, selected=True, delivered_message_id=selected_source)
+                elif other.response_id == entry.response_id or (same_confirmation and not other.selected):
                     del self._entries[key]
             return entry
 
@@ -377,3 +480,6 @@ class ResponseActionStore:
         for owner, (_, expires_at) in tuple(self._retirements.items()):
             if now >= expires_at:
                 del self._retirements[owner]
+        for token, entry in tuple(self._menu_selections.items()):
+            if now >= entry.expires_at:
+                del self._menu_selections[token]

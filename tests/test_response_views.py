@@ -8,8 +8,10 @@ from threading import Event
 import unittest
 
 from compadre_assistant.bootstrap import ChannelMessageProcessor, create_user_identity_service
+from compadre_assistant.core.data.sqlite.capability_preference_repository import SQLiteUserCapabilityPreferenceRepository
 from compadre_assistant.core.data.sqlite.connection import connect_database
 from compadre_assistant.core.data.sqlite.migration_runner import apply_migrations
+from compadre_assistant.core.domain.capability_preferences import UserCapabilityPreference
 from compadre_assistant.core.domain.users.entities import IncomingIdentity
 from compadre_assistant.core.presentation.incoming.action_selection import ResponseActionStore
 from compadre_assistant.core.presentation.incoming.events import IncomingEvent
@@ -38,6 +40,7 @@ class EditableCapability(FakeCapability):
         self.choices = []
         self.before_reply = None
         self.cleanup_previous = False
+        self.screen_actions_in_menu = False
 
     def handle(self, context, event):
         """Выполняет одно действие и возвращает новый вид с оставшимися кнопками."""
@@ -55,7 +58,7 @@ class EditableCapability(FakeCapability):
             suggested_actions=remaining,
             view=ResponseView("other" if command == "/show_view" and value == "other" else "panel",
                               update=command != "/show_view", unavailable=text_content(RECOVERY),
-                              cleanup_previous=self.cleanup_previous),
+                              cleanup_previous=self.cleanup_previous, screen_actions_in_menu=self.screen_actions_in_menu),
         ))
 
 
@@ -114,7 +117,7 @@ class ResponseViewsTest(unittest.TestCase):
         self.assertEqual([button.label for button in changed.bound_actions], ["B", "C"])
         self.deliver(changed)
         replay = self.select(old_sibling)
-        self.assertIn("больше недоступна", response_text(replay))
+        self.assertEqual(replay.callback_outcome.notice, "Действие уже выбрано")
         self.assertTrue(replay.preserve_source_actions)
 
         changed = self.select(changed.bound_actions[0])
@@ -122,6 +125,52 @@ class ResponseViewsTest(unittest.TestCase):
         self.deliver(changed)
         self.assertEqual(self.capability.choices, ["A", "B"])
         self.assertEqual([button.label for button in changed.bound_actions], ["C"])
+
+    def test_private_vk_menu_resolves_only_the_current_owners_delivered_card(self):
+        """Личное меню принимает токен без cmid только у автора доставленной карточки."""
+        with connect_database(self.path) as connection:
+            user = create_user_identity_service(connection).register_with_name(
+                IncomingIdentity("vk", "1001", "1001"), display_name="Тест",
+            )
+        event = IncomingEvent("vk", "1001", "opening", "/show_view", "1001")
+        self.processor(replace(event, text="/selected"))
+        inline = self.processor(event)
+        self.deliver(inline)
+        self.assertFalse(inline.view_delivery.screen_actions_in_menu)
+        self.assertIn("больше недоступна", response_text(self.processor.select_action(event, inline.bound_actions[0].token)))
+
+        self.capability.screen_actions_in_menu = True
+        opening = self.processor(event)
+        self.assertTrue(opening.view_delivery.screen_actions_in_menu)
+        stale = opening.bound_actions[0].token
+        self.assertIn("больше недоступна", response_text(self.processor.select_action(event, stale)))
+        self.deliver(opening, "98")
+        opening = self.processor(event)
+        self.deliver(opening, "99")
+        self.assertEqual(self.processor.select_action(event, stale).callback_outcome.notice, "Это меню уже устарело")
+        token = opening.bound_actions[0].token
+        for foreign in (replace(event, callback_message_id="42"), replace(event, external_user_id="1002"),
+                        replace(event, chat_id="1002")):
+            with self.subTest(foreign=foreign):
+                self.assertIn("больше недоступна", response_text(self.processor.select_action(foreign, token)))
+        changed = self.processor.select_action(event, token)
+        self.assertEqual(changed.view_delivery.target_message_id, "99")
+        self.deliver(changed, "99")
+        self.assertEqual(self.processor.select_action(event, token).callback_outcome.notice, "Действие уже выбрано")
+        with connect_database(self.path) as connection:
+            SQLiteUserCapabilityPreferenceRepository(connection).upsert(UserCapabilityPreference(user.id, "selected", False))
+        self.assertIn("больше недоступна", response_text(self.processor.select_action(event, changed.bound_actions[0].token)))
+        self.assertEqual(self.capability.choices, ["A"])
+
+    def test_telegram_keeps_message_buttons_when_view_requests_menu(self):
+        """Telegram сохраняет привязку действий к ID сообщения при запросе меню."""
+        self.capability.screen_actions_in_menu = True
+        opening = self.send("/show_view")
+        self.assertFalse(opening.view_delivery.screen_actions_in_menu)
+        self.deliver(opening)
+        first = opening.bound_actions[0]
+        self.assertIn("больше недоступна", response_text(self.select(first, source=None)))
+        self.assertEqual(self.select(first).view_delivery.target_message_id, "42")
 
     def test_manual_update_uses_last_delivered_view_and_respects_mode_revision(self):
         """Отсутствующая доставка или новый вход дают штатную подсказку."""
@@ -138,7 +187,7 @@ class ResponseViewsTest(unittest.TestCase):
         self.assertEqual(response_text(self.send("/adjust_view")), RECOVERY)
         stale = self.select(opening.bound_actions[0])
         self.assertTrue(stale.preserve_source_actions)
-        self.assertIn("больше недоступна", response_text(stale))
+        self.assertEqual(stale.callback_outcome.notice, "Это меню уже устарело")
 
     def test_two_delivered_views_keep_separate_targets_and_buttons(self):
         """Оба чата сохраняют свою цель, а чужая кнопка её не меняет."""
@@ -243,7 +292,7 @@ class ResponseViewsTest(unittest.TestCase):
         self.assertEqual(replacement.view_delivery.finish("43"), ())
         self.assertEqual(old_edit.finish("42"), ("42",))
         self.assertEqual(old_edit.finish("42"), ())
-        self.assertIn("больше недоступна", response_text(self.select(opening.bound_actions[0])))
+        self.assertEqual(self.select(opening.bound_actions[0]).callback_outcome.notice, "Это меню уже устарело")
         self.assertTrue(self.select(opening.bound_actions[0], source="43").preserve_source_actions)
 
     def test_cleanup_on_manual_exit_cannot_retire_a_newer_view(self):

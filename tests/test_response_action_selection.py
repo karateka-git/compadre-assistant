@@ -15,7 +15,7 @@ from compadre_assistant.core.presentation.incoming.action_selection import Respo
 from compadre_assistant.core.presentation.incoming.dispatcher import IncomingMessageDispatcher
 from compadre_assistant.core.presentation.incoming.events import ImageAttachment, IncomingEvent
 from compadre_assistant.core.presentation.incoming.ports import (
-    CapabilityCommand, CapabilityHelp, ConfirmationAction, ConfirmationQueryResult, HelpSection,
+    CallbackOutcome, CapabilityCommand, CapabilityHelp, ConfirmationAction, ConfirmationQueryResult, HelpSection,
     IncomingResponse, PendingConfirmation, ReplyAction,
 )
 from compadre_assistant.core.presentation.message_content import text_content
@@ -82,10 +82,37 @@ class ResponseActionSelectionTest(unittest.TestCase):
         self.assertEqual(self.name(), "Первый")
 
     def test_repeat_concurrent_clicks_execute_once(self):
-        button = self.issue().bound_actions[0]
+        """Атомарно разрешает только одну из двух кнопок одного сообщения."""
+        response = IncomingResponse(text_content("Выбор"), suggested_actions=(
+            ReplyAction("Первый", "/name Синий"), ReplyAction("Второй", "/name Красный"),
+        ))
+        buttons = self.issue(response=response).bound_actions
+        event = replace(self.event, callback_message_id="42")
+
+        def choose(index):
+            return self.processor.select_callback(replace(event, message_id=str(index)),
+                                                  buttons[index % 2].token)
+
         with ThreadPoolExecutor(max_workers=8) as pool:
-            responses = list(pool.map(lambda _: self.processor.select_action(self.event, button.token), range(16)))
-        self.assertEqual(sum("больше недоступна" not in response_text(item) for item in responses), 1)
+            outcomes = [item.callback_outcome for item in pool.map(choose, range(16))]
+        self.assertEqual(outcomes.count(None), 1)
+        self.assertEqual(outcomes.count(CallbackOutcome.ALREADY_SELECTED), 15)
+        self.assertIn(self.name(), ("Синий", "Красный"))
+
+    def test_consumed_action_notice_expires_and_remains_bound_to_the_original_source(self):
+        """История кнопки не подтверждает нажатие чужому адресу и забывается по TTL."""
+        now = [0.0]
+        self.processor._response_actions = ResponseActionStore(ttl_seconds=10, clock=lambda: now[0])
+        button = self.issue().bound_actions[0]
+        event = replace(self.event, callback_message_id="42")
+        self.processor.select_action(event, button.token)
+        self.assertEqual(self.processor.select_action(event, button.token).callback_outcome,
+                         CallbackOutcome.ALREADY_SELECTED)
+        for foreign in (replace(event, callback_message_id="43"), replace(event, external_user_id="2002"),
+                        replace(event, chat_id="2002")):
+            self.assertIsNone(self.processor.select_action(foreign, button.token).callback_outcome)
+        now[0] = 10
+        self.assertIsNone(self.processor.select_action(event, button.token).callback_outcome)
         self.assertEqual(self.name(), "Выбрано")
 
     def test_enable_disable_choices_are_bound_to_the_current_pending_input(self):
@@ -98,7 +125,8 @@ class ResponseActionSelectionTest(unittest.TestCase):
         press = replace(self.event, callback_message_id="42")
         button = disable.bound_actions[0]
         self.processor.select_action(press, button.token)
-        self.assertIn("больше недоступна", response_text(self.processor.select_action(press, button.token)))
+        self.assertEqual(self.processor.select_action(press, button.token).callback_outcome,
+                         CallbackOutcome.ALREADY_SELECTED)
 
         enable = self.processor(replace(self.event, text="/enable"))
         self.assertEqual(tuple(action.command for action in enable.suggested_actions),
@@ -134,6 +162,20 @@ class ResponseActionSelectionTest(unittest.TestCase):
         restarted = ChannelMessageProcessor(database_path=self.path, capabilities=(self.capability,))
         restarted.select_action(self.event, fresh.token)
         self.assertEqual(self.name(), "Первый")
+
+    def test_callback_event_deduplication_is_atomic_bounded_and_expires(self):
+        """Точный повтор события подавляется в пределах TTL и адреса."""
+        now = [0.0]
+        store = ResponseActionStore(ttl_seconds=10, max_entries=2, clock=lambda: now[0])
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            responses = list(pool.map(store.accept_callback_event, [self.event] * 8))
+        self.assertEqual(responses.count(True), 1)
+        self.assertTrue(store.accept_callback_event(replace(self.event, channel="vk")))
+        self.assertTrue(store.accept_callback_event(replace(self.event, chat_id="2002")))
+        self.assertTrue(store.accept_callback_event(self.event))
+        self.assertFalse(store.accept_callback_event(self.event))
+        now[0] = 10
+        self.assertTrue(store.accept_callback_event(self.event))
 
     def test_mode_round_trip_and_access_change_reject_old_button(self):
         button = self.issue().bound_actions[0]

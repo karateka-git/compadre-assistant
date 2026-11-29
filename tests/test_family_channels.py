@@ -11,6 +11,8 @@ from threading import Barrier
 import unittest
 from unittest.mock import patch
 
+import aiogram
+
 from compadre_assistant.bootstrap import ChannelMessageProcessor, create_channel_message_processor, create_user_identity_service
 from compadre_assistant.capabilities.family.data.sqlite_family_repository import SQLiteFamilyRepository
 from compadre_assistant.capabilities.family.domain.invitations import ManageInvitations
@@ -21,8 +23,8 @@ from compadre_assistant.core.domain.users.entities import IncomingIdentity
 from compadre_assistant.core.presentation.incoming.action_contracts import ActionLayoutLimits, ActionPurpose, ActionScope
 from compadre_assistant.core.presentation.incoming.events import IncomingEvent
 from compadre_assistant.core.presentation.incoming.menu import HELP_SECTION_ACTION
-from compadre_assistant.core.presentation.incoming.ports import IncomingResponse
-from compadre_assistant.presentation.telegram.bot import TELEGRAM_ACTION_LAYOUT
+from compadre_assistant.core.presentation.incoming.ports import CallbackOutcome, IncomingResponse
+from compadre_assistant.presentation.telegram.bot import TELEGRAM_ACTION_LAYOUT, _serialize_telegram_inline_keyboard
 from compadre_assistant.presentation.vk.bot import VK_ACTION_LAYOUT
 from tests.response_assertions import response_text
 
@@ -93,8 +95,7 @@ class FamilyChannelsTest(unittest.TestCase):
 
     def test_manage_shared_category_catalog_on_both_channels(self) -> None:
         """Участники листают справочник и разрешают конфликт изменения категории между каналами."""
-        import json
-        from compadre_assistant.presentation.vk.bot import _serialize_vk_inline_keyboard
+        from compadre_assistant.presentation.vk.bot import _vk_screen_action_rows
 
         with self._runtime("family") as processor:
             self._joined_family(processor)
@@ -111,13 +112,14 @@ class FamilyChannelsTest(unittest.TestCase):
                     label = next((a.label for a in screen.suggested_actions if a.label.endswith(". " + name)), None)
                     if label:
                         return choose(who, screen, label)
-                    screen = choose(who, screen, "Далее →")
+                    screen = choose(who, screen, "Далее" if who.channel == "vk" else "Далее →")
 
             tg, vk = self.owner_tg, self.guest
             first = catalog(vk)
-            self.assertLessEqual(len(json.loads(_serialize_vk_inline_keyboard(first))["buttons"]), 6)
-            middle = choose(vk, first, "Далее →")
-            self.assertEqual(len(json.loads(_serialize_vk_inline_keyboard(middle))["buttons"]), 6)
+            self.assertTrue(first.view_delivery.screen_actions_in_menu)
+            middle = choose(vk, first, "Далее")
+            rows = _vk_screen_action_rows(middle, max_rows=10)
+            self.assertEqual([button["action"]["label"] for button in rows[4]], ["Ранее", "Далее"])
             self.assertEqual(middle.view_delivery.target_message_id, first.view_delivery.target_message_id)
             choose(vk, middle, "Создать категорию")
             created = self._send(processor, vk, "  Для  кота ")
@@ -214,6 +216,7 @@ class FamilyChannelsTest(unittest.TestCase):
         """Оба канала редактируют многострочный чек и сохраняют одну поправку."""
         from datetime import date
         from queue import Queue
+        import aiogram
         from compadre_assistant.capabilities.family.domain.expenses import ExpenseItem, ExpensePurchase, ExpenseSource
         from compadre_assistant.core.presentation.incoming.events import ImageAttachment
 
@@ -239,23 +242,23 @@ class FamilyChannelsTest(unittest.TestCase):
                     self.assertIn("7. Открытка", response_text(review))
                     self.assertNotIn("8. Наклейка", response_text(review))
                     self.assertIsNone(review.view_delivery.target_message_id)
-                    page_two = self._choose(processor, identity, review, "Далее →")
+                    next_label, previous_label = ("Далее", "Ранее") if identity.channel == "vk" else ("Далее →", "← Ранее")
+                    page_two = self._choose(processor, identity, review, next_label)
                     original_id = str(self._message_id)
                     self.assertEqual(page_two.view_delivery.target_message_id, original_id)
                     self.assertIn("Страница 2 из 2", response_text(page_two))
                     self.assertIn("8. Наклейка", response_text(page_two))
-                    review = self._choose(processor, identity, page_two, "← Ранее")
+                    review = self._choose(processor, identity, page_two, previous_label)
                     self.assertEqual(review.view_delivery.target_message_id, original_id)
                     self.assertIn("Страница 1 из 2", response_text(review))
                     old_save = next(action.command for action in review.suggested_actions if action.label == "Сохранить")
                     edit = self._choose(processor, identity, review, "Исправить")
                     positions = self._choose(processor, identity, edit, "Позиции")
                     if identity.channel == "vk":
-                        import json
-                        from compadre_assistant.presentation.vk.bot import _serialize_vk_inline_keyboard
-                        rows = json.loads(_serialize_vk_inline_keyboard(positions))["buttons"]
-                        self.assertEqual(len(rows), 6)
-                    more = self._choose(processor, identity, positions, "Далее →")
+                        from compadre_assistant.presentation.vk.bot import _vk_screen_action_rows
+                        self.assertTrue(positions.view_delivery.screen_actions_in_menu)
+                        self.assertEqual(len(_vk_screen_action_rows(positions, max_rows=10)), 7)
+                    more = self._choose(processor, identity, positions, next_label)
                     self.assertEqual(more.view_delivery.target_message_id, original_id)
                     row = self._choose(processor, identity, more, "5. Товар 4")
                     self._choose(processor, identity, row, "Сумма")
@@ -278,6 +281,11 @@ class FamilyChannelsTest(unittest.TestCase):
                     self.assertIn("закрыт", response_text(self._send(processor, identity, old_save)))
                     saved = self._choose(processor, identity, updated, "Сохранить")
                     self.assertIn("Расход сохранён.\nЛента — 689 ₽", response_text(saved))
+                    if identity.channel == "telegram":
+                        keyboard = _serialize_telegram_inline_keyboard(saved, aiogram)
+                        self.assertEqual([button.text for row in keyboard.inline_keyboard for button in row], [
+                            "Покупки", "Расходы", "Участники", "Пригласить", "Помощь", "Выйти из режима",
+                        ])
                     self.assertIn(str(self._message_id), saved.retire_views_after_delivery())
             self.assertEqual([call.args[0] for call in recognize.call_args_list], [b"receipt", "Лента"])
             with connect_database(self.database_path) as conn:
@@ -412,21 +420,37 @@ class FamilyChannelsTest(unittest.TestCase):
                 self.assertIn("Всего 1139 ₽", response_text(chart))
                 self.assertIn("Продукты — 249 ₽", response_text(chart))
                 self.assertIn("Остальные — 0 ₽", response_text(chart))
+                if who.channel == "telegram":
+                    self.assertFalse(chart.view_delivery.screen_actions_in_menu)
+                    self.assertIsNone(chart.view_delivery.target_message_id)
+                    keyboard = _serialize_telegram_inline_keyboard(chart, aiogram)
+                    self.assertEqual([button.text for row in keyboard.inline_keyboard for button in row],
+                                     ["По категориям", "Назад"])
+                else:
+                    self.assertTrue(chart.view_delivery.screen_actions_in_menu)
+                    self.assertIsNotNone(chart.view_delivery.target_message_id)
+                from_chart = choose(who, chart, "По категориям")
+                self.assertIsNone(from_chart.png_image)
+                self.assertIn("Категории · ноябрь 2026", response_text(from_chart))
+                chart = choose(who, from_chart, "Назад")
+                self.assertIsNotNone(chart.png_image)
                 home = choose(who, chart, "Назад")
                 self.assertIn("ноябрь 2026", response_text(home))
                 self.assertIn("Найти товар", [a.label for a in home.suggested_actions])
                 groups = choose(who, home, "По категориям")
                 stale = groups.suggested_actions[0].command
-                next_page = choose(who, groups, "Далее →")
+                following, previous = ("Далее", "Ранее") if who.channel == "vk" else ("Далее →", "← Ранее")
+                next_page = choose(who, groups, following)
                 self.assertIn("Страница 2 из", response_text(next_page))
                 self.assertIsNotNone(groups.view_delivery.target_message_id)
                 self.assertEqual(next_page.view_delivery.target_message_id, groups.view_delivery.target_message_id)
                 if who.channel == "vk":
-                    import json
-                    from compadre_assistant.presentation.vk.bot import _serialize_vk_inline_keyboard
-                    self.assertEqual(len(json.loads(_serialize_vk_inline_keyboard(next_page))["buttons"]), 6)
+                    from compadre_assistant.presentation.vk.bot import _vk_screen_action_rows
+                    self.assertTrue(next_page.view_delivery.screen_actions_in_menu)
+                    rows = _vk_screen_action_rows(next_page, max_rows=10)
+                    self.assertEqual([button["action"]["label"] for button in rows[4]], [previous, following])
                 self.assertIn("закрыт", response_text(self._send(processor, who, stale)))
-                groups = choose(who, next_page, "← Ранее")
+                groups = choose(who, next_page, previous)
                 products = choose(who, groups, "3. Продукты · 249 ₽")
                 self.assertIn("В категории 249 ₽", response_text(products))
                 history = choose(who, products, "1. Молоко · 190 ₽")
@@ -436,9 +460,9 @@ class FamilyChannelsTest(unittest.TestCase):
                 self.assertIn("Корм", response_text(card))
                 self.assertIn("Всего 689 ₽", response_text(card))
                 self.assertEqual(response_text(card).count("\n  "), 7)
-                last_page = choose(who, card, "Далее →")
+                last_page = choose(who, card, following)
                 self.assertEqual(response_text(last_page).count("\n  "), 4)
-                card = choose(who, last_page, "← Ранее")
+                card = choose(who, last_page, previous)
                 self.assertEqual(response_text(choose(who, card, "Назад")), response_text(history))
             home = self._send(processor, self.guest, "/family_expenses")
             zone = choose(self.guest, home, "Часовой пояс")
@@ -540,12 +564,12 @@ class FamilyChannelsTest(unittest.TestCase):
                 groups = choose(home, "По категориям")
                 products = choose(groups, next(a.label for a in groups.suggested_actions if ". Дом и быт" in a.label))
                 history = choose(products, next(a.label for a in products.suggested_actions if ". Наполнитель" in a.label))
-                last = choose(history, "Далее →")
+                last = choose(history, "Далее" if who.channel == "vk" else "Далее →")
                 card = choose(last, next(a.label for a in last.suggested_actions if "Магазин" in a.label))
                 positions = choose(card, "Изменить категорию")
                 self.assertFalse(any("Без детализации" in a.label for a in positions.suggested_actions))
                 categories = choose(positions, "2. Наполнитель")
-                more = choose(categories, "Далее →")
+                more = choose(categories, "Далее" if who.channel == "vk" else "Далее →")
                 card = choose(more, next(a.label for a in more.suggested_actions if ". Питомцы" in a.label))
                 self.assertIn("Питомцы — 440 ₽", response_text(card))
                 self.assertIn("Без детализации — 0,10 ₽", response_text(card))
@@ -633,13 +657,12 @@ class FamilyChannelsTest(unittest.TestCase):
     def test_resume_edited_receipt_after_leaving_review_in_both_messengers(self) -> None:
         """Сводка возвращает разобранное фото с правками без второго чтения и распознавания."""
         from datetime import date
-        import json
         from unittest.mock import Mock
         import aiogram
         from compadre_assistant.capabilities.family.domain.expenses import ExpenseItem, ExpensePurchase, ExpenseSource
         from compadre_assistant.core.presentation.incoming.events import ImageAttachment
         from compadre_assistant.presentation.telegram.bot import _serialize_telegram_inline_keyboard
-        from compadre_assistant.presentation.vk.bot import _serialize_vk_inline_keyboard
+        from compadre_assistant.presentation.vk.bot import _vk_screen_action_rows
 
         proposed = ExpensePurchase(date(2026, 11, 23), ExpenseSource.PHOTO,
                                    (ExpenseItem("Продукты", "Хлеб", 5900),))
@@ -664,8 +687,9 @@ class FamilyChannelsTest(unittest.TestCase):
                     old_button = next(a for a in updated.bound_actions if a.label == "Сохранить")
                     menu = self._send(processor, identity, "Другое сообщение")
                     if identity.channel == "vk":
-                        home = processor(replace(self._event(identity, "Расходы"), menu_choice=True))
-                        rows = json.loads(_serialize_vk_inline_keyboard(home))["buttons"]
+                        home = self._send(processor, identity, "/family_expenses")
+                        self.assertTrue(home.view_delivery.screen_actions_in_menu)
+                        rows = _vk_screen_action_rows(home, max_rows=10)
                         labels = [button["action"]["label"] for button in rows[0]]
                     else:
                         home = self._choose(processor, identity, menu, "Расходы")
@@ -680,18 +704,12 @@ class FamilyChannelsTest(unittest.TestCase):
                     resumed = self._choose(processor, identity, home, "Продолжить черновик")
                     self.assertEqual(response_text(resumed), response_text(updated))
                     self.assertIn("закрыт", response_text(self._send(processor, identity, old_save.command)))
-                    if identity.channel == "vk":
-                        current = next(a for a in processor.section_actions(self._event(identity, "меню"))
-                                       if a.label == "Сохранить")
-                        self.assertNotEqual(current.menu_revision, old_save.menu_revision)
-                        press = replace(self._event(identity, "Сохранить"), menu_choice=True)
-                        processor(replace(press, menu_revision=old_save.menu_revision))
-                        saved = processor(replace(self._event(identity, "Сохранить"), menu_choice=True,
-                                                  menu_revision=current.menu_revision))
-                    else:
-                        old_event = replace(self._event(identity, "callback"), callback_message_id=old_id)
-                        processor.select_action(old_event, old_button.token)
-                        saved = self._choose(processor, identity, resumed, "Сохранить")
+                    old_event = replace(self._event(identity, "callback"),
+                                        callback_message_id=None if identity.channel == "vk" else old_id)
+                    stale = processor.select_action(old_event, old_button.token)
+                    self.assertEqual(stale.callback_outcome, CallbackOutcome.STALE_MENU)
+                    self.assertEqual(response_text(stale), "")
+                    saved = self._choose(processor, identity, resumed, "Сохранить")
                     self.assertIn("сохранён", response_text(saved))
                     save_again = next(a.command for a in resumed.suggested_actions if a.label == "Сохранить")
                     self.assertIn("закрыт", response_text(self._send(processor, identity, save_again)))
@@ -723,9 +741,9 @@ class FamilyChannelsTest(unittest.TestCase):
                     self.assertIn("Такси\n\nВведи сумму в рублях", response_text(amount))
                     self.assertIn("450,50", response_text(self._send(processor, identity, "четыре")))
                     groups = self._send(processor, identity, "450,50")
-                    other = self._choose(processor, identity, groups, "Далее →")
+                    other = self._choose(processor, identity, groups, "Далее" if identity.channel == "vk" else "Далее →")
                     self.assertIn("Страница 2 из", response_text(other))
-                    groups = self._choose(processor, identity, other, "← Ранее")
+                    groups = self._choose(processor, identity, other, "Ранее" if identity.channel == "vk" else "← Ранее")
                     self.assertIsNotNone(other.view_delivery.target_message_id)
                     self.assertEqual(groups.view_delivery.target_message_id, other.view_delivery.target_message_id)
                     review = self._choose(processor, identity, groups, "Транспорт")
@@ -1351,7 +1369,8 @@ class FamilyChannelsTest(unittest.TestCase):
             reopened.view_delivery.finish(None)
             event = replace(self._event(self.guest, "callback"), callback_message_id="40")
             stale = processor.select_action(event, old_choice.token)
-            self.assertIn("больше недоступна", response_text(stale))
+            self.assertEqual(stale.callback_outcome, CallbackOutcome.STALE_MENU)
+            self.assertEqual(response_text(stale), "")
             self.assertIsNone(stale.view_delivery)
 
             recovery = self._send(processor, self.guest, "/buy")
@@ -1635,9 +1654,9 @@ class FamilyChannelsTest(unittest.TestCase):
             self._deliver(previous, "41")
             latest = self._send(processor, self.owner_vk, "/family_members")
             self._deliver(latest, "42")
-            self.assertIn("больше недоступна", response_text(processor.select_action(
-                replace(at_source, callback_message_id="41"), choice.token,
-            )))
+            stale = processor.select_action(replace(at_source, callback_message_id="41"), choice.token)
+            self.assertEqual(stale.callback_outcome, CallbackOutcome.STALE_MENU)
+            self.assertEqual(response_text(stale), "")
 
             no_inline = replace(self._event(self.owner_vk, "/family_members"),
                                 action_layout=ActionLayoutLimits())

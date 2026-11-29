@@ -70,14 +70,14 @@ class TelegramResponseViewsTest(unittest.IsolatedAsyncioTestCase):
         """Вызывает обработчик обычного входящего сообщения."""
         await self.router.handler(self.message(text))
 
-    async def press(self, token: str, source: object = 42) -> None:
+    async def press(self, token: str, source: object = 42, *, notice: str | None = None) -> None:
         """Вызывает обработчик нажатия с ID события, отличным от ID сообщения."""
         callback = SimpleNamespace(
-            id="click", from_user=self.author, bot=self.bot, data=token,
+            id=str(next(self.message_ids)), from_user=self.author, bot=self.bot, data=token,
             message=SimpleNamespace(chat=self.chat, message_id=source), answer=AsyncMock(),
         )
         await self.router.callback_handler(callback)
-        callback.answer.assert_awaited_once()
+        callback.answer.assert_awaited_once_with(**({"text": notice} if notice else {}))
 
     async def open_view(self) -> list[str]:
         """Публикует представление и возвращает видимые callback tokens."""
@@ -108,9 +108,8 @@ class TelegramResponseViewsTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(new_sibling, old_sibling)
         self.assertEqual(self.bot.send_message.await_count, sent)
 
-        await self.press(old_sibling)
+        await self.press(old_sibling, notice="Действие уже выбрано")
         self.bot.edit_message_text.assert_awaited_once()
-        self.assertIn("больше недоступна", self.bot.send_message.await_args.kwargs["text"])
         await self.press(new_sibling)
         self.assertEqual(self.capability.choices, ["A", "B"])
         self.assertEqual(self.bot.edit_message_text.await_args.kwargs["message_id"], 42)
@@ -125,7 +124,7 @@ class TelegramResponseViewsTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Состояние: A, B.", final["text"])
         self.assertEqual(final["reply_markup"].inline_keyboard, [])
         self.assertEqual(self.bot.edit_message_text.await_count, 3)
-        self.assertEqual(self.bot.send_message.await_count, sent + 1)
+        self.assertEqual(self.bot.send_message.await_count, sent)
         self.bot.edit_message_reply_markup.assert_not_awaited()
 
     async def test_failed_edit_requests_reopen_without_repeating_choice(self) -> None:
@@ -140,7 +139,7 @@ class TelegramResponseViewsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.send_message.await_args.kwargs["text"], RECOVERY)
         await self.send("/adjust_view")
         self.assertEqual(self.bot.send_message.await_args.kwargs["text"], RECOVERY)
-        await self.press(first)
+        await self.press(first, notice="Действие уже выбрано")
         self.assertEqual(self.capability.choices, ["A"])
         self.bot.edit_message_text.assert_awaited_once()
 
@@ -230,8 +229,9 @@ class TelegramResponseViewsTest(unittest.IsolatedAsyncioTestCase):
         """Смена на другой режим и возврат требуют открыть ответ заново."""
         first, *_ = await self.open_view()
         await self.send("/other")
-        await self.press(first)
-        self.assertIn("больше недоступна", self.bot.send_message.await_args.kwargs["text"])
+        sent = self.bot.send_message.await_count
+        await self.press(first, notice="Это меню уже устарело")
+        self.assertEqual(self.bot.send_message.await_count, sent)
         await self.send("/selected")
         await self.send("/adjust_view")
         self.assertEqual(self.bot.send_message.await_args.kwargs["text"], RECOVERY)

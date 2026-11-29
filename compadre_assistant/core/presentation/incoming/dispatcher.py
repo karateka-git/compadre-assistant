@@ -18,14 +18,14 @@ from compadre_assistant.core.presentation.incoming.menu import (
     main_actions,
 )
 from compadre_assistant.core.presentation.incoming.ports import (
-    CANCEL_SECTION_ACTION, CancellableAction, ConfirmationAction, BackgroundReply,
+    CANCEL_SECTION_ACTION, CallbackOutcome, CancellableAction, ConfirmationAction, BackgroundReply,
     CapabilityDescriptor, CapabilityMode, ChannelCompletionHandler,
     HandlerContext, IncomingResponse, ReplyDeliveryPort, IncomingCapabilityPort, NotificationEntryPort,
     PendingInputContinuationPort, PendingInputOutcome, PendingInputResult,
     PendingConfirmation, ConfirmationQueryResult, PendingConfirmationQueryPort, CommandMenu,
     CommandMenuUpdate, CommandMenuUpdateHandler, ReplyAction,
     CapabilityHelp, CommandSuggestion, ContextualCommandQueryPort, HelpSection,
-    ReplyActionRecoveryPort, ResponseView, SectionActionsQueryPort,
+    PreparedResult, ReplyActionRecoveryPort, ResponseView, ScreenHelpPort, SectionActionsQueryPort,
 )
 from compadre_assistant.core.presentation.incoming.pending_input import PendingInput, PendingInputStore
 from compadre_assistant.core.presentation.incoming.registry import CapabilityRegistry
@@ -338,7 +338,7 @@ class IncomingMessageDispatcher:
                     return unavailable(view)
                 delivery = prepared.delivery
                 if delivery.target_message_id is not None and delivery.unavailable is not None:
-                    action = self._current_recovery_action(event, context.mode_id)
+                    action = view.recovery_action or self._current_recovery_action(event, context.mode_id)
                     options = (_HELP_SCREEN_ACTION,)
                     if action is not None and action.command and self._suggestion_allowed(action.command, context):
                         options = (action, *options)
@@ -411,23 +411,22 @@ class IncomingMessageDispatcher:
             menu_update_handler: Обычная доставка изменений меню.
 
         Returns:
-            Ответ обычного маршрута либо одинаковый безопасный отказ для всех
-            отсутствующих, чужих, устаревших и уже использованных действий.
+            Обычный ответ, результат для подсказки владельцу или безопасный отказ.
         """
         def rejected() -> IncomingResponse:
             return self._rejected_action(event, store.managed_action_owner(event, token))
 
         managed_source = store.protects_keyboard(event, token)
-        context = None
-        if managed_source:
+        with self._pending_inputs.lock(event.reply_address):
+            context = None
             try:
                 context = self.action_context(event)
             except Exception:
-                LOGGER.exception("Could not validate selected managed response action")
-                return rejected()
-        with self._pending_inputs.lock(event.reply_address):
+                pass  # Непроверенный автор не узнаёт историю нажатого токена.
             busy = self._busy_response(event, allow_cancel=False)
             entry = store.claim(event, token, context=context, allowed_commands=_BUSY_COMMANDS if busy else None)
+            if isinstance(entry, CallbackOutcome):
+                return IncomingResponse.for_callback(entry)
             if entry is not None and entry.command == "/cancel" and entry.confirmation is None:
                 try:
                     valid = self.action_context(event) == entry.context
@@ -440,9 +439,9 @@ class IncomingMessageDispatcher:
                 reply = self.execute(replace(event, text=entry.command, images=()), completion_handler,
                                      menu_update_handler)
                 return replace(reply, preserve_source_actions=True) if managed_source else reply
-            if entry is None and busy is not None:
-                return replace(busy, preserve_source_actions=True)
         if entry is None:
+            if busy is not None:
+                return replace(busy, preserve_source_actions=True)
             return rejected()
         try:
             if self.action_context(event) != entry.context:
@@ -788,7 +787,7 @@ class IncomingMessageDispatcher:
         if isinstance(result, PendingInputResult):
             try:
                 if result.cancellable_action is not None:
-                    return result.cancellable_action(lambda: False)
+                    return self._run_immediately(event, result.cancellable_action)
                 return result.action() if result.action is not None else result.response
             except Exception as error:
                 LOGGER.exception("Accepted pending input action failed")
@@ -807,7 +806,8 @@ class IncomingMessageDispatcher:
             LOGGER.exception("Could not resolve command menu choice")
             return None
         matches = tuple(action for action in (menu.section_actions or ())
-                        if action.label == event.text and action.menu_revision == event.menu_revision)
+                        if not action.callback_in_menu and action.label == event.text
+                        and action.menu_revision == event.menu_revision)
         return matches[0].command if len(matches) == 1 and matches[0].command else None
 
     def _busy_response(self, event: IncomingEvent, *, allow_cancel: bool = True) -> IncomingResponse | None:
@@ -821,11 +821,17 @@ class IncomingMessageDispatcher:
         text = event.text.strip()
         if allow_cancel and event.menu_choice:
             if self._profile_link_allowed(event):
-                text = next((item.command for item in BUSY_COMMAND_MENU.section_actions if item.label == event.text), "")
+                text = next((item.command for item in action.menu.section_actions
+                             if not item.callback_in_menu and item.label == event.text), "")
             else:
                 text = ""
         parsed = ParsedChatCommand.parse(text) if allow_cancel else None
         is_author = event.external_user_id is not None and action.external_user_id == event.external_user_id
+        if allow_cancel and is_author and text.strip() in action.exits:
+            user = self._user_identity_service.resolve_without_touch(_incoming_identity_from_event(event))
+            if user and user.id == action.app_user_id:
+                actions.detach(action)
+                return None
         if parsed is not None and parsed.command is ChatCommand.HELP:
             user = self._user_identity_service.resolve_without_touch(_incoming_identity_from_event(event)) if is_author else None
             can_cancel = user is not None and user.id == action.app_user_id
@@ -898,11 +904,17 @@ class IncomingMessageDispatcher:
                 return IncomingResponse(text_content("Чтобы закончить ввод, выбери «Отмена»."),
                                         suggested_actions=(CANCEL_SECTION_ACTION, HELP_SECTION_ACTION))
             cleared = pending is not None and self._pending_inputs.clear(event.reply_address, pending.request_id)
-            if cleared and pending is not None and pending.cancel_return_command is not None:
+            if cleared and pending is not None and pending.cancel_response is not None:
+                context = self.action_context(event)
+                if (context.app_user_id == pending.app_user_id and context.mode_id == pending.required_mode
+                        and context.mode_revision == pending.cancel_mode_revision
+                        and any(owner == pending.owner_id and server and enabled and allowed
+                                for owner, server, enabled, allowed in context.access)):
+                    return pending.cancel_response
+            if cleared and pending is not None and pending.cancel_return_action is not None:
                 return IncomingResponse(
                     text_content("Ввод отменён. Можно вернуться к предыдущему экрану."),
-                    suggested_actions=(ReplyAction("Вернуться", pending.cancel_return_command, scope=ActionScope.SECTION),),
-                    close_managed_views=True,
+                    suggested_actions=(pending.cancel_return_action,), close_managed_views=True,
                 )
             return IncomingResponse(text_content(
                 "Ввод отменён. Можно продолжить в текущем разделе." if cleared else
@@ -949,7 +961,7 @@ class IncomingMessageDispatcher:
             or self._registry.disabled_by_command(text) is not None
         )
         if command is ChatCommand.HELP:
-            return self._contextual_help(event)
+            return self._contextual_help(event, parsed.arguments)
         identity = _incoming_identity_from_event(event)
         if command is ChatCommand.CONFIRM:
             parts = parsed.arguments.split() if parsed else []
@@ -1277,10 +1289,19 @@ class IncomingMessageDispatcher:
         if result.cancellable_action is not None and self._can_defer(event, completion_handler):
             return self._defer_action(
                 event, user.id, pending.owner_id, pending.required_mode, result.response,
-                result.cancellable_action, completion_handler, pending=pending,
+                result.cancellable_action, completion_handler, pending=pending, exits=result.background_exits,
+                menu_callbacks=result.background_menu_callbacks,
             )
         if result.outcome is PendingInputOutcome.COMPLETE:
             self._pending_inputs.clear(event.reply_address, pending.request_id)
+        return result
+
+    def _run_immediately(self, event: IncomingEvent, work: CancellableAction) -> IncomingResponse:
+        result = work(lambda: False)
+        if isinstance(result, PreparedResult):
+            return result.apply(True) or self.resume_navigation(event, IncomingResponse(
+                text_content("Этот шаг уже закрыт. Выбери действие в текущем разделе.")
+            ))
         return result
 
     def _can_defer(self, event: IncomingEvent, completion_handler: ChannelCompletionHandler | None) -> bool:
@@ -1291,11 +1312,16 @@ class IncomingMessageDispatcher:
         self, event: IncomingEvent, app_user_id: int, capability_id: str,
         required_mode: str | None, receipt: IncomingResponse, work: CancellableAction,
         completion_handler: ChannelCompletionHandler | None, *, pending: PendingInput | None = None,
+        exits: tuple[str, ...] = (), menu_callbacks: bool = False,
     ) -> IncomingResponse:
         """Под блокировкой чата резервирует работу и возвращает квитанцию без сети."""
         actions, may_finish = self._deferred_actions, self._deferred_access
         assert actions is not None and completion_handler is not None and may_finish is not None
-        action = actions.reserve(event.reply_address, app_user_id, event.external_user_id)
+        menu = BUSY_COMMAND_MENU
+        if menu_callbacks:
+            menu = replace(menu, section_actions=tuple(replace(item, callback_in_menu=True)
+                                                       for item in menu.section_actions))
+        action = actions.reserve(event.reply_address, app_user_id, event.external_user_id, exits=exits, menu=menu)
         if action is None:
             return self.resume_navigation(event, IncomingResponse(text_content(
                 "Обработка сейчас занята. Попробуй ещё раз немного позже."
@@ -1309,13 +1335,15 @@ class IncomingMessageDispatcher:
         pending_inputs = self._pending_inputs
         refresh_menu = self._deferred_menu_refresh
 
-        def finish(response: IncomingResponse) -> None:
+        def finish(result: IncomingResponse | PreparedResult) -> None:
             with pending_inputs.lock(action.address):
                 if action.cancelled.is_set() or not may_finish(origin, app_user_id, capability_id, required_mode):
                     return
                 if not actions.claim_result(action):
                     return
-            completion_handler(BackgroundReply(action.address, response))
+                response = result.apply(not action.detached) if isinstance(result, PreparedResult) else result
+            if response is not None and not action.detached:
+                completion_handler(BackgroundReply(action.address, response))
 
         def refresh_after_release() -> None:
             if refresh_menu is not None:
@@ -1324,7 +1352,7 @@ class IncomingMessageDispatcher:
         def after_delivery(delivered: bool) -> None:
             actions.after_delivery(action, delivered, work, finish, refresh_after_release)
 
-        return replace(receipt, suggested_actions=BUSY_COMMAND_MENU.section_actions, after_delivery=after_delivery)
+        return replace(receipt, suggested_actions=menu.section_actions, after_delivery=after_delivery)
 
     def _continue_core_input(self, pending: PendingInput, event: IncomingEvent) -> ProcessIncomingMessageResult | IncomingResponse:
         """Повторно проверяет профиль и завершает либо сохраняет исходное ожидание."""
@@ -1585,7 +1613,7 @@ class IncomingMessageDispatcher:
             result = capability.handle(context, event)
             if result.cancellable_action is not None:
                 if not self._can_defer(event, completion_handler):
-                    return result.cancellable_action(lambda: False)
+                    return self._run_immediately(event, result.cancellable_action)
                 with self._pending_inputs.lock(event.reply_address):
                     if busy := self._busy_response(event, allow_cancel=False):
                         return busy
@@ -1613,16 +1641,31 @@ class IncomingMessageDispatcher:
             self._chat_mode_repository.replace_if_revision(key, state.revision, None)
         return result.response
 
-    def _contextual_help(self, event: IncomingEvent) -> IncomingResponse:
+    def _contextual_help(self, event: IncomingEvent, arguments: str) -> IncomingResponse:
         """Собирает контекст справки, не выполняя ожидаемый ввод или подтверждение."""
         from compadre_assistant.core.presentation.incoming.help import format_contextual_help
 
+        user = self._user_identity_service.resolve(_incoming_identity_from_event(event))
         try:
-            context = self._command_context(event, include_menu=True)
+            context = self._command_context(event, known_user=user, include_menu=True)
         except Exception:
             LOGGER.exception("Could not read section actions for contextual help")
-            context = self._command_context(event)
+            context = self._command_context(event, known_user=user)
         personal, mode_id, pending, snapshot, active_help, section_actions = context
+        if user and mode_id and personal and self._profile_link_allowed(event):
+            active = personal.by_id(mode_id)
+            if isinstance(active, ScreenHelpPort):
+                mode = self._chat_mode_repository.get_state(ChatModeKey(user.id, event.channel, event.chat_id))
+                if mode.capability_id == mode_id:
+                    try:
+                        screen = active.screen_help(user, event.reply_address, mode.revision, pending, arguments)
+                    except Exception:
+                        LOGGER.exception("Could not read active screen for contextual help")
+                        screen = None
+                    if screen is not None:
+                        if screen.view and event.callback_message_id is None:
+                            return replace(screen, view=replace(screen.view, update=False))
+                        return screen
         response = format_contextual_help(
             personal, mode_id, pending, snapshot, self._confirmation_response(snapshot, show_commands=True),
             active_help=active_help, allow_link=self._profile_link_allowed(event),
@@ -1719,13 +1762,13 @@ class IncomingMessageDispatcher:
     ) -> tuple[CommandMenu, bool]:
         """Учитывает текущую работу в той же проекции, что ожидание и режим."""
         actions = self._deferred_actions
-        if actions is not None and actions.get(event.reply_address) is not None:
-            return BUSY_COMMAND_MENU, True
+        if actions is not None and (action := actions.get(event.reply_address)) is not None:
+            return action.menu, True
         context = self._command_context(event, known_user=known_user, cleanup_pending=cleanup_pending, include_menu=True,
                                         preserve_expired=preserve_expired)
         # Работа может быть принята во время чтения источников подтверждений.
-        if actions is not None and actions.get(event.reply_address) is not None:
-            return BUSY_COMMAND_MENU, True
+        if actions is not None and (action := actions.get(event.reply_address)) is not None:
+            return action.menu, True
         personal, mode_id, pending, snapshot, active_help, section_actions = context
         complete = (pending is not None and pending.cancel_only_menu) or snapshot.status == "complete"
         menu = build_command_menu(personal, mode_id, pending, snapshot, active_help=active_help,

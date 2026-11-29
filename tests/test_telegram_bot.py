@@ -598,7 +598,7 @@ class TelegramBotHelpersTest(unittest.TestCase):
         self.assertEqual(message.answers, ["Фото недоступно", "Фото недоступно"])
 
     def test_callback_ack_selects_opaque_token_and_removes_keyboard(self) -> None:
-        """Callback подтверждается до выбора и передаёт фактическую identity."""
+        """Выбор получает фактические ID, затем ACK предшествует ответу и очистке."""
         order: list[str] = []
 
         class Bot:
@@ -645,7 +645,7 @@ class TelegramBotHelpersTest(unittest.TestCase):
         )
         asyncio.run(aiogram.dispatcher.included_router.callback_handler(callback))
         event, token, completion, menu = processor.selected
-        self.assertEqual(order, ["ack", "select", "send", "edit"])
+        self.assertEqual(order, ["select", "ack", "send", "edit"])
         self.assertEqual((event.channel, event.chat_id, event.message_id, event.external_user_id),
                          ("telegram", "42", "callback-7", "99"))
         self.assertEqual((event.username, event.display_name, event.text),
@@ -719,7 +719,12 @@ class TelegramBotHelpersTest(unittest.TestCase):
         self.assertEqual(bot.answers, ["Кнопка недоступна", "Выполнено", "Кнопка недоступна"])
 
     def test_callback_keeps_background_reply_and_menu_update_path(self) -> None:
-        """Выбор доставляет фоновый ответ и передаёт callback меню processor'у."""
+        """ACK предшествует ранней квитанции в исходный чат."""
+        order = []
+        other_reply_sent = threading.Event()
+        answered = threading.Event()
+        test = self
+
         class Bot:
             """Сохраняет оба ответа через общий Bot API."""
 
@@ -731,6 +736,9 @@ class TelegramBotHelpersTest(unittest.TestCase):
 
             async def send_message(self, **kwargs: object) -> None:
                 self.sent.append(kwargs)
+                order.append(kwargs["text"])
+                if kwargs["text"] == "Другой чат":
+                    other_reply_sent.set()
 
         class Callback:
             """Предоставляет минимальную identity и адрес callback."""
@@ -742,14 +750,20 @@ class TelegramBotHelpersTest(unittest.TestCase):
             message = SimpleNamespace(chat=SimpleNamespace(id=42), message_id=5)
 
             async def answer(self) -> None:
-                pass
+                order.append("ack")
+                answered.set()
 
         class Processor:
             """Выдаёт фоновый ответ и обновление меню при выборе."""
 
             def select_action(self, event, token, completion, menu):  # type: ignore[no-untyped-def]
                 self.args = event, token
+                completion(BackgroundReply(ReplyAddress("telegram", "17"),
+                                           IncomingResponse(text_content("Другой чат"))))
+                test.assertTrue(other_reply_sent.wait(5))
+                test.assertFalse(answered.is_set())
                 completion(BackgroundReply(event.reply_address, IncomingResponse(text_content("Фон"))))
+                test.assertTrue(answered.wait(5))
                 menu(CommandMenuUpdate(event.reply_address, CommandMenu()))
                 return IncomingResponse(text_content("Итог"))
 
@@ -765,12 +779,12 @@ class TelegramBotHelpersTest(unittest.TestCase):
         async def run() -> None:
             await aiogram.dispatcher.included_router.callback_handler(Callback())
             for _ in range(10):
-                if len(Callback.bot.sent) == 2:
+                if len(Callback.bot.sent) == 3:
                     break
                 await asyncio.sleep(0)
 
         asyncio.run(run())
-        self.assertEqual({item["text"] for item in Callback.bot.sent}, {"Фон", "Итог"})
+        self.assertEqual(order, ["Другой чат", "ack", "Фон", "Итог"])
         self.assertEqual(len(updates), 1)
         self.assertEqual(updates[0].address, ReplyAddress("telegram", "42"))
 

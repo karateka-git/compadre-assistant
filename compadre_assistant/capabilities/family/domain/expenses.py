@@ -167,8 +167,19 @@ class ExpenseRepository(Protocol):
         """Возвращает карточку своей семьи или None для отсутствующей покупки."""
         ...
 
-    def set_item_category(self, access: ExpenseAccess, line: ExpenseLineRef, category_id: int) -> None:
-        """Меняет категорию строки текущей редакции на активную категорию той же семьи."""
+    def set_item_category(self, access: ExpenseAccess, line: ExpenseLineRef, category: ExpenseCategory) -> None:
+        """Меняет категорию строки, если строка и выбранная категория актуальны.
+
+        Args:
+            access: Доступ действующего участника семьи.
+            line: Адрес строки и её показанная редакция.
+            category: Показанная редакция активной категории той же семьи.
+
+        Raises:
+            StaleCategory: Строка изменилась или стала недоступна.
+            InvalidCategory: Категория изменилась, скрыта или недоступна семье.
+            FamilyAccessEnded: Исходное членство завершилось.
+        """
         ...
 
     def timezone(self, access: ExpenseAccess) -> str:

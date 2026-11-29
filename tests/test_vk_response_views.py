@@ -65,6 +65,7 @@ class VkResponseViewsTest(unittest.TestCase):
         self.logger = logging.getLogger("test.vk.response_views")
         self.menu = _create_vk_menu_update_handler(self.client, logger=self.logger)
         self.request_ids = count(100)
+        self.clicks = count(1)
         self.calls: list[tuple[str, dict[str, str]]] = []
         self.send_response = [{"peer_id": 2002, "message_id": 9001, "conversation_message_id": 42}]
         self.edit_response = 1
@@ -102,7 +103,7 @@ class VkResponseViewsTest(unittest.TestCase):
     def press(self, token: str, cmid: object = 42, *, with_menu: bool = False) -> None:
         """Передаёт callback с реальным cmid и независимым event_id."""
         self.handle({"type": "message_event", "object": {
-            "peer_id": 2002, "user_id": 2002, "event_id": "callback-id",
+            "peer_id": 2002, "user_id": 2002, "event_id": f"callback-{next(self.clicks)}",
             "conversation_message_id": cmid, "payload": json.dumps({"token": token}),
         }}, with_menu=with_menu)
 
@@ -154,7 +155,7 @@ class VkResponseViewsTest(unittest.TestCase):
         sent = len(self.requests("messages.send"))
 
         self.press(first)
-        self.assertEqual(self.requests("messages.sendMessageEventAnswer")[-1]["event_id"], "callback-id")
+        self.assertEqual(self.requests("messages.sendMessageEventAnswer")[-1]["event_id"], "callback-5")
         edit, = self.requests("messages.edit")
         self.assertEqual((edit["peer_id"], edit["cmid"]), ("2002", "42"))
         self.assertNotIn("format_data", edit)
@@ -167,7 +168,8 @@ class VkResponseViewsTest(unittest.TestCase):
 
         self.press(old_sibling)
         self.assertEqual(len(self.requests("messages.edit")), 1)
-        self.assertIn("больше недоступна", self.requests("messages.send")[-1]["message"])
+        self.assertEqual(json.loads(self.requests("messages.sendMessageEventAnswer")[-1]["event_data"]),
+                         {"type": "show_snackbar", "text": "Действие уже выбрано"})
         self.press(new_sibling)
         self.assertEqual(self.capability.choices, ["A", "B"])
         self.assertEqual([label for label, _ in self.inline_actions(self.requests("messages.edit")[-1])], ["C"])
@@ -177,7 +179,65 @@ class VkResponseViewsTest(unittest.TestCase):
         self.assertEqual([params["cmid"] for params in edits], ["42"] * 3)
         self.assertEqual(json.loads(edits[-1]["keyboard"]), {"inline": True, "buttons": []})
         self.assertIn("Выбрано: <A, B>.", edits[-1]["message"])
-        self.assertEqual(len(self.requests("messages.send")), sent + 1)
+        self.assertEqual(len(self.requests("messages.send")), sent)
+
+    def test_bottom_callback_edits_card_and_restores_the_section_menu_on_exit(self) -> None:
+        """Проверяет публикацию, ACK и edit с меню, затем восстановление семейства команд."""
+        self.capability.screen_actions_in_menu = True
+        self.capability.cleanup_previous = True
+        self.send("/selected", with_menu=True)
+        self.calls.clear()
+        self.send("/show_view", with_menu=True)
+        opening, = self.requests("messages.send")
+        self.assertEqual(self.bottom_labels(opening), {"A", "B", "C"})
+        action = json.loads(opening["keyboard"])["buttons"][0][0]["action"]
+        self.assertEqual(action["type"], "callback")
+        self.assertEqual(opening["peer_ids"], "2002")
+        token = json.loads(action["payload"])["token"]
+        self.press(token, cmid=None, with_menu=True)
+        self.assertEqual([method for method, _ in self.calls],
+                         ["messages.send", "messages.sendMessageEventAnswer", "messages.edit"])
+        edit, = self.requests("messages.edit")
+        self.assertEqual((edit["peer_id"], edit["cmid"]), ("2002", "42"))
+        self.assertIn("Выбрано: <A>.", edit["message"])
+        self.assertEqual(self.bottom_labels(edit), {"B", "C"})
+        before = len(self.calls)
+        self.press(token, cmid=None, with_menu=True)
+        (method, params), = self.calls[before:]
+        self.assertEqual(method, "messages.sendMessageEventAnswer")
+        self.assertEqual(json.loads(params["event_data"]), {"type": "show_snackbar", "text": "Действие уже выбрано"})
+        self.send("/exit", with_menu=True)
+        self.assertIn("keyboard", self.requests("messages.send")[-1])
+        self.assertNotEqual(self.bottom_labels(self.requests("messages.send")[-1]), {"B", "C"})
+        self.assertEqual(len(self.requests("messages.edit")), 1)
+        self.assertEqual(self.requests("messages.getByConversationMessageId"), [])
+
+    def test_callback_from_failed_bottom_menu_edit_cannot_choose_the_next_action(self) -> None:
+        """Кнопки непринятого VK редактирования не проходят серверную проверку."""
+        self.capability.screen_actions_in_menu = True
+        self.send("/show_view", with_menu=True)
+        opening, = self.requests("messages.send")
+        token = json.loads(json.loads(opening["keyboard"])["buttons"][0][0]["action"]["payload"])["token"]
+        self.edit_response = 0
+        self.press(token, with_menu=True)
+        failed, = self.requests("messages.edit")
+        next_token = json.loads(json.loads(failed["keyboard"])["buttons"][0][0]["action"]["payload"])["token"]
+        self.press(next_token, cmid=None, with_menu=True)
+        self.assertEqual(self.capability.choices, ["A"])
+        self.assertEqual(len(self.requests("messages.edit")), 1)
+
+    def test_same_section_menu_returns_after_screen_menu_even_with_unchanged_labels(self) -> None:
+        """Периодическая сверка сохраняет карточку, обычный ответ возвращает прежние команды."""
+        self.send("/selected", with_menu=True)
+        initial_labels = self.bottom_labels(self.requests("messages.send")[-1])
+        self.capability.screen_actions_in_menu = True
+        self.send("/show_view", with_menu=True)
+        updates = []
+        self.processor.reconcile_menus(updates.append)
+        self.assertEqual(updates, [])
+        self.capability.screen_actions_in_menu = False
+        self.send("/show_view", with_menu=True)
+        self.assertEqual(self.bottom_labels(self.requests("messages.send")[-1]), initial_labels)
         self.assertEqual(self.requests("messages.getByConversationMessageId"), [])
 
     def test_changed_lower_menu_is_sent_separately_from_inline_edit(self) -> None:

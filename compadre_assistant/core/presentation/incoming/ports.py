@@ -72,10 +72,15 @@ class CommandMenu:
 
 @dataclass(frozen=True, slots=True)
 class CommandMenuUpdate:
-    """Связывает новое меню с адресом чата для адаптера канала."""
+    """Связывает меню и его callback-токены с адресом чата для адаптера.
+
+    callback_tokens содержит пары из подписи действия и непрозрачного
+    токена именно этой публикации меню. Сопоставление хранится на сервере.
+    """
 
     address: ReplyAddress
     menu: CommandMenu
+    callback_tokens: tuple[tuple[str, str], ...] = ()
 
 
 # False означает, что канал оставил меню без публикации.
@@ -91,6 +96,8 @@ class ReplyAction:
     только доступные действия; адаптер выбирает место показа по scope.
     Адресные подтверждения остаются ConfirmationAction с проверкой ожидания.
     purpose и destination описывают смысл, но не заменяют предметную проверку.
+    callback_in_menu просит доставить действие раздела через токен, если
+    канал проецирует нижнее меню.
     """
 
     label: str
@@ -101,6 +108,7 @@ class ReplyAction:
     destination: ScreenDestination | None = None
     url: str | None = None
     menu_revision: str | None = None  # Привязка нижней кнопки к показанной редакции данных.
+    callback_in_menu: bool = False
 
     def __post_init__(self) -> None:
         """Проверяет единственность цели и явный контекст нового перехода.
@@ -121,6 +129,8 @@ class ReplyAction:
             raise ValueError("screen destination is only valid for navigation")
         if self.purpose == ActionPurpose.SELECTION and self.scope != ActionScope.SCREEN:
             raise ValueError("an addressed selection must belong to its screen")
+        if self.callback_in_menu and (self.scope != ActionScope.SECTION or self.url is not None):
+            raise ValueError("a menu callback must be a command action of its section")
 
 
 # Закрывает ожидание, когда доступна только отмена ввода.
@@ -193,6 +203,9 @@ class ResponseView:
             несколькими сообщениями с кнопками на последнем.
         action_scope: Основная область действий представления. Канал с отдельным
             меню может публиковать новый ответ при переходе между областями.
+        screen_actions_in_menu: Просит показать адресные действия экрана
+            в меню у поля ввода, если личный канал поддерживает такую доставку.
+        recovery_action: Безопасная команда повторного открытия этого раздела после сбоя.
     """
 
     key: str
@@ -202,6 +215,8 @@ class ResponseView:
     cleanup_previous: bool = False
     allow_multiple_messages: bool = False
     action_scope: ActionScope | None = None
+    screen_actions_in_menu: bool = False
+    recovery_action: ReplyAction | None = None
 
     def __post_init__(self) -> None:
         """Требует устойчивое имя и подсказку для недоступного обновления."""
@@ -232,6 +247,7 @@ class ResponseViewDelivery:
             При сбое принимает None, сохраняя прежнюю подтверждённую доставку.
         section_transition: Действия переходят между разделом и экраном.
         unavailable_actions: Проверенные кнопки для отдельной подсказки после сбоя.
+        screen_actions_in_menu: Доставить привязанные действия в меню текущей карточки.
     """
 
     target_message_id: str | None
@@ -245,6 +261,24 @@ class ResponseViewDelivery:
     )
     section_transition: bool = False
     unavailable_actions: tuple[BoundReplyAction, ...] = ()
+    screen_actions_in_menu: bool = False
+
+
+class CallbackOutcome(StrEnum):
+    """Описывает результат нажатия, который не записывается в историю чата."""
+
+    ALREADY_SELECTED = "already_selected"  # Экран уже принял действие автора.
+    STALE_MENU = "stale_menu"  # Доставленная автору редакция меню потеряла силу.
+    DUPLICATE_EVENT = "duplicate_event"  # Канал повторно доставил то же нажатие.
+
+    @property
+    def notice(self) -> str | None:
+        """Возвращает общий текст всплывающей подсказки, если она нужна."""
+        return {
+            self.ALREADY_SELECTED: "Действие уже выбрано",
+            self.STALE_MENU: "Это меню уже устарело",
+            self.DUPLICATE_EVENT: None,
+        }[self]
 
 
 @dataclass(frozen=True, slots=True)
@@ -271,8 +305,14 @@ class IncomingResponse:
     command_menu_delivery: SectionMenuDelivery = SectionMenuDelivery.RECONCILE
     close_managed_views: bool = False  # Ответ заменяет отслеживаемый экран без редактирования.
     retire_views_after_delivery: Callable[[], tuple[str, ...]] | None = field(default=None, repr=False, compare=False)
-    # Изображение публикуется отдельно перед текстом, чтобы сохранить обычную навигацию.
+    # Канал доставляет PNG, сохраняя содержательный текст и действия ответа.
     png_image: bytes | None = field(default=None, repr=False)
+    callback_outcome: CallbackOutcome | None = None
+
+    @classmethod
+    def for_callback(cls, outcome: CallbackOutcome) -> IncomingResponse:
+        """Создаёт результат для подтверждения нажатия без сообщения в чат."""
+        return cls(MessageContent(()), preserve_source_actions=True, callback_outcome=outcome)
 
     def image_unavailable(self) -> IncomingResponse:
         """Возвращает текст и исходные действия при сбое доставки изображения."""
@@ -346,6 +386,29 @@ class SectionActionsQueryPort(Protocol):
             действий, а не просьбу сохранить прежнее меню. Для сохранения
             используется SectionMenuDelivery.PRESERVE у ответа. Ошибка чтения
             не должна превращаться в достоверный пустой набор.
+        """
+        ...
+
+
+@runtime_checkable
+class ScreenHelpPort(Protocol):
+    """Предоставляет справку и возврат к текущему экрану активной возможности."""
+
+    def screen_help(
+        self, app_user: AppUser, address: ReplyAddress, mode_revision: int,
+        pending: PendingInput | None, arguments: str,
+    ) -> IncomingResponse | None:
+        """Возвращает справку экрана либо None для обычной справки ядра.
+
+        Args:
+            app_user: Допущенный профиль.
+            address: Личный чат.
+            mode_revision: Активная редакция режима.
+            pending: Действующее ожидание ввода, если есть.
+            arguments: Аргументы /help для адресного возврата со справки.
+
+        Returns:
+            Ответ без изменений ожидаемого значения или его срока.
         """
         ...
 
@@ -434,8 +497,19 @@ class CapabilityMode(StrEnum):
     COMPLETE = "complete"  # Завершить текущий сценарий; одноразовый вход сохраняет прежний режим.
 
 
+@dataclass(frozen=True, slots=True)
+class PreparedResult:
+    """Применяет подготовленный результат после окончательной проверки допуска и отмены.
+
+    apply получает True для ещё открытого шага. После ухода с него владелец
+    может оставить доступный результат без доставки в занятый другим экраном чат.
+    """
+
+    apply: Callable[[bool], IncomingResponse | None]
+
+
 # Исполнитель получает предикат отмены текущего поколения.
-CancellableAction = Callable[[Callable[[], bool]], IncomingResponse]
+CancellableAction = Callable[[Callable[[], bool]], IncomingResponse | PreparedResult]
 
 
 @dataclass(frozen=True, slots=True)
@@ -503,6 +577,10 @@ class PendingInputResult:
     action: Callable[[], IncomingResponse] | None = None  # Долгое действие после атомарного принятия ввода.
     # Возвращает ответ исполнителя; переданный предикат сообщает об отмене.
     cancellable_action: CancellableAction | None = field(default=None, repr=False)
+
+    # Явные переходы владельца, при которых принятая работа продолжается в фоне.
+    background_exits: tuple[str, ...] = ()
+    background_menu_callbacks: bool = False  # При работе меню использует адресные нажатия вместо текста.
 
     def __post_init__(self) -> None:
         """Запрещает внешнее действие до окончательного принятия значения."""

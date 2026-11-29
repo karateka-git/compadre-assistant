@@ -118,7 +118,7 @@ class AdminChannelsTest(unittest.TestCase):
     ) -> str:
         """Выбирает кнопку из серверного сообщения VK."""
         _handle_update({"type": "message_event", "object": {
-            "peer_id": 202, "user_id": 202, "event_id": "cost-button", "payload": payload,
+            "peer_id": 202, "user_id": 202, "event_id": f"cost-button-{len(client.acks)}", "payload": payload,
             "conversation_message_id": 1,
         }}, incoming_message_processor=processor, client=client, logger=self.logger, menu_update_handler=publish)
         return client.messages[-1][1]

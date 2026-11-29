@@ -11,7 +11,7 @@ from uuid import uuid4
 from compadre_assistant.core.presentation.incoming.events import ReplyAddress
 
 if TYPE_CHECKING:
-    from compadre_assistant.core.presentation.incoming.ports import ReplyAction
+    from compadre_assistant.core.presentation.incoming.ports import IncomingResponse, ReplyAction
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,9 +30,11 @@ class PendingInput:
     retry_command: str | None = None  # Команда владельца для нового ввода после истечения срока.
     accepts_images: bool = False  # Ожидание может принять событие с изображениями.
     cancel_only_menu: bool = False  # Ожидание заменяет обычное меню раздела.
-    cancel_return_command: str | None = None  # Ручной переход после явной отмены ввода.
+    cancel_return_action: ReplyAction | None = None  # Переход после явной отмены ввода.
     external_user_id: str | None = None  # Автор ожидания, даже если профиля ещё нет.
     menu_actions: tuple[ReplyAction, ...] = ()  # Альтернативы вводу на этом шаге.
+    cancel_response: IncomingResponse | None = None  # Готовый ответ владельца после отмены.
+    cancel_mode_revision: int | None = None  # Ревизия режима, к которой относится готовый ответ.
 
 
 class PendingInputStore:
@@ -64,8 +66,9 @@ class PendingInputStore:
         self, chat_key: ReplyAddress, owner_id: str, input_kind: str, *,
         app_user_id: int | None = None, required_mode: str | None = None,
         value_label: str = "значение", retry_command: str | None = None, accepts_images: bool = False,
-        cancel_only_menu: bool = False, cancel_return_command: str | None = None,
+        cancel_only_menu: bool = False, cancel_return_action: ReplyAction | None = None,
         external_user_id: str | None = None, menu_actions: tuple[ReplyAction, ...] = (),
+        cancel_response: IncomingResponse | None = None, cancel_mode_revision: int | None = None,
     ) -> PendingInput:
         """Заменяет ожидание новым ID и сроком ровно десять минут.
 
@@ -79,9 +82,11 @@ class PendingInputStore:
             retry_command: Точная команда владельца для повторного начала ввода.
             accepts_images: Можно ли передать событие с изображениями владельцу.
             cancel_only_menu: Заменить ли меню раздела действиями ожидания, отменой и справкой.
-            cancel_return_command: Точная команда возврата после отмены ввода.
+            cancel_return_action: Действие возврата с точной командой и способом показа.
             external_user_id: Автор ожидания, если продолжение должен прислать именно он.
             menu_actions: Действия владельца в меню на время этого ожидания.
+            cancel_response: Готовый ответ без повторного исполнения команды владельца.
+            cancel_mode_revision: Ревизия режима, в которой допустим готовый ответ.
 
         Returns:
             Новая неизменяемая запись.
@@ -98,8 +103,8 @@ class PendingInputStore:
                     raise ValueError("Ожидается ввод от другого автора чата")
                 pending = PendingInput(chat_key, owner_id, input_kind, uuid4().hex,
                                        now, now + timedelta(minutes=10), app_user_id, value_label, required_mode,
-                                       retry_command, accepts_images, cancel_only_menu, cancel_return_command,
-                                       external_user_id, menu_actions)
+                                       retry_command, accepts_images, cancel_only_menu, cancel_return_action,
+                                       external_user_id, menu_actions, cancel_response, cancel_mode_revision)
                 self._entries[chat_key] = pending
             return pending
 

@@ -1,6 +1,7 @@
 """Один владелец экрана проходит настоящие входы и обе проекции каналов."""
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -49,7 +50,7 @@ from compadre_assistant.core.presentation.message_content import text_content
 from compadre_assistant.presentation.telegram.bot import (
     _create_telegram_menu_update_handler, _register_handlers, _send_telegram_notification,
 )
-from compadre_assistant.presentation.vk.bot import _create_vk_menu_update_handler, _handle_update, _send_vk_notification
+from compadre_assistant.presentation.vk.bot import VkBotError, _create_vk_menu_update_handler, _handle_update, _send_vk_notification
 from tests.test_incoming_boundary import FakeCapability
 from tests.test_telegram_bot import FakeAiogram
 from tests.test_vk_screen_actions import ProjectionClient
@@ -154,9 +155,18 @@ class ObservedVkClient(ProjectionClient):
         super().__init__()
         self.texts = {}
         self.peer_ids = {}
+        self.notices = []
+        self.operations = []
+
+    def answer_message_event(self, *, event_id, user_id, peer_id, notice=None):
+        """Запоминает единственный ответ канала и текст подсказки."""
+        super().answer_message_event(event_id=event_id, user_id=user_id, peer_id=peer_id)
+        self.notices.append(notice)
+        self.operations.append("ack")
 
     def send_message(self, **kwargs):
         """Запоминает текст подтверждённой публикации."""
+        self.operations.append("send")
         message_id = super().send_message(**kwargs)
         self.texts[message_id] = kwargs["text"]
         self.peer_ids[message_id] = kwargs["peer_id"]
@@ -164,6 +174,7 @@ class ObservedVkClient(ProjectionClient):
 
     def edit_message(self, **kwargs):
         """Запоминает текст подтверждённого редактирования."""
+        self.operations.append("edit")
         super().edit_message(**kwargs)
         self.texts[kwargs["conversation_message_id"]] = kwargs["text"]
         self.peer_ids[kwargs["conversation_message_id"]] = kwargs["peer_id"]
@@ -195,26 +206,34 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
             telegram_processor, self.processor = processors
         self.logger = logging.getLogger("test.screen-actions.channels")
         self.ids = count(42)
+        self.clicks = count(1)
         self.telegram = []
+        self.telegram_operations = []
         self.telegram_cleared = []
         self.menus = []
 
         async def send(**kwargs):
+            self.telegram_operations.append("send")
             message_id = next(self.ids)
             self.telegram.append((message_id, kwargs))
             return SimpleNamespace(message_id=message_id)
 
         async def edit(**kwargs):
+            self.telegram_operations.append("edit")
             self.telegram.append((kwargs["message_id"], kwargs))
             return SimpleNamespace(message_id=kwargs["message_id"])
 
         async def clear(**kwargs):
             self.telegram_cleared.append(kwargs["message_id"])
 
+        async def acknowledge(**_kwargs):
+            self.telegram_operations.append("ack")
+
         self.bot = SimpleNamespace(send_message=AsyncMock(side_effect=send),
                                    edit_message_text=AsyncMock(side_effect=edit),
                                    set_my_commands=AsyncMock(return_value=True),
                                    edit_message_reply_markup=AsyncMock(side_effect=clear))
+        self.telegram_acknowledge = acknowledge
         publish = _create_telegram_menu_update_handler(self.bot, loop=asyncio.get_running_loop(),
                                                        aiogram=aiogram, logger=self.logger)
 
@@ -249,22 +268,26 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
             }}}, incoming_message_processor=self.processor, client=self.vk, logger=self.logger,
                 menu_update_handler=self.vk_menu)
 
-    async def press(self, channel, token, message_id, *, chat="1001", author=None):
+    async def press(self, channel, token, message_id, *, chat="1001", author=None, event_id=None):
         """Передаёт callback с независимыми адресом и ID исходного сообщения."""
         author = author or chat
+        event_id = event_id or str(next(self.clicks))
         if channel == "telegram":
             callback = SimpleNamespace(
-                id="click", data=token, from_user=SimpleNamespace(id=int(author)),
+                id=event_id, data=token, from_user=SimpleNamespace(id=int(author)),
                 message=SimpleNamespace(chat=SimpleNamespace(id=int(chat)), message_id=message_id),
-                bot=self.bot, answer=AsyncMock(),
+                bot=self.bot, answer=AsyncMock(side_effect=self.telegram_acknowledge),
             )
             await self.router.callback_handler(callback)
+            return [call.kwargs.get("text") for call in callback.answer.await_args_list]
         else:
+            before = len(self.vk.notices)
             _handle_update({"type": "message_event", "object": {
-                "peer_id": int(chat), "user_id": int(author), "event_id": "click",
+                "peer_id": int(chat), "user_id": int(author), "event_id": event_id,
                 "conversation_message_id": message_id, "payload": {"token": token},
             }}, incoming_message_processor=self.processor, client=self.vk, logger=self.logger,
                 menu_update_handler=self.vk_menu)
+            return self.vk.notices[before:]
 
     def last(self, channel):
         """Возвращает последний текст, inline-кнопки и ID для сравнения каналов."""
@@ -366,15 +389,24 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("Europe/Moscow", report_text())
                 self.assertNotIn("Сегодня —", report_text())
                 self.assertEqual(reader.read_period.call_count, 1)
+                monthly_report = report_text()
+                await choose("Часовой пояс")
+                reader.reset_mock()
+                await choose("Отмена")
+                self.assertEqual(latest_text(), monthly_report)
+                reader.read_period.assert_not_called()
+                reader.read_request_count.assert_not_called()
                 await self.press(channel, *self.inline_action(channel, "Сводка"))
                 self.assertIn("Сегодня —", report_text())
                 self.assertIn("Europe/Moscow", report_text())
+                summary_report = report_text()
                 await choose("Часовой пояс")
+                reader.reset_mock()
                 await choose("Отмена")
                 self.assertIsNone(self.processor._pending_inputs.get(address))
-                await choose("Вернуться" if channel == "telegram" else "Показать расходы ИИ")
-                self.assertIn("Europe/Moscow", report_text())
-                self.assertIn("Сегодня —", report_text())
+                self.assertEqual(latest_text(), summary_report)
+                reader.read_period.assert_not_called()
+                reader.read_request_count.assert_not_called()
                 await choose("Часовой пояс")
                 pending = self.processor._pending_inputs.get(address)
                 now = pending.expires_at + timedelta(seconds=1)
@@ -392,6 +424,13 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("Сегодня —", report_text())
                 await choose("Часовой пояс")
                 reader.reset_mock()
+                allowed.clear()
+                await self.send(channel, "/cancel")
+                self.assertNotIn("Timeweb", latest_text())
+                reader.read_period.assert_not_called()
+                allowed.add(owner.id)
+                await self.send(channel, "/admin")
+                await choose("Часовой пояс")
                 allowed.clear()
                 await self.send(channel, "Europe/Moscow")
                 self.assertIsNone(self.processor._pending_inputs.get(address))
@@ -411,24 +450,49 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 reader.read_period.assert_not_called()
 
     async def test_admin_report_failure_and_unconfigured_source_keep_navigation(self):
-        """Недоступная статистика оставляет повтор, пояс, помощь и выход без команд в тексте."""
+        """Отмена из меню и после ошибки источника даёт один ответ с меню без запроса статистики."""
         for channel in ("telegram", "vk"):
             for configured in (True, False):
                 with self.subTest(channel=channel, configured=configured):
                     reader = Mock()
                     reader.read_period.side_effect = CostSourceError("private-detail")
-                    report = GetGatewayCostReport(reader if configured else None, currency="RUB" if configured else None,
-                                                  clock=lambda: datetime(2026, 1, 2, 18, tzinfo=UTC))
+                    report = Mock(wraps=GetGatewayCostReport(
+                        reader if configured else None, currency="RUB" if configured else None,
+                        clock=lambda: datetime(2026, 1, 2, 20, tzinfo=UTC),
+                    ))
                     self.open_channels({}, capabilities=(AdminCapability(report),), profile_access={"admin": lambda _: True})
                     await self.send(channel, "/admin")
+
+                    async def check_cancel():
+                        """Проверяет фактические отправки и кнопки, принятые адаптером."""
+                        await self.choose_section(channel, "Часовой пояс", "1001")
+                        self.assertIn("Europe/Moscow", self.last(channel)[0])
+                        report.execute.reset_mock()
+                        if channel == "telegram":
+                            before = len(self.telegram)
+                        else:
+                            before = len(self.vk.events)
+                        await self.choose_section(channel, "Отмена", "1001")
+                        if channel == "telegram":
+                            sent = [kwargs["text"] for _, kwargs in self.telegram[before:]]
+                            labels = {label for label, _ in self.last(channel)[1]}
+                        else:
+                            sent = [self.vk.texts[message_id] for kind, message_id, _ in self.vk.events[before:]
+                                    if kind == "send"]
+                            labels = set(self.bottom("1001"))
+                            self.assertEqual(self.last(channel)[1], [])
+                        self.assertEqual(sent, ["Ввод отменён."])
+                        self.assertEqual(labels, {"Показать расходы ИИ", "Часовой пояс", "Помощь", "Выйти из режима"})
+                        self.assertIsNone(self.processor._pending_inputs.get(ReplyAddress(channel, "1001")))
+                        report.execute.assert_not_called()
+
+                    await check_cancel()
                     await self.choose_section(channel, "Показать расходы ИИ", "1001")
-                    self.assertIn("временно недоступна" if configured else "не настроена", self.last(channel)[0])
+                    status = "временно недоступна" if configured else "не настроена"
+                    self.assertIn(status, self.last(channel)[0])
                     self.assertNotIn("/llm_", self.last(channel)[0])
                     self.assertNotIn("private-detail", self.last(channel)[0])
-                    await self.choose_section(channel, "Часовой пояс", "1001")
-                    self.assertIn("Europe/Moscow", self.last(channel)[0])
-                    await self.choose_section(channel, "Отмена", "1001")
-                    await self.choose_section(channel, "Вернуться" if channel == "telegram" else "Показать расходы ИИ", "1001")
+                    await check_cancel()
                     await self.choose_section(channel, "Помощь", "1001")
                     self.assertIn("/llm_costs", self.last(channel)[0])
 
@@ -1286,7 +1350,14 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 size = self.owner.pages[-1][2]
                 self.assertEqual(size, 6 if channel == "telegram" else 4)
                 self.assertEqual(len(actions), size + (3 if channel == "telegram" else 2))
-                await self.press(channel, dict(actions)["Дальше"], message_id)
+                next_token = dict(actions)["Дальше"]
+                self.assertEqual(await self.press(channel, next_token, message_id, event_id="next"), [None])
+                history = len(self.telegram) if channel == "telegram" else len(self.vk.events)
+                self.assertEqual(await self.press(channel, next_token, message_id, event_id="next"), [])
+                self.assertEqual(await self.press(channel, next_token, message_id, event_id="next-again"),
+                                 ["Действие уже выбрано"])
+                self.assertEqual(await self.press(channel, next_token, message_id, event_id="next-again"), [])
+                self.assertEqual(len(self.telegram) if channel == "telegram" else len(self.vk.events), history)
                 text, actions, message_id = self.last(channel)
                 first_label, first_token = actions[0]
                 self.assertEqual(first_label, f"{size + 1}. Объект {size + 1}")
@@ -1296,12 +1367,17 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("/objects", self.last(channel)[0])
                 self.assertEqual(self.owner.pages, pages_before_help)
                 before = len(self.owner.selected)
-                await self.press(channel, first_token, message_id, chat="1002")
+                self.assertEqual(await self.press(channel, first_token, message_id, chat="1002"), [None])
                 self.assertEqual(len(self.owner.selected), before)
                 await self.press(channel, first_token, message_id)
                 self.assertEqual(self.owner.selected[-1][1], f"id-{size + 1}")
-                await self.press(channel, first_token, message_id)
+                chosen = self.last(channel)
+                history = len(self.telegram) if channel == "telegram" else len(self.vk.events)
+                self.assertEqual(await self.press(channel, actions[1][1], message_id), ["Действие уже выбрано"])
                 self.assertEqual(len(self.owner.selected), before + 1)
+                self.assertEqual(self.last(channel), chosen)
+                self.assertEqual(len(self.telegram) if channel == "telegram" else len(self.vk.events), history)
+                self.assertEqual(await self.press(channel, first_token, message_id, chat="1002"), [None])
                 self.assertIn("больше недоступна", self.last(channel)[0])
 
     async def test_manual_number_without_buttons_uses_delivered_snapshot_and_rejects_shift(self):
@@ -1325,6 +1401,34 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(self.owner.selected), count_before)
                 self.assertIn("Список изменился", self.last(channel)[0])
 
+    async def test_plain_inline_card_rejects_a_second_choice_without_a_message(self):
+        """У обычной карточки обе кнопки делят один допуск к выбору."""
+        class PlainCardCapability(NeutralScreenCapability):
+            def handle(self, context, event):
+                """Возвращает две обычные кнопки без управляемого представления."""
+                if event.text == "/note":
+                    return CapabilityResult(IncomingResponse(
+                        text_content("Выбери объект."),
+                        suggested_actions=(ReplyAction("Первый", "/pick id-1"), ReplyAction("Второй", "/pick id-2")),
+                    ))
+                return super().handle(context, event)
+
+        for channel in ("telegram", "vk"):
+            with self.subTest(channel=channel):
+                owner = PlainCardCapability()
+                self.open_channels({}, capabilities=(owner,))
+                await self.send(channel, "/screens")
+                await self.send(channel, "/note")
+                first, message_id = self.inline_action(channel, "Первый")
+                second, _ = self.inline_action(channel, "Второй")
+                self.assertEqual(await self.press(channel, first, message_id), [None])
+                history = len(self.telegram) if channel == "telegram" else len(self.vk.events)
+                self.assertEqual(await self.press(channel, second, message_id), ["Действие уже выбрано"])
+                self.assertEqual(len(self.telegram) if channel == "telegram" else len(self.vk.events), history)
+                self.assertEqual(await self.press(channel, second, message_id + 1), [None])
+                self.assertIn("больше недоступна", self.last(channel)[0])
+                self.assertEqual(owner.selected, [(ReplyAddress(channel, "1001"), "id-1")])
+
     async def test_leaving_and_reentering_mode_invalidates_old_choice_in_both_channels(self):
         """Даже тот же режим после повторного входа имеет новую ревизию."""
         for channel in ("telegram", "vk"):
@@ -1336,9 +1440,322 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 await self.send(channel, "/exit")
                 await self.send(channel, "/screens")
                 before = len(self.owner.selected)
-                await self.press(channel, token, message_id)
+                history = self.last(channel)
+                self.assertEqual(await self.press(channel, token, message_id), ["Это меню уже устарело"])
                 self.assertEqual(len(self.owner.selected), before)
-                self.assertIn("больше недоступна", self.last(channel)[0])
+                self.assertEqual(self.last(channel), history)
+
+    async def test_callback_acknowledges_before_any_part_of_reply(self):
+        """Подтверждение предшествует всем частям ответа и сбою доставки."""
+        class LongReplyCapability(NeutralScreenCapability):
+            def enter(self, context, event, arguments):
+                """Показывает кнопку отправки большого ответа."""
+                return CapabilityResult(IncomingResponse(
+                    text_content("Готово к отправке"), suggested_actions=(ReplyAction("Получить", "/note"),),
+                ))
+
+            def handle(self, context, event):
+                """Возвращает текст длиннее лимитов обоих каналов."""
+                return CapabilityResult(IncomingResponse(text_content("я" * 9000)))
+
+        for channel in ("telegram", "vk"):
+            with self.subTest(channel=channel):
+                self.open_channels({}, capabilities=(LongReplyCapability(),))
+                await self.send(channel, "/screens")
+                action = self.inline_action(channel, "Получить")
+                operations = self.telegram_operations if channel == "telegram" else self.vk.operations
+                operations.clear()
+                self.assertEqual(await self.press(channel, *action), [None])
+                self.assertEqual(operations, ["ack", "send", "send", "send"])
+
+                # Если выбор завершился ошибкой до ответа, индикатор всё равно снимается.
+                await self.send(channel, "/screens")
+                action = self.inline_action(channel, "Получить")
+                operations.clear()
+                with patch.object(self.processor, "select_action", side_effect=RuntimeError("fake select failure")):
+                    with self.assertRaisesRegex(RuntimeError, "fake select failure"):
+                        await self.press(channel, *action, event_id="failed-select")
+                    self.assertEqual(await self.press(channel, *action, event_id="failed-select"), [])
+                self.assertEqual(operations, ["ack"])
+
+                async def fail_send(**_kwargs):
+                    operations.append("send")
+                    raise RuntimeError("fake send failure")
+
+                if channel == "telegram":
+                    self.bot.send_message.side_effect = fail_send
+                else:
+                    self.vk.fail_send = True
+                operations.clear()
+                with self.assertLogs(self.logger, level="ERROR"):
+                    self.assertEqual(await self.press(channel, *action, event_id="failed-send"), [None])
+                self.assertEqual(await self.press(channel, *action, event_id="failed-send"), [])
+                self.assertEqual(operations, ["ack", "send"])
+
+    async def test_callback_edit_stays_selected_when_acknowledgement_fails(self):
+        """Ошибка API подтверждения не повторяет доставленную редакцию или команду."""
+        for channel in ("telegram", "vk"):
+            with self.subTest(channel=channel):
+                self.open_channels({})
+                await self.send(channel, "/screens")
+                await self.send(channel, "/objects")
+                action = self.inline_action(channel, "Дальше")
+                operations = self.telegram_operations if channel == "telegram" else self.vk.operations
+                operations.clear()
+                pages_before = len(self.owner.pages)
+
+                async def reject_telegram_ack(**_kwargs):
+                    operations.append("ack")
+                    raise RuntimeError("fake Telegram ack failure")
+
+                def reject_vk_ack(**_kwargs):
+                    operations.append("ack")
+                    raise VkBotError("fake VK ack failure")
+
+                instance, method, reject = ((self, "telegram_acknowledge", reject_telegram_ack)
+                                            if channel == "telegram"
+                                            else (self.vk, "answer_message_event", reject_vk_ack))
+                with patch.object(instance, method, reject), self.assertLogs(self.logger, level="WARNING"):
+                    await self.press(channel, *action, event_id="failed-ack")
+                self.assertEqual(operations, ["ack", "edit"])
+                self.assertEqual(await self.press(channel, *action, event_id="failed-ack"), [])
+                self.assertEqual(operations, ["ack", "edit"])
+                self.assertEqual(await self.press(channel, *action), ["Действие уже выбрано"])
+                self.assertEqual(operations, ["ack", "edit", "ack"])
+                self.assertEqual(len(self.owner.pages), pages_before + 1)
+
+    async def test_callback_acknowledges_then_delivers_receipt_before_background_work(self):
+        """После подтверждения и квитанции задача запускается и доступна для отмены."""
+        class SlowCapability(NeutralScreenCapability):
+            def enter(self, context, event, arguments):
+                """Выводит действие, которое владелец выполняет в фоне."""
+                return CapabilityResult(IncomingResponse(
+                    text_content("Готово к запуску"), suggested_actions=(ReplyAction("Запустить", "/note"),),
+                ))
+
+            def handle(self, context, event):
+                """Возвращает квитанцию и резервирует проверяемую фоновую работу."""
+                return CapabilityResult(IncomingResponse(text_content("Обработка началась.")), cancellable_action=work)
+
+        for channel in ("telegram", "vk"):
+            with self.subTest(channel=channel):
+                self.open_channels({}, capabilities=(SlowCapability(),))
+                started, release, finished = Event(), Event(), Event()
+                operations = self.telegram_operations if channel == "telegram" else self.vk.operations
+                cancelled = []
+
+                def work(is_cancelled):
+                    operations.append("work")
+                    started.set()
+                    release.wait(5)
+                    cancelled.append(is_cancelled())
+                    finished.set()
+                    return IncomingResponse(text_content("Фоновый результат."))
+
+                try:
+                    await self.send(channel, "/screens")
+                    action = self.inline_action(channel, "Запустить")
+                    operations.clear()
+                    self.assertEqual(await self.press(channel, *action), [None])
+                    self.assertTrue(await asyncio.to_thread(started.wait, 5))
+                    self.assertEqual(operations, ["ack", "send", "work"])
+                    self.assertIn("Обработка началась.", self.last(channel)[0])
+                    await self.choose_section(channel, "Отмена", "1001")
+                    self.assertIn("Обработка отменена", self.last(channel)[0])
+                finally:
+                    release.set()
+                self.assertTrue(await asyncio.to_thread(finished.wait, 5))
+                self.assertEqual(cancelled, [True])
+
+    async def test_same_chat_early_callback_replies_wait_for_one_acknowledgement(self):
+        """Две синхронные доставки ждут одного ACK, доставка другому чату независима."""
+        class EarlyReplyCapability(NeutralScreenCapability):
+            def enter(self, context, event, arguments):
+                """Показывает кнопку запуска прямой доставки через порт."""
+                return CapabilityResult(IncomingResponse(
+                    text_content("Готово"), suggested_actions=(ReplyAction("Запустить", "/note"),),
+                ))
+
+            def handle(self, context, event):
+                """Доставляет самостоятельный ответ и две квитанции исходному чату."""
+                context.delivery.send(ReplyAddress(event.channel, "1002"), IncomingResponse(text_content("Другой чат")))
+
+                def receipt(number):
+                    submitted[number].set()
+                    context.delivery.send(event.reply_address, IncomingResponse(text_content(f"Квитанция {number}")))
+
+                with ThreadPoolExecutor(2) as executor:
+                    deliveries = [executor.submit(receipt, number) for number in range(2)]
+                    for delivery in deliveries:
+                        delivery.result()
+                operations.append("work")
+                return CapabilityResult(IncomingResponse(text_content("Результат")))
+
+        for channel in ("telegram", "vk"):
+            with self.subTest(channel=channel):
+                self.open_channels({}, capabilities=(EarlyReplyCapability(),))
+                await self.send(channel, "/screens")
+                action = self.inline_action(channel, "Запустить")
+                operations = self.telegram_operations if channel == "telegram" else self.vk.operations
+                operations.clear()
+                started, release, *submitted = (Event() for _ in range(4))
+
+                async def telegram_ack(**_kwargs):
+                    started.set()
+                    await asyncio.to_thread(release.wait, 5)
+                    operations.append("ack")
+
+                vk_ack = self.vk.answer_message_event
+
+                def delayed_vk_ack(**kwargs):
+                    started.set()
+                    release.wait(5)
+                    vk_ack(**kwargs)
+
+                if channel == "telegram":
+                    self.telegram_acknowledge = telegram_ack
+                    press = asyncio.create_task(self.press(channel, *action))
+                else:
+                    self.vk.answer_message_event = delayed_vk_ack
+                    press = asyncio.create_task(asyncio.to_thread(
+                        lambda: asyncio.run(self.press(channel, *action)),
+                    ))
+                try:
+                    for signal in (started, *submitted):
+                        self.assertTrue(await asyncio.to_thread(signal.wait, 5))
+                    self.assertEqual(operations, ["send"])
+                    if channel == "telegram":
+                        self.assertIn("Другой чат", self.telegram[-1][1]["text"])
+                    else:
+                        self.assertIn("Другой чат", self.last(channel)[0])
+                finally:
+                    release.set()
+                    self.assertEqual(await asyncio.wait_for(press, 5), [None])
+                self.assertEqual(operations, ["send", "ack", "send", "send", "work", "send"])
+                self.assertIn("Результат", self.last(channel)[0])
+
+    async def test_expense_category_pages_show_full_names_in_both_channels(self):
+        """Список повторяет порядок кнопок при перелистывании и возврате к выбору."""
+        from html import unescape
+
+        from compadre_assistant.capabilities.family.data.sqlite_expenses import SQLiteExpenseRepository
+        from compadre_assistant.capabilities.family.domain.expenses import ExpenseAccess
+
+        self.open_channels({}, capabilities=(create_family_capability(self.path, lambda ids: {
+            identifier: f"Участник {identifier}" for identifier in ids
+        }),))
+        prefix = "Длинное <составное> название категории с общим началом"
+        first_name, second_name = f"{prefix} один", f"{prefix} два"
+        for channel in ("telegram", "vk"):
+            with self.subTest(channel=channel):
+                def visible_actions():
+                    """Читает токены из кнопок сообщения Telegram или нижнего меню VK."""
+                    _, actions, message_id = self.last(channel)
+                    if channel == "telegram":
+                        return dict(actions), message_id
+                    return {label: payload["token"] for label, button in self.bottom("1001").items()
+                            if "token" in (payload := json.loads(button["payload"]))}, None
+
+                async def choose(label):
+                    """Нажимает кнопку через фактический callback адаптера."""
+                    actions, message_id = visible_actions()
+                    self.assertEqual(await self.press(channel, actions[label], message_id), [None])
+
+                await self.send(channel, "/family")
+                await self.send(channel, "/family_create")
+                await self.send(channel, "Дом")
+                with connect_database(self.path) as connection:
+                    user = create_user_identity_service(connection).resolve_without_touch(
+                        IncomingIdentity(channel, "1001", "1001"),
+                    )
+                    member = connection.execute(
+                        "SELECT * FROM family_members WHERE app_user_id=?", (user.id,),
+                    ).fetchone()
+                    access = ExpenseAccess(member["family_id"], user.id, datetime.fromisoformat(member["joined_at"]))
+                    repository = SQLiteExpenseRepository(connection)
+                    for name in ("Книги", first_name, second_name, "Назад"):
+                        repository.create_category(access, name)
+                    hidden = repository.create_category(access, "Скрытая категория")
+                    repository.set_category_hidden(access, hidden, True)
+                    names = [item.label for item in repository.categories(access)]
+
+                def check_page(page):
+                    """Сверяет полный текст после заголовка, счётчика и пустой строки."""
+                    text, _, _ = self.last(channel)
+                    start = (page - 1) * 4
+                    categories = names[start:start + 4]
+                    expected = [f"{index}. {name}" for index, name in enumerate(categories, start + 1)]
+                    self.assertEqual(unescape(text).splitlines()[2:],
+                                     ["Выбери категорию.", f"Страница {page} из 4", "", *expected])
+                    actions, _ = visible_actions()
+                    labels = list(actions)[:len(categories)]
+                    if page < 4:
+                        self.assertEqual(labels, categories)
+                    else:
+                        self.assertEqual(labels, [f"13. {first_name}"[:40], f"14. {second_name}"[:40],
+                                                  "15. Назад"])
+                    return text
+
+                await choose("Расходы")
+                await choose("Добавить расход")
+                await choose("Ввести пошагово")
+                await self.send(channel, "Молоко")
+                await self.send(channel, "50")
+                previous, following = ("Ранее", "Далее") if channel == "vk" else ("← Ранее", "Далее →")
+                check_page(1)
+                self.assertNotIn(previous, visible_actions()[0])
+                for page in (2, 3, 4):
+                    await choose(following)
+                    last_text = check_page(page)
+                self.assertNotIn(following, visible_actions()[0])
+                await choose(previous)
+                check_page(3)
+                await choose(following)
+                self.assertEqual(check_page(4), last_text)
+                await choose("Создать категорию")
+                await choose("Отмена")
+                await choose("Вернуться")
+                self.assertEqual(check_page(4), last_text)
+                await choose(f"14. {second_name}"[:40])
+                self.assertIn(second_name, unescape(self.last(channel)[0]))
+
+    async def test_telegram_stepwise_expense_waits_for_ack_after_commit(self):
+        """Telegram показывает результат и семейные действия после ответа на ACK."""
+        channel = "telegram"
+        self.open_channels({}, capabilities=(create_family_capability(self.path, lambda ids: {}),))
+        for value in ("/family", "/family_create", "Дом"):
+            await self.send(channel, value)
+        for label in ("Расходы", "Добавить расход", "Ввести пошагово"):
+            await self.press(channel, *self.inline_action(channel, label))
+        await self.send(channel, "Такси")
+        await self.send(channel, "160")
+        await self.press(channel, *self.inline_action(channel, "Транспорт"))
+        save = self.inline_action(channel, "Сохранить")
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def delayed_ack(**_kwargs):
+            entered.set()
+            await release.wait()
+            self.telegram_operations.append("ack")
+
+        self.telegram_acknowledge = delayed_ack
+        self.telegram_operations.clear()
+        pressing = asyncio.create_task(self.press(channel, *save, event_id="family-expense"))
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            with connect_database(self.path) as db:
+                self.assertEqual([row[0] for row in db.execute("SELECT amount FROM family_expense_items")], [16000])
+            self.assertEqual(self.telegram_operations, [])
+        finally:
+            release.set()
+            self.assertEqual(await asyncio.wait_for(pressing, 5), [None])
+        self.assertEqual(self.telegram_operations, ["ack", "send"])
+        text, actions, _ = self.last(channel)
+        self.assertIn("Расход сохранён.", text)
+        self.assertIn("Покупки", dict(actions))
+        self.assertEqual(await self.press(channel, *save, event_id="family-expense"), [])
+        with connect_database(self.path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM family_expenses").fetchone()[0], 1)
 
 
 if __name__ == "__main__":

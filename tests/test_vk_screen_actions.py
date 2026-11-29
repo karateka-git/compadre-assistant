@@ -129,7 +129,7 @@ class ProjectionClient(FakeVkClient):
         """Возвращает cmid сообщения в том же журнале доставки."""
         return self.send_message(**kwargs)
 
-    def edit_message(self, *, peer_id, conversation_message_id, text, keyboard):
+    def edit_message(self, *, peer_id, conversation_message_id, text, keyboard, attachment=None):
         """Фиксирует обновление существующего сообщения."""
         self.events.append(("edit", conversation_message_id, json.loads(keyboard) if keyboard else None))
 
@@ -155,6 +155,7 @@ class VkScreenDeliveryTest(unittest.TestCase):
         self.event = IncomingEvent("vk", "1001", "request", "/selected", "1001")
         self.processor(self.event)
         self.client = ProjectionClient()
+        self.clicks = count(1)
         self.logger = logging.getLogger("test.vk.screen-actions")
         self.menu = _create_vk_menu_update_handler(self.client, logger=self.logger)
 
@@ -168,7 +169,7 @@ class VkScreenDeliveryTest(unittest.TestCase):
     def press(self, token, cmid=42):
         """Передаёт адресный callback с подтверждённым cmid."""
         _handle_update({"type": "message_event", "object": {
-            "peer_id": 1001, "user_id": 1001, "event_id": "click", "conversation_message_id": cmid,
+            "peer_id": 1001, "user_id": 1001, "event_id": str(next(self.clicks)), "conversation_message_id": cmid,
             "payload": {"token": token},
         }}, incoming_message_processor=self.processor, client=self.client, logger=self.logger,
             menu_update_handler=self.menu)

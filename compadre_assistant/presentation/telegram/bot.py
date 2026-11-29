@@ -369,11 +369,26 @@ def _register_handlers(
 
     @router.callback_query()
     async def handle_action(callback: Any) -> None:
-        """Подтверждает нажатие и передаёт непрозрачный token общему маршруту."""
-        try:
-            await callback.answer()
-        except Exception:
-            logger.exception("Telegram callback acknowledgement failed")
+        """Выполняет выбор и подтверждает нажатие до отправки ответа."""
+        callback_answer = getattr(callback, "answer", None)
+        acknowledgement: asyncio.Task[None] | None = None
+        selection_acknowledged = threading.Event()
+
+        async def answer(notice: str | None) -> None:
+            try:
+                if callback_answer is not None:
+                    if notice is None:
+                        await callback_answer()
+                    else:
+                        await callback_answer(text=notice)
+            except (Exception, _FatalPollingError):
+                logger.exception("Telegram callback acknowledgement failed")
+
+        async def acknowledge(notice: str | None = None) -> None:
+            nonlocal acknowledgement
+            if acknowledgement is None:
+                acknowledgement = asyncio.create_task(answer(notice))
+            await asyncio.shield(acknowledgement)
 
         source = getattr(callback, "message", None)
         chat = getattr(source, "chat", None)
@@ -383,6 +398,7 @@ def _register_handlers(
         if (chat is None or getattr(chat, "id", None) is None
                 or author is None or getattr(author, "id", None) is None
                 or callback_id is None or not str(callback_id)):
+            await acknowledge()
             logger.warning("Telegram callback missing chat, author or callback ID")
             return
 
@@ -399,12 +415,45 @@ def _register_handlers(
             action_layout=TELEGRAM_ACTION_LAYOUT if TELEGRAM_INLINE_ACTIONS_ENABLED else ActionLayoutLimits(),
         )
         target = _TelegramReplyTarget(callback.bot, event.chat_id)
-        completion_handler = _create_telegram_completion_handler(
-            callback, loop=asyncio.get_running_loop(), logger=logger,
-        )
+        loop = asyncio.get_running_loop()
+        notify = _create_telegram_completion_handler(target, loop=loop, logger=logger)
+
+        def completion_handler(reply: BackgroundReply) -> None:
+            if reply.address != event.reply_address or selection_acknowledged.is_set():
+                notify(reply)
+                return
+
+            async def send_early_reply() -> None:
+                await acknowledge()
+                await safe_send_telegram_reply(target, reply.response, logger=logger)
+
+            # Синхронная квитанция из ReplyDeliveryPort предшествует вызвавшей её работе.
+            try:
+                asyncio.run_coroutine_threadsafe(send_early_reply(), loop).result()
+            except (Exception, _FatalPollingError):
+                logger.exception("Telegram early callback reply delivery failed")
         token = callback.data if isinstance(getattr(callback, "data", None), str) else ""
-        select_action = incoming_message_processor.select_action
-        result = await _process_telegram_update(select_action, (event, token, completion_handler), menu_update_handler)
+        select_action = getattr(incoming_message_processor, "select_callback", None)
+        if not callable(select_action):
+            select_action = incoming_message_processor.select_action
+        try:
+            result = await _process_telegram_update(select_action, (event, token, completion_handler), menu_update_handler)
+        except Exception:
+            await acknowledge()
+            selection_acknowledged.set()
+            raise
+        if result.callback_outcome is not None:
+            if (notice := result.callback_outcome.notice) is not None:
+                await acknowledge(notice)
+                selection_acknowledged.set()
+            return
+        try:
+            await acknowledge()
+        except asyncio.CancelledError:
+            # Квитанция ещё не отправлялась, поэтому зарезервированная работа не начнётся.
+            await _notify_telegram_delivery(result, False)
+            raise
+        selection_acknowledged.set()
         if result.error is not None:
             logger.error("Telegram callback processing failed: %s", result.error)
         managed_target = result.view_delivery.target_message_id if result.view_delivery is not None else None
@@ -870,7 +919,8 @@ async def _send_telegram_view(
                     sleeper=sleeper, include_bound_actions=False,
                 )
         finally:
-            for message_id in finish(confirmed_id):
+            retired = finish(confirmed_id)
+            for message_id in retired:
                 await _clear_telegram_inline_keyboard(message, message_id, logger)
 
     if delivery.unavailable is not None and target is not None:

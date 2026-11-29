@@ -1,6 +1,6 @@
 """Открывает режим администрирования и выдаёт отчёт о расходах."""
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from decimal import Decimal, ROUND_HALF_UP, localcontext
 
 from compadre_assistant.capabilities.admin.domain.cost_report import (
@@ -44,6 +44,16 @@ _STATUS_MESSAGES = {
 }
 
 
+@dataclass(slots=True)
+class _ReportSelection:
+    """Хранит параметры и исходное содержимое показанного отчёта в текущем режиме."""
+
+    mode_revision: int | None
+    timezone: str | None = None
+    period: ReportPeriod | None = None
+    shown_response: IncomingResponse | None = None
+
+
 class AdminCapability(IncomingCapabilityPort, PendingConfirmationQueryPort, SectionActionsQueryPort, PendingInputContinuationPort):
     """Подключает команды доверенного режима и их представление в чате."""
 
@@ -67,7 +77,7 @@ class AdminCapability(IncomingCapabilityPort, PendingConfirmationQueryPort, Sect
         """Сохраняет use case чтения отчёта о расходах."""
         self._cost_report = cost_report
         # Выбор принадлежит ревизии режима, а не всему профилю или связанным чатам.
-        self._reports: dict[tuple[int, ReplyAddress], tuple[int | None, str, ReportPeriod | None]] = {}
+        self._reports: dict[tuple[int, ReplyAddress], _ReportSelection] = {}
 
     def enter(self, context: HandlerContext, event: IncomingEvent, arguments: str) -> CapabilityResult:
         """Принимает явный вход в режим в личном чате.
@@ -108,13 +118,12 @@ class AdminCapability(IncomingCapabilityPort, PendingConfirmationQueryPort, Sect
         """
         if pending is not None and pending.owner_id == "admin":
             return _WAITING_ACTIONS
-        timezone, _ = self._selection(app_user.id, address, mode_revision)
-        return _admin_actions(timezone)
+        return _admin_actions(self._selection(app_user.id, address, mode_revision).timezone)
 
-    def _selection(self, user_id: int, address: ReplyAddress, revision: int | None) -> tuple[str | None, ReportPeriod | None]:
+    def _selection(self, user_id: int, address: ReplyAddress, revision: int | None) -> _ReportSelection:
         """Читает выбор только для текущего профиля, чата и ревизии режима."""
         saved = self._reports.get((user_id, address))
-        return (saved[1], saved[2]) if saved is not None and saved[0] == revision else (None, None)
+        return saved if saved is not None and saved.mode_revision == revision else _ReportSelection(revision)
 
     def handle(self, context: HandlerContext, event: IncomingEvent) -> CapabilityResult:
         """Показывает отчёт в исходном личном чате с сохранением режима.
@@ -128,36 +137,38 @@ class AdminCapability(IncomingCapabilityPort, PendingConfirmationQueryPort, Sect
         """
         if not is_private_chat_address(event.channel, event.external_user_id, event.chat_id):
             return CapabilityResult(IncomingResponse(text_content(_PRIVATE_CHAT_HINT)), CapabilityMode.COMPLETE)
+        selection = self._selection(context.app_user.id, event.reply_address, context.mode_revision)
+        actions = _admin_actions(selection.timezone)
         parts = event.text.split()
         if parts and parts[0] == _TIMEZONE:
-            timezone, period = self._selection(context.app_user.id, event.reply_address, context.mode_revision)
             if len(parts) > 1:
-                return CapabilityResult(self._report(context, event, " ".join(parts[1:]), period))
+                return CapabilityResult(self._report(context, event, " ".join(parts[1:]), selection.period))
             if context.pending_inputs is None:
                 return CapabilityResult(IncomingResponse(text_content("Ввод часового пояса сейчас недоступен. Попробуй позже."),
-                                                         suggested_actions=_admin_actions(timezone)))
+                                                         suggested_actions=actions))
+            cancel_response = selection.shown_response or IncomingResponse(
+                text_content("Ввод отменён."), suggested_actions=actions,
+            )
             context.pending_inputs.begin(
                 event.reply_address, "admin", "report_timezone", app_user_id=context.app_user.id,
                 required_mode="admin", value_label="часовой пояс IANA", retry_command=_TIMEZONE,
                 cancel_only_menu=True, external_user_id=event.external_user_id,
-                cancel_return_command=f"{_COSTS} {timezone}" if timezone else _COSTS,
+                cancel_response=cancel_response, cancel_mode_revision=context.mode_revision,
             )
             return CapabilityResult(IncomingResponse(text_content(
                 "Введи часовой пояс IANA, например Europe/Moscow или Asia/Omsk. Ожидание действует 10 минут."
             ), suggested_actions=_WAITING_ACTIONS))
         if not parts or parts[0] != _COSTS:
-            timezone, _ = self._selection(context.app_user.id, event.reply_address, context.mode_revision)
             return CapabilityResult(IncomingResponse(text_content("Выбери «Показать расходы ИИ», чтобы получить отчёт."),
-                                                     suggested_actions=_admin_actions(timezone)))
+                                                     suggested_actions=actions))
         arguments = parts[1:]
         period = ReportPeriod.__members__.get(arguments[0].upper()) if arguments else None
         if period is not None:
             arguments = arguments[1:]
         if len(arguments) > 1 or (arguments and arguments[0].upper() in ReportPeriod.__members__):
-            timezone, _ = self._selection(context.app_user.id, event.reply_address, context.mode_revision)
             return CapabilityResult(IncomingResponse(text_content(
                 "Не удалось распознать параметры отчёта. Открой сводку и выбери период или часовой пояс кнопкой."
-            ), suggested_actions=_admin_actions(timezone)))
+            ), suggested_actions=actions))
         return CapabilityResult(self._report(context, event, arguments[0] if arguments else None, period))
 
     def continue_input(self, context: HandlerContext, pending: PendingInput, event: IncomingEvent) -> PendingInputResult:
@@ -180,7 +191,7 @@ class AdminCapability(IncomingCapabilityPort, PendingConfirmationQueryPort, Sect
             return PendingInputResult(IncomingResponse(text_content(
                 "Часовой пояс не найден. Введи название IANA, например Europe/Moscow. Ожидание продолжается."
             ), suggested_actions=_WAITING_ACTIONS), PendingInputOutcome.RETRY)
-        _, period = self._selection(context.app_user.id, event.reply_address, context.mode_revision)
+        period = self._selection(context.app_user.id, event.reply_address, context.mode_revision).period
         return PendingInputResult(IncomingResponse(text_content("")), PendingInputOutcome.COMPLETE,
                                   lambda: self._report(context, event, timezone, period))
 
@@ -190,11 +201,21 @@ class AdminCapability(IncomingCapabilityPort, PendingConfirmationQueryPort, Sect
         try:
             report = self._cost_report.execute(timezone, period=period)
         except InvalidReportTimezone:
-            current, _ = self._selection(context.app_user.id, event.reply_address, context.mode_revision)
+            current = self._selection(context.app_user.id, event.reply_address, context.mode_revision).timezone
             return IncomingResponse(text_content("Часовой пояс не найден. Выбери «Часовой пояс» и введи название IANA, например Europe/Moscow."),
                                     suggested_actions=_admin_actions(current))
-        self._reports[(context.app_user.id, event.reply_address)] = (context.mode_revision, report.timezone, period)
-        return _report_response(report, period)
+        key = (context.app_user.id, event.reply_address)
+        selection = _ReportSelection(context.mode_revision, report.timezone, period)
+        self._reports[key] = selection
+        response = _report_response(report, period)
+        if report.currency is None or all(row.status == CostReportStatus.SOURCE_FAILED for row in report.rows):
+            return response
+
+        def remember_shown_report(delivered: bool) -> None:
+            if delivered:
+                selection.shown_response = response
+
+        return replace(response, after_delivery=remember_shown_report)
 
     def list_pending_confirmations(self, context: HandlerContext, origin: ReplyAddress) -> ConfirmationQueryResult:
         """Возвращает полный пустой список, поскольку режим не создаёт подтверждений."""

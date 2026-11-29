@@ -38,7 +38,7 @@ from compadre_assistant.core.presentation.incoming.menu import HELP_SECTION_ACTI
 from compadre_assistant.core.presentation.incoming.ports import (
     CANCEL_SECTION_ACTION, CapabilityCommand, CapabilityDescriptor, CapabilityHelp, CapabilityMode, CapabilityResult,
     CommandParameter, ConfirmationQueryResult,
-    ContextualCommandQueryPort, HandlerContext, HelpSection,
+    ContextualCommandQueryPort, HandlerContext, HelpSection, ScreenHelpPort,
     IncomingCapabilityPort, IncomingResponse, NotificationEntryPort, PendingConfirmationQueryPort, PendingInputContinuationPort,
     PendingInputOutcome, PendingInputResult, ReplyAction, ReplyActionRecoveryPort, ResponseView, SectionActionsQueryPort,
 )
@@ -56,7 +56,7 @@ _EXIT_ACTION = ReplyAction(
 )
 
 
-def _family_actions(family: Family | None) -> tuple[ReplyAction, ...]:
+def _family_actions(family: Family | None, *, expense_callback_revision: str | None = None) -> tuple[ReplyAction, ...]:
     if family is None:
         return (
             ReplyAction("Создать семью", _CREATE, scope=ActionScope.SECTION),
@@ -70,7 +70,8 @@ def _family_actions(family: Family | None) -> tuple[ReplyAction, ...]:
 
     return (
         entry("Покупки", SHOPPING_COMMAND, ScreenDestination("shopping-list", 1)),
-        expenses_action(family.id),
+        replace(expenses_action(family.id), callback_in_menu=expense_callback_revision is not None,
+                menu_revision=expense_callback_revision),
         entry("Участники", MEMBERS_COMMAND, ScreenDestination("family-members", 1)),
         entry("Пригласить", _INVITE, ScreenDestination("family-invite")),
         ReplyAction("Помощь", "/help", scope=ActionScope.SECTION),
@@ -79,7 +80,7 @@ def _family_actions(family: Family | None) -> tuple[ReplyAction, ...]:
 
 
 class FamilyCapability(
-    IncomingCapabilityPort, NotificationEntryPort, ContextualCommandQueryPort, SectionActionsQueryPort,
+    IncomingCapabilityPort, NotificationEntryPort, ContextualCommandQueryPort, ScreenHelpPort, SectionActionsQueryPort,
     PendingInputContinuationPort, PendingConfirmationQueryPort, ReplyActionRecoveryPort,
 ):
     """Открывает семейный режим и обрабатывает команды зарегистрированного профиля."""
@@ -176,6 +177,7 @@ class FamilyCapability(
             )
         with self._open_scenarios() as (families, _, _):
             self._help_screens.pop((context.app_user.id, event.reply_address), None)
+            self._expense_entry.leave(event.reply_address)
             return CapabilityResult(self._home(families.find_for_member(context.app_user.id)))
 
     def handle(self, context: HandlerContext, event: IncomingEvent) -> CapabilityResult:
@@ -208,13 +210,20 @@ class FamilyCapability(
         app_user_id = context.app_user.id
         with self._open_scenarios() as (families, invitations, shopping):
             family = families.find_for_member(app_user_id)
+            if command == EXPENSES:
+                self._shopping_sections.close(app_user_id, event.reply_address)
+                if family is None and not arguments:
+                    return CapabilityResult(self._home(None))
+                try:
+                    access = self._expense_access(families, family, app_user_id)
+                    return CapabilityResult(self._expense_entry.handle(
+                        context, event, access, arguments, family_home=lambda: self._home(family),
+                    ))
+                except FamilyAccessEnded:
+                    return CapabilityResult(self._expense_access_ended(event))
             if family is not None:
                 members = families.list_members(app_user_id, family.id)
                 actor = next(member for member in members if member.app_user_id == app_user_id)
-                if command == EXPENSES:
-                    self._shopping_sections.close(app_user_id, event.reply_address)
-                    return CapabilityResult(self._expense_entry.handle(
-                        context, event, ExpenseAccess(family.id, app_user_id, actor.joined_at), arguments))
                 self._expense_entry.leave(event.reply_address)
                 screen = command if command in (_INVITE, MEMBERS_COMMAND) else ""
                 if command == MEMBERS_COMMAND and len(arguments.split()) == 1 and arguments != "commands":
@@ -249,6 +258,20 @@ class FamilyCapability(
                     context, event.reply_address, families, family, " ".join(event.text.split()),
                 ), close_managed_views=True))
             return CapabilityResult(self._home(family))
+
+    def screen_help(
+        self, app_user: AppUser, address: ReplyAddress, mode_revision: int,
+        pending: PendingInput | None, arguments: str,
+    ) -> IncomingResponse | None:
+        """Открывает справку текущих расходов после повторной проверки членства."""
+        if address.channel != "vk":
+            return None
+        with self._open_scenarios() as (families, _, _):
+            try:
+                access = self._expense_access(families, families.find_for_member(app_user.id), app_user.id)
+            except FamilyAccessEnded:
+                return None
+        return self._expense_entry.screen_help(address, access, mode_revision, pending, arguments)
 
     def visible_mode_commands(
         self, app_user: AppUser, address: ReplyAddress, mode_revision: int,
@@ -309,12 +332,13 @@ class FamilyCapability(
                              if member.app_user_id == app_user_id)
             except FamilyAccessEnded:
                 return _family_actions(None)
+            callback_revision = actor.joined_at.isoformat() if address.channel == "vk" else None
             if section is None:
-                draft = self._expense_entry.draft_menu(address, mode_revision,
-                                                       ExpenseAccess(family.id, app_user_id, actor.joined_at))
-                return draft or _family_actions(family)
+                expenses = self._expense_entry.section_menu(address, mode_revision,
+                                                            ExpenseAccess(family.id, app_user_id, actor.joined_at))
+                return expenses or _family_actions(family, expense_callback_revision=callback_revision)
             if not section.matches(family.id, actor.joined_at):
-                return _family_actions(family)
+                return _family_actions(family, expense_callback_revision=callback_revision)
         return shopping_section_actions(section, from_selection=section.selection_shown.is_set())
 
     def reply_action_recovery(
@@ -505,13 +529,16 @@ class FamilyCapability(
         if command.startswith("expense:"):
             with self._open_scenarios() as (families, _, _):
                 family = families.find_for_member(app_user_id)
-                if family is not None:
-                    members = families.list_members(app_user_id, family.id)
-                    actor = next((member for member in members if member.app_user_id == app_user_id), None)
-                    if actor is not None:
-                        access = ExpenseAccess(family.id, app_user_id, actor.joined_at)
-                        return self._expense_entry.continue_input(context, event, access, pending)
-            return PendingInputResult(self._family_access_ended(), PendingInputOutcome.COMPLETE)
+                try:
+                    access = self._expense_access(families, family, app_user_id)
+                    result = self._expense_entry.continue_input(context, event, access, pending)
+                    if result.cancellable_action is not None:
+                        return replace(result, background_menu_callbacks=event.channel == "vk", background_exits=(
+                            self.descriptor.entry.name, SHOPPING_COMMAND, EXPENSES, MEMBERS_COMMAND, _INVITE, "/exit",
+                        ))
+                    return result
+                except FamilyAccessEnded:
+                    return PendingInputResult(self._expense_access_ended(event), PendingInputOutcome.COMPLETE)
         if command == ADD_COMMAND:
             return self._continue_shopping_add(context, pending, event)
         if command in (BUY_COMMAND, DELETE_COMMAND):
@@ -559,7 +586,7 @@ class FamilyCapability(
         context.pending_inputs.begin(
             event.reply_address, FamilyCapability.descriptor.capability_id, command, app_user_id=context.app_user.id,
             required_mode=FamilyCapability.descriptor.capability_id, value_label=label, retry_command=command,
-            cancel_only_menu=True, cancel_return_command="/family",
+            cancel_only_menu=True, cancel_return_action=ReplyAction("Вернуться", "/family", scope=ActionScope.SECTION),
         )
         return IncomingResponse(compose_content(
             f"Пришли {label}. На ввод 10 минут. Отменить ввод можно кнопкой «Отмена».",
@@ -759,7 +786,7 @@ class FamilyCapability(
                 pending = pending_inputs.begin(
                     address, self.descriptor.capability_id, command, app_user_id=app_user_id,
                     required_mode=self.descriptor.capability_id, value_label="номер покупки", retry_command=command,
-                    cancel_return_command=SHOPPING_COMMAND,
+                    cancel_return_action=ReplyAction("Вернуться", SHOPPING_COMMAND, scope=ActionScope.SECTION),
                 )
                 choice = ShoppingChoice(pending.request_id, selection, snapshot.number,
                                         tuple((position, item.number) for position, item in snapshot.visible))
@@ -844,7 +871,8 @@ class FamilyCapability(
             pending = context.pending_inputs.begin(
                 address, self.descriptor.capability_id, ADD_COMMAND, app_user_id=app_user_id,
                 required_mode=self.descriptor.capability_id, value_label="список покупок", retry_command=ADD_COMMAND,
-                cancel_only_menu=True, cancel_return_command=SHOPPING_COMMAND,
+                cancel_only_menu=True,
+                cancel_return_action=ReplyAction("Вернуться", SHOPPING_COMMAND, scope=ActionScope.SECTION),
             )
             self._shopping_sections.replace(
                 app_user_id, address, current,
@@ -934,6 +962,23 @@ class FamilyCapability(
         return IncomingResponse(compose_content(
             "Доступ к семье завершён. Открой семью для актуальных действий.",
         ), suggested_actions=(ReplyAction("Семья", "/family"), HELP_SECTION_ACTION))
+
+    @staticmethod
+    def _expense_access(families: ManageFamily, family: Family | None, app_user_id: int) -> ExpenseAccess:
+        if family is None:
+            raise FamilyAccessEnded("Семья недоступна")
+        actor = next(member for member in families.list_members(app_user_id, family.id)
+                     if member.app_user_id == app_user_id)
+        return ExpenseAccess(family.id, app_user_id, actor.joined_at)
+
+    def _expense_access_ended(self, event: IncomingEvent) -> IncomingResponse:
+        self._expense_entry.leave(event.reply_address)
+        view = None
+        if event.channel == "vk":
+            view = ResponseView("family-expenses-access-ended", cleanup_previous=True,
+                                action_scope=ActionScope.SCREEN, screen_actions_in_menu=True)
+        return replace(self._family_access_ended(), suggested_actions=(ReplyAction("Семья", "/family"),),
+                       view=view, close_managed_views=True)
 
     @staticmethod
     def _invite(
