@@ -2171,3 +2171,59 @@ class VkFamilyShoppingTest(unittest.TestCase):
         self.assertIn("Помощь", self._visible_menu())
         self.assertEqual([method for method, _ in self.calls[before:]],
                          ["messages.sendMessageEventAnswer", "messages.send", "messages.send"])
+
+    def test_expense_chart_retries_empty_photo_with_fresh_upload_url(self) -> None:
+        """Пустая загрузка не попадает в save; успешная повторная идёт в ту же карточку."""
+        cmid = self._open_month_with_chart_data()
+        before = len(self.calls)
+        photo = '[{"name":"Фото с \'кавычками\'"}]'
+        upload_urls = iter(("https://upload.example/first", "https://upload.example/second"))
+
+        def respond(request, *, timeout):
+            result = self._fake_api(request, timeout=timeout)
+            if request.full_url.endswith("/photos.getMessagesUploadServer"):
+                return BytesIO(json.dumps({"response": {"upload_url": next(upload_urls)}}).encode())
+            return result
+
+        with (patch("compadre_assistant.presentation.vk.bot.urlopen", side_effect=respond),
+              patch("compadre_assistant.presentation.vk.bot.httpx.post") as upload):
+            upload.return_value.json.side_effect = [
+                {"photo": "", "server": 1, "hash": "first"},
+                {"photo": photo, "server": 2, "hash": "second"},
+            ]
+            self._menu_press("Диаграмма")
+
+        self.assertEqual([call.args[0] for call in upload.call_args_list],
+                         ["https://upload.example/first", "https://upload.example/second"])
+        self.assertEqual(upload.call_args_list[0].kwargs["files"], upload.call_args_list[1].kwargs["files"])
+        calls = self.calls[before:]
+        self.assertEqual([method for method, _ in calls], [
+            "messages.sendMessageEventAnswer", "photos.getMessagesUploadServer",
+            "photos.getMessagesUploadServer", "photos.saveMessagesPhoto", "messages.edit",
+        ])
+        saved = calls[3][1]
+        self.assertEqual((saved["photo"], saved["server"], saved["hash"]), (photo, "2", "second"))
+        self.assertEqual(self.sent_messages[cmid]["attachment"], "photo-2_3_key")
+        self._check_chart_menu()
+
+    def test_expense_chart_uses_text_fallback_after_two_empty_uploads(self) -> None:
+        """Повтор ограничен, суммы и меню доступны после исчерпания попыток."""
+        cmid = self._open_month_with_chart_data()
+        before = len(self.calls)
+        with (patch("compadre_assistant.presentation.vk.bot.httpx.post") as upload,
+              self.assertLogs(self.logger, level="WARNING")):
+            upload.return_value.json.side_effect = [
+                {"photo": "", "server": 1, "hash": "first"},
+                {"photo": "[]", "server": 2, "hash": "second"},
+            ]
+            self._menu_press("Диаграмма")
+        self.assertEqual([method for method, _ in self.calls[before:]], [
+            "messages.sendMessageEventAnswer", "photos.getMessagesUploadServer",
+            "photos.getMessagesUploadServer", "messages.edit",
+        ])
+        self.assertEqual(upload.call_count, 2)
+        self.assertEqual(self._latest_edit()["cmid"], str(cmid))
+        self.assertEqual(self._latest_edit()["attachment"], "")
+        self.assertIn("Всего 100 ₽", self.sent_messages[cmid]["text"])
+        self.assertIn("Изображение не удалось доставить.", self.sent_messages[cmid]["text"])
+        self._check_chart_menu()

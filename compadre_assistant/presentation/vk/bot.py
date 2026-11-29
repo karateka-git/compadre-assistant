@@ -419,16 +419,25 @@ class VkApiClient:
         Raises:
             VkBotError: Загрузка или сохранение вложения завершились ошибкой.
         """
-        server = self._api_call("photos.getMessagesUploadServer", {"peer_id": str(peer_id)}).get("response")
         try:
-            url = server["upload_url"]
-            if urlsplit(url).scheme != "https":
-                raise ValueError
-            uploaded = httpx.post(url, files={"photo": ("image.png", image, "image/png")}, timeout=20)
-            uploaded.raise_for_status()
-            values = uploaded.json()
+            # VK может вернуть HTTP 200 без фото. Для повтора нужен новый адрес загрузки.
+            for _ in range(2):
+                server = self._api_call("photos.getMessagesUploadServer", {"peer_id": str(peer_id)})["response"]
+                url = server["upload_url"]
+                if urlsplit(url).scheme != "https":
+                    raise ValueError
+                uploaded = httpx.post(url, files={"photo": ("image.png", image, "image/png")}, timeout=20)
+                uploaded.raise_for_status()
+                values = uploaded.json()
+                photo = values["photo"]
+                if not isinstance(photo, str):
+                    raise ValueError
+                if photo.strip() not in ("", "[]"):
+                    break
+            else:
+                raise VkBotError("VK photo upload returned empty photo")
             saved = self._api_call("photos.saveMessagesPhoto", {
-                key: str(values[key]) for key in ("photo", "hash", "server")
+                "photo": photo, "hash": str(values["hash"]), "server": str(values["server"]),
             })["response"][0]
             attachment = f"photo{int(saved['owner_id'])}_{int(saved['id'])}"
             if saved.get("access_key"):
