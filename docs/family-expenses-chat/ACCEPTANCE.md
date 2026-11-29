@@ -84,7 +84,7 @@
 | [106](REQUIREMENTS.md#исправить-ввод-и-восстановить-экран) Одновременное изменение | [Смена категории VK] проверяет изменение строки или категории и возврат к доступному выбору. [Каталог в двух каналах] проверяет конфликт переименования. | 3 |
 | [107](REQUIREMENTS.md#исправить-ввод-и-восстановить-экран) Отмена значения | [Пояс VK] проверяет «Вернуться» после отмены ввода пояса, месяца и поиска. [Каталог VK] и [ручной ввод] проверяют возврат к настройкам или черновику. [Исправление VK] и [возврат к чеку в Telegram] проверяют сохранение страницы чека. | 1, 4 |
 | [108](REQUIREMENTS.md#исправить-ввод-и-восстановить-экран) Истечение ожидания | [Истечение VK] проверяет один видимый ответ, тот же callback после повтора доставки и вход в расходы. | 4 |
-| [109](REQUIREMENTS.md#исправить-ввод-и-восстановить-экран) Отмена разбора | [Поздний результат] проверяет отмену через callback и сохранение меню после завершения фоновой задачи. [Фоновая операция] проверяет порядок квитанции, подтверждения и запуска при выборе кнопки, затем доступность «Отмены» в обоих каналах. | 1, 4 |
+| [109](REQUIREMENTS.md#исправить-ввод-и-восстановить-экран) Отмена разбора | [Поздний результат] проверяет отмену через callback и сохранение меню после завершения фоновой задачи. [Фоновая операция] проверяет подтверждение, доставку квитанции и запуск при выборе кнопки, затем доступность «Отмены» в обоих каналах. | 1, 4 |
 | [110](REQUIREMENTS.md#исправить-ввод-и-восстановить-экран) Закрытый экран | [Удалённая карточка] проверяет ответ «Этот экран уже закрыт» на устаревшую ручную команду и восстановление меню. [Истечение черновика] проверяет просроченное подтверждение и перезапуск. | 4 |
 | [111](REQUIREMENTS.md#исправить-ввод-и-восстановить-экран) Старая кнопка меню | [Вход VK] и [удалённая карточка] проверяют отказ старого выбора и актуальное меню. Текстовая кнопка получает ответ «Эта кнопка меню устарела. Выбери действие из актуального меню.». Известная устаревшая кнопка получает подсказку «Это меню уже устарело», повтор выбора даёт «Действие уже выбрано». Для нераспознанного callback действует ответ «Эта кнопка больше недоступна. Выбери актуальное действие.». | 4 |
 | [112](REQUIREMENTS.md#исправить-ввод-и-восстановить-экран) Карточка не редактируется | [Удалённая карточка] и [потерянное подтверждение] проверяют одно восстановление и исключают повтор записи. | 4 |
@@ -105,7 +105,7 @@
 | --- | --- |
 | 5.1а | [Возврат Admin] проверяет кнопку сообщения «Вернуться», выбранный период и пояс. [Восстановление отчёта Admin] проверяет навигацию после ошибки. [Исправление VK] и [возврат к чеку в Telegram] проверяют кнопку в меню VK и на сообщении Telegram, а также ту же страницу чека. |
 | 5.1б | [Повтор нажатия] проверяет подсказку для той же и соседней кнопки, доступность нового меню и повтор выбора после «Помощи». [Обычная карточка] проверяет выбор из двух разных кнопок сообщения без управляемого экрана. [Старый экран], [состав семьи] и [прежнее членство] проверяют устаревшие кнопки. [Повтор доставки] проверяет атомарность, срок хранения и лимит событий. [Область подсказки] проверяет привязку к исходному экрану и истечение срока. |
-| 5.1в | [Первый ответ] проверяет одно подтверждение после первой принятой части ответа. [Фоновая операция] проверяет сообщение о начале, подтверждение, запуск работы и последующую отмену. [Сбой подтверждения] проверяет, что после обновления карточки ошибка ACK сохраняет результат и повтор даёт подсказку. [Поздний результат] проверяет редактирование сводки при продолжении черновика и доступность меню при разборе. |
+| 5.2б | [Первый ответ] проверяет одно подтверждение до всех частей ответа и обработку ошибок. [Фоновая операция] проверяет порядок подтверждение → квитанция → запуск и возможность отмены. [Сбой подтверждения] проверяет доставку обновления при ошибке ACK и подсказку при повторе. [Ранние ответы] проверяет две доставки в исходный чат после одного ACK и самостоятельный ответ в другой чат. [Сохранение и ACK в VK] и [сохранение и ACK в Telegram] проверяют запись до ACK, задержку ответа API и доставку результата с семейными действиями. Тест VK включает ошибку API подтверждения. |
 
 ## Сверить SQLite и соседние сценарии
 
@@ -152,30 +152,30 @@
 | Короткое действие | Перелистнуть карточку и отдельно нажать «Сохранить». При каждом действии индикатор исчезает с появлением результата. Один расход появляется в истории, снова доступно семейное меню. | Ожидает | Ожидает |
 | Фоновый разбор и отмена | Нажать «Добавить расход». Индикатор исчезает после запроса ввода. Отправить фото. Квитанция «Разбираю расход.» появляется до результата, отправка фото проходит как сообщение. Пока разбор идёт, нажать «Отмена». Появляется ответ об отмене, индикатор этой кнопки исчезает, меню остаётся доступным. | Ожидает | Ожидает |
 
-[Фоновая операция] также проверяет сценарий, в котором долгое действие запускается самой кнопкой. В таком сценарии подтверждение кнопки приходит после квитанции, до старта работы.
+[Фоновая операция] проверяет сценарий, в котором долгое действие запускается кнопкой. Подтверждение приходит до квитанции, затем начинается работа. После 5.2б предстоит повторить на телефоне сохранение, перелистывание и отмену фоновой работы.
 
 [Диагностика]: #диагностика
-[Вход VK]: ../../tests/test_family_shopping_channels.py#L953
-[Длинный черновик]: ../../tests/test_family_shopping_channels.py#L1472
-[Отчёт VK]: ../../tests/test_family_shopping_channels.py#L1081
-[Пояс VK]: ../../tests/test_family_shopping_channels.py#L1150
-[Каталог VK]: ../../tests/test_family_shopping_channels.py#L1184
-[Смена категории VK]: ../../tests/test_family_shopping_channels.py#L1238
-[Ручной ввод]: ../../tests/test_family_shopping_channels.py#L1306
-[Поздний результат]: ../../tests/test_family_shopping_channels.py#L1360
-[Фото VK]: ../../tests/test_family_shopping_channels.py#L1433
-[Исправление VK]: ../../tests/test_family_shopping_channels.py#L1533
-[Последняя строка]: ../../tests/test_family_shopping_channels.py#L1641
-[Завершение расхода]: ../../tests/test_family_shopping_channels.py#L1660
-[Утрата доступа]: ../../tests/test_family_shopping_channels.py#L1709
-[Справка VK]: ../../tests/test_family_shopping_channels.py#L1018
-[Истечение VK]: ../../tests/test_family_shopping_channels.py#L1054
-[Удалённая карточка]: ../../tests/test_family_shopping_channels.py#L899
-[Потерянное подтверждение]: ../../tests/test_family_shopping_channels.py#L926
-[Пустая диаграмма]: ../../tests/test_family_shopping_channels.py#L792
-[Диаграмма VK]: ../../tests/test_family_shopping_channels.py#L808
-[Сбой PNG]: ../../tests/test_family_shopping_channels.py#L835
-[Отказ редактирования с PNG]: ../../tests/test_family_shopping_channels.py#L862
+[Вход VK]: ../../tests/test_family_shopping_channels.py#L954
+[Длинный черновик]: ../../tests/test_family_shopping_channels.py#L1473
+[Отчёт VK]: ../../tests/test_family_shopping_channels.py#L1082
+[Пояс VK]: ../../tests/test_family_shopping_channels.py#L1151
+[Каталог VK]: ../../tests/test_family_shopping_channels.py#L1185
+[Смена категории VK]: ../../tests/test_family_shopping_channels.py#L1239
+[Ручной ввод]: ../../tests/test_family_shopping_channels.py#L1307
+[Поздний результат]: ../../tests/test_family_shopping_channels.py#L1361
+[Фото VK]: ../../tests/test_family_shopping_channels.py#L1434
+[Исправление VK]: ../../tests/test_family_shopping_channels.py#L1534
+[Последняя строка]: ../../tests/test_family_shopping_channels.py#L1642
+[Завершение расхода]: ../../tests/test_family_shopping_channels.py#L1661
+[Утрата доступа]: ../../tests/test_family_shopping_channels.py#L1766
+[Справка VK]: ../../tests/test_family_shopping_channels.py#L1019
+[Истечение VK]: ../../tests/test_family_shopping_channels.py#L1055
+[Удалённая карточка]: ../../tests/test_family_shopping_channels.py#L900
+[Потерянное подтверждение]: ../../tests/test_family_shopping_channels.py#L927
+[Пустая диаграмма]: ../../tests/test_family_shopping_channels.py#L793
+[Диаграмма VK]: ../../tests/test_family_shopping_channels.py#L809
+[Сбой PNG]: ../../tests/test_family_shopping_channels.py#L836
+[Отказ редактирования с PNG]: ../../tests/test_family_shopping_channels.py#L863
 [Доступ к семье]: ../../tests/test_family_channels.py#L1517
 [Отчёт в обоих каналах]: ../../tests/test_family_channels.py#L377
 [Длинные строки]: ../../tests/test_family_channels.py#L475
@@ -191,22 +191,25 @@
 [Ошибка в двух каналах]: ../../tests/test_family_channels.py#L839
 [Состав семьи]: ../../tests/test_family_channels.py#L1634
 [Прежнее членство]: ../../tests/test_family_channels.py#L1350
-[Помощь покупок]: ../../tests/test_family_shopping_channels.py#L1995
-[Возврат в семье]: ../../tests/test_family_shopping_channels.py#L1878
-[Соседние разделы VK]: ../../tests/test_family_shopping_channels.py#L1956
+[Помощь покупок]: ../../tests/test_family_shopping_channels.py#L2052
+[Возврат в семье]: ../../tests/test_family_shopping_channels.py#L1935
+[Соседние разделы VK]: ../../tests/test_family_shopping_channels.py#L2013
 [Доставка Telegram]: ../../tests/test_channel_rendering_delivery.py#L38
 [Привязка действия]: ../../tests/test_response_action_selection.py#L70
 [Возврат Admin]: ../../tests/test_screen_actions_channels.py#L333
 [Восстановление отчёта Admin]: ../../tests/test_screen_actions_channels.py#L440
-[Возврат к чеку в Telegram]: ../../tests/test_family_shopping_channels.py#L262
+[Возврат к чеку в Telegram]: ../../tests/test_family_shopping_channels.py#L263
 [Повтор нажатия]: ../../tests/test_screen_actions_channels.py#L1307
 [Обычная карточка]: ../../tests/test_screen_actions_channels.py#L1369
 [Старый экран]: ../../tests/test_screen_actions_channels.py#L1397
 [Повтор доставки]: ../../tests/test_response_action_selection.py#L166
 [Область подсказки]: ../../tests/test_response_action_selection.py#L102
-[Первый ответ]: ../../tests/test_screen_actions_channels.py#L1413
-[Сбой подтверждения]: ../../tests/test_screen_actions_channels.py#L1460
-[Фоновая операция]: ../../tests/test_screen_actions_channels.py#L1492
+[Первый ответ]: ../../tests/test_screen_actions_channels.py#L1448
+[Сбой подтверждения]: ../../tests/test_screen_actions_channels.py#L1495
+[Фоновая операция]: ../../tests/test_screen_actions_channels.py#L1527
+[Ранние ответы]: ../../tests/test_screen_actions_channels.py#L1570
+[Сохранение и ACK в VK]: ../../tests/test_family_shopping_channels.py#L1710
+[Сохранение и ACK в Telegram]: ../../tests/test_screen_actions_channels.py#L1722
 [Миграция каталога]: ../../tests/test_family_expense_repository.py#L60
 [Категории в SQLite]: ../../tests/test_family_expense_repository.py#L117
 [Категория при сохранении]: ../../tests/test_family_expense_repository.py#L144

@@ -196,7 +196,7 @@ class VkResponseViewsTest(unittest.TestCase):
         token = json.loads(action["payload"])["token"]
         self.press(token, cmid=None, with_menu=True)
         self.assertEqual([method for method, _ in self.calls],
-                         ["messages.send", "messages.edit", "messages.sendMessageEventAnswer"])
+                         ["messages.send", "messages.sendMessageEventAnswer", "messages.edit"])
         edit, = self.requests("messages.edit")
         self.assertEqual((edit["peer_id"], edit["cmid"]), ("2002", "42"))
         self.assertIn("Выбрано: <A>.", edit["message"])
@@ -256,7 +256,7 @@ class VkResponseViewsTest(unittest.TestCase):
         self.assertNotIn("Изменить вид", self.bottom_labels(updated_menu))
         self.assertIn("Очистить выбор", self.bottom_labels(updated_menu))
         self.assertEqual([method for method, _ in self.calls[-3:]],
-                         ["messages.edit", "messages.sendMessageEventAnswer", "messages.send"])
+                         ["messages.sendMessageEventAnswer", "messages.edit", "messages.send"])
 
         self.send("/clear_view", with_menu=True)
         self.assertEqual(len(self.requests("messages.send")), 3)

@@ -1,6 +1,7 @@
 """Проверяет общий список через обработчики Telegram и VK с локальными fake API."""
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from functools import partial
@@ -761,7 +762,7 @@ class VkFamilyShoppingTest(unittest.TestCase):
         before = len(self.calls)
         self._menu_press(label)
         self.assertEqual([method for method, _ in self.calls[before:]],
-                         ["messages.edit", "messages.sendMessageEventAnswer"])
+                         ["messages.sendMessageEventAnswer", "messages.edit"])
         edit = self._latest_edit()
         self.assertEqual(edit["cmid"], str(cmid))
         self.assertIn(text, edit["message"])
@@ -814,8 +815,8 @@ class VkFamilyShoppingTest(unittest.TestCase):
                 before = len(self.calls)
                 self._menu_press(action)
                 self.assertEqual([method for method, _ in self.calls[before:]], [
-                    "photos.getMessagesUploadServer", "photos.saveMessagesPhoto",
-                    "messages.edit", "messages.sendMessageEventAnswer",
+                    "messages.sendMessageEventAnswer", "photos.getMessagesUploadServer",
+                    "photos.saveMessagesPhoto", "messages.edit",
                 ])
                 png = upload.call_args.kwargs["files"]["photo"][1]
                 self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
@@ -849,7 +850,7 @@ class VkFamilyShoppingTest(unittest.TestCase):
         ):
             self._menu_press("Диаграмма")
         self.assertEqual([method for method, _ in self.calls[before:]], [
-            "photos.getMessagesUploadServer", "messages.edit", "messages.sendMessageEventAnswer",
+            "messages.sendMessageEventAnswer", "photos.getMessagesUploadServer", "messages.edit",
         ])
         edit = self._latest_edit()
         self.assertEqual(edit["cmid"], str(cmid))
@@ -869,8 +870,8 @@ class VkFamilyShoppingTest(unittest.TestCase):
             with self.assertLogs(self.logger, level="WARNING"):
                 self._menu_press("Диаграмма")
             self.assertEqual([method for method, _ in self.calls[before:]], [
-                "photos.getMessagesUploadServer", "photos.saveMessagesPhoto",
-                "messages.edit", "messages.edit", "messages.sendMessageEventAnswer",
+                "messages.sendMessageEventAnswer", "photos.getMessagesUploadServer",
+                "photos.saveMessagesPhoto", "messages.edit", "messages.edit",
             ])
             first, fallback = (params for method, params in self.calls[before:] if method == "messages.edit")
             self.assertEqual(first["cmid"], fallback["cmid"])
@@ -886,10 +887,10 @@ class VkFamilyShoppingTest(unittest.TestCase):
             with self.assertLogs(self.logger, level="ERROR"):
                 self._menu_press("Диаграмма")
         self.assertEqual([method for method, _ in self.calls[before:]], [
-            "photos.getMessagesUploadServer", "photos.saveMessagesPhoto",
-            "messages.edit", "messages.send", "messages.sendMessageEventAnswer",
+            "messages.sendMessageEventAnswer", "photos.getMessagesUploadServer",
+            "photos.saveMessagesPhoto", "messages.edit", "messages.send",
         ])
-        retry_notice = self.calls[-2][1]
+        retry_notice = self.calls[-1][1]
         self.assertNotIn("attachment", retry_notice)
         self.assertIn("Не удалось обновить экран.", retry_notice["message"])
         self.assertEqual(list(self._visible_menu()), ["Расходы", "Помощь"])
@@ -980,7 +981,7 @@ class VkFamilyShoppingTest(unittest.TestCase):
         before = len(self.calls)
         self._single_reply(lambda: self._press(first, None), "Расходы семьи")
         self.assertEqual([method for method, _ in self.calls[before:]],
-                         ["messages.send", "messages.sendMessageEventAnswer"])
+                         ["messages.sendMessageEventAnswer", "messages.send"])
         report_cmid = self.last_cmid
         self._notice(first, "Действие уже выбрано")
         self._expense_menu_edit("Назад", report_cmid, "Семья «Дом»")
@@ -1163,7 +1164,7 @@ class VkFamilyShoppingTest(unittest.TestCase):
         self._single_reply(lambda: self._menu_press("Вернуться"), "Часовой пояс семьи",
                            labels=["Изменить пояс", "Назад", "Помощь"])
         self.assertEqual([method for method, _ in self.calls[before:]],
-                         ["messages.send", "messages.sendMessageEventAnswer"])
+                         ["messages.sendMessageEventAnswer", "messages.send"])
         cmid = self.last_cmid
         self._expense_menu_edit("Изменить пояс", cmid, "Введи часовой пояс IANA")
         self._single_reply(lambda: self._send("Europe/Moscow"), "Расходы семьи")
@@ -1179,7 +1180,7 @@ class VkFamilyShoppingTest(unittest.TestCase):
             before = len(self.calls)
             self._single_reply(lambda: self._menu_press("Вернуться"), expected)
             self.assertEqual([method for method, _ in self.calls[before:]],
-                             ["messages.send", "messages.sendMessageEventAnswer"])
+                             ["messages.sendMessageEventAnswer", "messages.send"])
 
     def test_expense_category_catalog_uses_menu_and_restores_parent_page(self) -> None:
         """Каталог сохраняет страницы, различает длинные имена и защищает системную категорию."""
@@ -1402,7 +1403,7 @@ class VkFamilyShoppingTest(unittest.TestCase):
                     before = len(self.calls)
                     self._single_reply(lambda: self._menu_press("Отмена"), "Обработка отменена")
                     self.assertEqual([method for method, _ in self.calls[before:]],
-                                     ["messages.send", "messages.sendMessageEventAnswer"])
+                                     ["messages.sendMessageEventAnswer", "messages.send"])
                     self._notice(cancel, "Действие уже выбрано")
                 self._send("/family_shopping")
                 self.assertIn("Добавить", self._visible_menu())
@@ -1507,7 +1508,7 @@ class VkFamilyShoppingTest(unittest.TestCase):
             for button, page in route:
                 before = len(self.calls)
                 self._menu_press(button)
-                self.assertEqual([m for m, _ in self.calls[before:]], ["messages.edit", "messages.sendMessageEventAnswer"])
+                self.assertEqual([m for m, _ in self.calls[before:]], ["messages.sendMessageEventAnswer", "messages.edit"])
                 self.assertEqual(self.last_cmid, cmid)
                 self.assertEqual(self._latest_edit()["cmid"], str(cmid))
                 self.assertIn(f"Страница {page} из {pages}", self.sent_messages[cmid]["text"])
@@ -1597,7 +1598,7 @@ class VkFamilyShoppingTest(unittest.TestCase):
         before = len(self.calls)
         returned = self._single_reply(lambda: self._menu_press("Вернуться"), f"1. {first} — 100 ₽")
         self.assertEqual([method for method, _ in self.calls[before:]],
-                         ["messages.send", "messages.sendMessageEventAnswer"])
+                         ["messages.sendMessageEventAnswer", "messages.send"])
         self.assertEqual(returned["message"], original_row["message"])
         cmid = self.last_cmid
         self._expense_menu_edit("Сумма", cmid, "Введи сумму за всю позицию")
@@ -1705,6 +1706,62 @@ class VkFamilyShoppingTest(unittest.TestCase):
             self.assertEqual([row[0] for row in db.execute(
                 "SELECT amount FROM family_expense_items ORDER BY position",
             )], [45000, 5123])
+
+    def test_stepwise_expense_sends_family_menu_after_ack_response_or_error(self) -> None:
+        """Коммит виден при запросе ACK, сообщение ждёт ответа и доходит при ошибке VK."""
+        self._send("/family")
+        self._send("/family_create")
+        self._send("Дом")
+        for index, ack_error in enumerate((False, True), start=1):
+            with self.subTest(ack_error=ack_error):
+                for label in ("Расходы", "Добавить расход", "Ввести пошагово"):
+                    self._menu_press(label)
+                self._send("Такси")
+                self._send("160")
+                self._menu_press("Транспорт")
+                token = json.loads(self._visible_menu()["Сохранить"])["token"]
+                event_id = f"stepwise-save-{index}"
+                entered_ack, release_ack = Event(), Event()
+                before = len(self.calls)
+
+                def observe_api(request, *, timeout):
+                    response = self._fake_api(request, timeout=timeout)
+                    if request.full_url.endswith("/messages.sendMessageEventAnswer"):
+                        entered_ack.set()
+                        if not release_ack.wait(5):
+                            self.fail("Тест не разрешил завершить ACK")
+                        if ack_error:
+                            return BytesIO(b'{"error":{"error_code":100,"error_msg":"Invalid event"}}')
+                    return response
+
+                with (patch("compadre_assistant.presentation.vk.bot.urlopen", side_effect=observe_api),
+                      ThreadPoolExecutor(1) as executor, self.assertNoLogs(self.logger, level="ERROR")):
+                    save = executor.submit(self._press, token, None, event_id=event_id)
+                    try:
+                        self.assertTrue(entered_ack.wait(5))
+                        with connect_database(self.database) as db:
+                            self.assertEqual([row[0] for row in db.execute(
+                                "SELECT amount FROM family_expense_items",
+                            )], [16000] * index)
+                        (method, ack), = self.calls[before:]
+                        self.assertEqual(method, "messages.sendMessageEventAnswer")
+                        self.assertEqual((ack["event_id"], ack["user_id"], ack["peer_id"]), (event_id, "201", "201"))
+                        self.assertNotIn("event_data", ack)
+                    finally:
+                        release_ack.set()
+                    save.result(timeout=5)
+
+                self.assertEqual([method for method, _ in self.calls[before:]],
+                                 ["messages.sendMessageEventAnswer", "messages.send"])
+                self.assertIn("Расход сохранён.\nТакси — 160 ₽", self.calls[-1][1]["message"])
+                self.assertEqual(list(self._visible_menu()),
+                                 ["Покупки", "Расходы", "Участники", "Пригласить", "Помощь", "Выйти из режима"])
+                before = len(self.calls)
+                self._press(token, None, event_id=event_id)
+                self.assertEqual(len(self.calls), before)
+                self._notice(token, "Действие уже выбрано")
+                with connect_database(self.database) as db:
+                    self.assertEqual(db.execute("SELECT count(*) FROM family_expenses").fetchone()[0], index)
 
     def test_expense_save_refuses_when_family_access_ends_during_action(self) -> None:
         """Потеря членства после чтения списка блокирует запись и оставляет вход в семью."""
@@ -1863,7 +1920,7 @@ class VkFamilyShoppingTest(unittest.TestCase):
         self.assertIn(f"1. {'>' * 90}...", delete["message"].splitlines())
         before = len(self.calls)
         self._press(self._actions(delete)["2. Товар 2"], delete_cmid)
-        self.assertEqual([method for method, _ in self.calls[before:]], ["messages.edit", "messages.sendMessageEventAnswer"])
+        self.assertEqual([method for method, _ in self.calls[before:]], ["messages.sendMessageEventAnswer", "messages.edit"])
         self.assertEqual(self._latest_edit()["cmid"], str(delete_cmid))
         self.assertNotIn("Товар 2", self._latest_edit()["message"])
         self._single_reply(lambda: self._send("/delete 4"), "Открой выбор")
@@ -2096,7 +2153,7 @@ class VkFamilyShoppingTest(unittest.TestCase):
         now[0] = 10
         before = len(self.calls)
         self._single_reply(lambda: self._press(self._actions(third)["1. Хлеб"], third_cmid), "больше недоступна")
-        self.assertEqual([method for method, _ in self.calls[before:]], ["messages.send", "messages.sendMessageEventAnswer"])
+        self.assertEqual([method for method, _ in self.calls[before:]], ["messages.sendMessageEventAnswer", "messages.send"])
         self._send("/family_shopping")
         self.assertIn("1. Хлеб\n2. Молоко", self.calls[-1][1]["message"])
 
@@ -2113,4 +2170,4 @@ class VkFamilyShoppingTest(unittest.TestCase):
         self.assertIn("Семья", self._actions(sent[-1]))
         self.assertIn("Помощь", self._visible_menu())
         self.assertEqual([method for method, _ in self.calls[before:]],
-                         ["messages.send", "messages.sendMessageEventAnswer", "messages.send"])
+                         ["messages.sendMessageEventAnswer", "messages.send", "messages.send"])

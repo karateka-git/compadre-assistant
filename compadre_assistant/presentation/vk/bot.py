@@ -747,7 +747,7 @@ def _handle_message_event(
     client: VkApiClient, logger: logging.Logger,
     menu_update_handler: CommandMenuUpdateHandler | None,
 ) -> None:
-    """Подтверждает VK callback и выбирает действие только по opaque token."""
+    """Выполняет выбор по токену и подтверждает нажатие до отправки ответа."""
     data = update.get("object")
     if not isinstance(data, dict):
         return
@@ -767,13 +767,13 @@ def _handle_message_event(
             if acknowledged:
                 return
             acknowledged = True
-        try:
-            if notice is None:
-                client.answer_message_event(event_id=event_id, user_id=user_id, peer_id=peer_id)
-            else:
-                client.answer_message_event(event_id=event_id, user_id=user_id, peer_id=peer_id, notice=notice)
-        except Exception as error:
-            logger.warning("VK message event ack failed: error_type=%s", type(error).__name__)
+            try:
+                if notice is None:
+                    client.answer_message_event(event_id=event_id, user_id=user_id, peer_id=peer_id)
+                else:
+                    client.answer_message_event(event_id=event_id, user_id=user_id, peer_id=peer_id, notice=notice)
+            except Exception as error:
+                logger.warning("VK message event ack failed: error_type=%s", type(error).__name__)
 
     payload = data.get("payload")
     # VK Long Poll может уже разобрать JSON payload в объект, хотя схема
@@ -802,10 +802,13 @@ def _handle_message_event(
         action_layout=VK_ACTION_LAYOUT if VK_INLINE_ACTIONS_ENABLED else ActionLayoutLimits(),
     )
     deliver_menu = _response_menu_delivery(incoming_message_processor, menu_update_handler)
-    completion_handler = _create_vk_completion_handler(
-        client, logger=logger, origin=event, deliver_menu=deliver_menu, on_reply_sent=acknowledge,
-    )
-    result = None
+    notify = _create_vk_completion_handler(client, logger=logger, origin=event, deliver_menu=deliver_menu)
+
+    def completion_handler(reply: BackgroundReply) -> None:
+        if reply.address == event.reply_address:
+            acknowledge()
+        notify(reply)
+
     try:
         if menu_update_handler is None:
             result = select_action(event, token, completion_handler)
@@ -813,19 +816,19 @@ def _handle_message_event(
             result = select_action(event, token, completion_handler, menu_update_handler)
         else:
             result = select_action(event, token, completion_handler, menu_update_handler, defer_origin_menu=True)
-        if result.callback_outcome is not None:
-            if (notice := result.callback_outcome.notice) is not None:
-                acknowledge(notice)
-            return
-        if result.error is not None:
-            logger.error("VK action selection failed: %s", result.error)
-        managed_target = result.view_delivery.target_message_id if result.view_delivery is not None else None
-        delivered = _safe_send_vk_message(client, peer_id=peer_id, response=result, logger=logger,
-                                         deliver_menu=_menu_delivery_for_event(deliver_menu, event, result),
-                                         on_reply_sent=acknowledge)
-    finally:
-        if result is None or result.callback_outcome is None:
-            acknowledge()
+    except Exception:
+        acknowledge()
+        raise
+    if result.callback_outcome is not None:
+        if (notice := result.callback_outcome.notice) is not None:
+            acknowledge(notice)
+        return
+    acknowledge()
+    if result.error is not None:
+        logger.error("VK action selection failed: %s", result.error)
+    managed_target = result.view_delivery.target_message_id if result.view_delivery is not None else None
+    delivered = _safe_send_vk_message(client, peer_id=peer_id, response=result, logger=logger,
+                                     deliver_menu=_menu_delivery_for_event(deliver_menu, event, result))
     if delivered and source_id is not None and not result.preserve_source_actions and source_id != managed_target:
         try:
             client.clear_inline_keyboard(peer_id=peer_id, conversation_message_id=int(source_id))
@@ -985,7 +988,6 @@ def _safe_send_vk_message(
     limit: int = VK_SAFE_MESSAGE_LIMIT,
     include_bound_actions: bool | None = None,
     deliver_menu: Callable[[_SendWithMenu], bool] | None = None,
-    on_reply_sent: Callable[[], None] | None = None,
 ) -> bool:
     """Доставляет VK-ответ и возвращает успех независимо от публикации меню."""
     delivered = False
@@ -1007,13 +1009,12 @@ def _safe_send_vk_message(
         return deliver(
             client, peer_id=peer_id, response=response, logger=logger, sleeper=sleeper,
             limit=limit, include_bound_actions=include_bound_actions, menu_keyboard=keyboard,
-            on_reply_sent=on_reply_sent,
         )
 
     try:
         has_screen_menu = response.view_delivery is not None and response.view_delivery.screen_actions_in_menu
         if not has_screen_menu:
-            response = _send_vk_png(client, peer_id, response, logger, on_reply_sent=on_reply_sent)
+            response = _send_vk_png(client, peer_id, response, logger)
         reconcile_menu = deliver_menu is not None and (has_screen_menu or response.command_menu_delivery is SectionMenuDelivery.RECONCILE)
         delivered = deliver_menu(send) if reconcile_menu else send(None)[0]
         if replacement_confirmed and response.retire_views_after_delivery is not None:
@@ -1024,16 +1025,13 @@ def _safe_send_vk_message(
     return delivered
 
 
-def _send_vk_png(client: Any, peer_id: int, response: IncomingResponse, logger: logging.Logger, *,
-                 on_reply_sent: Callable[[], None] | None = None) -> IncomingResponse:
+def _send_vk_png(client: Any, peer_id: int, response: IncomingResponse, logger: logging.Logger) -> IncomingResponse:
     if response.png_image is not None:
         try:
             client.send_png(peer_id, response.png_image)
         except VkBotError as error:
             logger.warning("VK image delivery failed: %s", type(error).__name__)
             return response.image_unavailable()
-        if on_reply_sent is not None:
-            on_reply_sent()
     return response
 
 
@@ -1050,7 +1048,6 @@ def _send_vk_view(
     client: Any, *, peer_id: int, response: IncomingResponse, logger: logging.Logger,
     sleeper: Callable[[float], None], limit: int, include_bound_actions: bool | None,
     menu_keyboard: str | None,
-    on_reply_sent: Callable[[], None] | None = None,
 ) -> tuple[bool, bool | None]:
     """Доставляет одно редактируемое сообщение и, при изменении, нижнее меню."""
     delivery = response.view_delivery
@@ -1072,10 +1069,10 @@ def _send_vk_view(
                 except ValueError:
                     logger.warning("VK screen menu omitted: invalid action layout")
                     # Сохраняем ручной путь; finish(None) не активирует эти токены.
-                    plain_response = _send_vk_png(client, peer_id, response, logger, on_reply_sent=on_reply_sent)
+                    plain_response = _send_vk_png(client, peer_id, response, logger)
                     return _send_vk_message(client, peer_id=peer_id, response=plain_response, logger=logger,
                                             sleeper=sleeper, limit=limit, include_bound_actions=False,
-                                            menu_keyboard=None, plain=True, on_reply_sent=on_reply_sent)
+                                            menu_keyboard=None, plain=True)
                 # Это меню занимает место обычных действий раздела на последней части.
                 menu_keyboard = None
                 if response.png_image is not None:
@@ -1089,7 +1086,7 @@ def _send_vk_view(
                             chunks = image_fallback
                     else:
                         # Длинный текст и подпись ошибки должны целиком уложиться в сообщения.
-                        response = _send_vk_png(client, peer_id, response, logger, on_reply_sent=on_reply_sent)
+                        response = _send_vk_png(client, peer_id, response, logger)
                         chunks = render_vk_content(response.content, limit=limit)
             else:
                 keyboard = _optional_vk_inline_keyboard(response, logger, include_bound_actions)
@@ -1103,7 +1100,6 @@ def _send_vk_view(
                 confirmed_id, menu_delivered = _send_vk_view_replacement(
                     client, peer_id=peer_id, chunks=chunks, logger=logger,
                     sleeper=sleeper, keyboard=keyboard, menu_keyboard=menu_keyboard,
-                    on_reply_sent=on_reply_sent if multipart else None,
                 )
             elif len(chunks) == 1:
                 random_id = randint(1, 2_147_483_647)
@@ -1161,12 +1157,10 @@ def _send_vk_view(
                 return _send_vk_message(
                     client, peer_id=peer_id, response=response, logger=logger, sleeper=sleeper,
                     limit=limit, include_bound_actions=False, menu_keyboard=menu_keyboard,
-                    plain=True, on_reply_sent=on_reply_sent,
+                    plain=True,
                 )
         finally:
             retired = finish(confirmed_id)
-            if confirmed_id is not None and on_reply_sent is not None:
-                on_reply_sent()
             _clear_vk_managed_keyboards(client, peer_id, retired, logger)
 
     if confirmed_id is not None:
@@ -1191,19 +1185,18 @@ def _send_vk_view(
                 # Запоздалая доставка может пояснить отказ, но не заменяет более свежее меню.
                 _send_vk_message(client, peer_id=peer_id, response=IncomingResponse(delivery.unavailable),
                                  logger=logger, sleeper=sleeper, limit=limit, include_bound_actions=False,
-                                 menu_keyboard=None, on_reply_sent=on_reply_sent)
+                                 menu_keyboard=None)
                 return False, None
             recovery = IncomingResponse(delivery.unavailable, bound_actions=delivery.unavailable_actions)
             recovered_id, _ = _send_vk_view_replacement(
                 client, peer_id=peer_id, chunks=render_vk_content(recovery.content, limit=limit),
                 logger=logger, sleeper=sleeper, keyboard=_vk_screen_menu(recovery, enabled), menu_keyboard=None,
-                on_reply_sent=on_reply_sent,
             )
             return False, recovered_id is not None
         _, menu_delivered = _send_vk_message(
             client, peer_id=peer_id, response=IncomingResponse(delivery.unavailable, bound_actions=delivery.unavailable_actions),
             logger=logger, sleeper=sleeper, limit=limit, include_bound_actions=include_bound_actions,
-            menu_keyboard=menu_keyboard, on_reply_sent=on_reply_sent,
+            menu_keyboard=menu_keyboard,
         )
         return False, menu_delivered
     return False, menu_delivered
@@ -1213,7 +1206,6 @@ def _send_vk_view_replacement(
     client: Any, *, peer_id: int, chunks: tuple[VkChunk, ...],
     logger: logging.Logger, sleeper: Callable[[float], None], keyboard: str | None,
     menu_keyboard: str | None,
-    on_reply_sent: Callable[[], None] | None = None,
 ) -> tuple[str | None, bool | None]:
     """Публикует части с кнопками на последней и подтверждает финальный cmid."""
     menu_index = len(chunks) - (2 if keyboard is not None else 1)
@@ -1238,8 +1230,6 @@ def _send_vk_view_replacement(
         if not safe_send(publish, logger=logger, channel="VK", target_id=str(peer_id),
                          retry_delay_resolver=_vk_retry_delay, sleeper=sleeper):
             return None, menu_delivered
-        if on_reply_sent is not None:
-            on_reply_sent()
         if attached_menu:
             menu_delivered = True
     return confirmed_id, menu_delivered
@@ -1249,7 +1239,6 @@ def _send_vk_message(
     client: Any, *, peer_id: int, response: IncomingResponse, logger: logging.Logger,
     sleeper: Callable[[float], None], limit: int, include_bound_actions: bool | None,
     menu_keyboard: str | None, plain: bool = False, on_confirmed_reply: Callable[[], None] | None = None,
-    on_reply_sent: Callable[[], None] | None = None,
 ) -> tuple[bool, bool | None]:
     """Возвращает результаты доставки ответа и подходящей части с меню."""
     chunks = render_vk_content(response.content, limit=limit)
@@ -1304,8 +1293,6 @@ def _send_vk_message(
             )
             # Сбой отдельной подсказки не отменяет уже доставленный ответ.
             return index >= reply_chunk_count, menu_delivered
-        if on_reply_sent is not None:
-            on_reply_sent()
         if has_menu and index == menu_index:
             menu_delivered = True
         if index == reply_chunk_count - 1 and main_confirmed and on_confirmed_reply is not None:
@@ -1442,7 +1429,6 @@ def _create_vk_completion_handler(
     logger: logging.Logger,
     origin: IncomingEvent | None = None,
     deliver_menu: _DeliverMenu | None = None,
-    on_reply_sent: Callable[[], None] | None = None,
 ) -> ChannelCompletionHandler:
     """Создаёт callback фонового результата в исходный VK peer."""
 
@@ -1457,7 +1443,6 @@ def _create_vk_completion_handler(
             response=reply.response,
             logger=logger,
             deliver_menu=_menu_delivery_for_event(deliver_menu, origin, reply.response) if same_address else None,
-            on_reply_sent=on_reply_sent if same_address else None,
         )
 
     return notify

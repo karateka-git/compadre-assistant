@@ -598,7 +598,7 @@ class TelegramBotHelpersTest(unittest.TestCase):
         self.assertEqual(message.answers, ["Фото недоступно", "Фото недоступно"])
 
     def test_callback_ack_selects_opaque_token_and_removes_keyboard(self) -> None:
-        """Callback подтверждается до выбора и передаёт фактическую identity."""
+        """Выбор получает фактические ID, затем ACK предшествует ответу и очистке."""
         order: list[str] = []
 
         class Bot:
@@ -645,7 +645,7 @@ class TelegramBotHelpersTest(unittest.TestCase):
         )
         asyncio.run(aiogram.dispatcher.included_router.callback_handler(callback))
         event, token, completion, menu = processor.selected
-        self.assertEqual(order, ["select", "send", "ack", "edit"])
+        self.assertEqual(order, ["select", "ack", "send", "edit"])
         self.assertEqual((event.channel, event.chat_id, event.message_id, event.external_user_id),
                          ("telegram", "42", "callback-7", "99"))
         self.assertEqual((event.username, event.display_name, event.text),
@@ -719,7 +719,7 @@ class TelegramBotHelpersTest(unittest.TestCase):
         self.assertEqual(bot.answers, ["Кнопка недоступна", "Выполнено", "Кнопка недоступна"])
 
     def test_callback_keeps_background_reply_and_menu_update_path(self) -> None:
-        """Первая квитанция в исходном чате подтверждает нажатие до окончания выбора."""
+        """ACK предшествует ранней квитанции в исходный чат."""
         order = []
         other_reply_sent = threading.Event()
         answered = threading.Event()
@@ -784,7 +784,7 @@ class TelegramBotHelpersTest(unittest.TestCase):
                 await asyncio.sleep(0)
 
         asyncio.run(run())
-        self.assertEqual(order, ["Другой чат", "Фон", "ack", "Итог"])
+        self.assertEqual(order, ["Другой чат", "ack", "Фон", "Итог"])
         self.assertEqual(len(updates), 1)
         self.assertEqual(updates[0].address, ReplyAddress("telegram", "42"))
 

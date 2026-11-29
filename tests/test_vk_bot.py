@@ -247,8 +247,8 @@ class VkBotTest(unittest.TestCase):
         self.assertEqual(len(client.keyboards), 2)
         self.assertTrue(all(__import__("json").loads(value)["inline"] for value in client.keyboards))
 
-    def test_message_event_selects_only_payload_token_and_acks_after_the_reply(self) -> None:
-        """Callback подтверждается после отправки с фактическими ID VK."""
+    def test_message_event_selects_only_payload_token_and_acks_before_the_reply(self) -> None:
+        """После выбора callback подтверждается с фактическими ID VK до отправки."""
         seen = []
         order = []
 
@@ -272,7 +272,7 @@ class VkBotTest(unittest.TestCase):
                     completion(BackgroundReply(ReplyAddress("vk", "51"), IncomingResponse(text_content("Другой чат"))))
                     test.assertEqual(order, ["select", "send"])
                     completion(BackgroundReply(event.reply_address, IncomingResponse(text_content("Квитанция"))))
-                    test.assertEqual(order, ["select", "send", "send", "ack"])
+                    test.assertEqual(order, ["select", "send", "ack", "send"])
                     return IncomingResponse(text_content("Готово"))
 
                 def after_delivery(delivered):
@@ -305,7 +305,7 @@ class VkBotTest(unittest.TestCase):
         self.assertEqual(event.images, ())
         self.assertEqual(client.cleared, [(22, 44)])
         self.assertEqual(client.messages[-2:], [(22, "Готово"), (22, "Фон")])
-        self.assertEqual(order, ["select", "send", "ack", "send"])
+        self.assertEqual(order, ["select", "ack", "send", "send"])
 
         order.clear()
         _handle_update({"type": "message_event", "object": {
@@ -317,7 +317,7 @@ class VkBotTest(unittest.TestCase):
         self.assertEqual(seen[-1][1], "second")
         self.assertEqual(client.acks[-1], ("event-2", 33, 22))
         self.assertEqual(client.cleared[-1], (22, 45))
-        self.assertEqual(order, ["select", "send", "send", "ack", "send"])
+        self.assertEqual(order, ["select", "send", "ack", "send", "send"])
 
     def test_message_event_rejects_malformed_payload_and_cleanup_error_is_nonfatal(self) -> None:
         """Некорректный payload не исполняется; сбой очистки не теряет ответ."""

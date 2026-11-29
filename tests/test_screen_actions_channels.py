@@ -1,6 +1,7 @@
 """Один владелец экрана проходит настоящие входы и обе проекции каналов."""
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -1444,8 +1445,8 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(self.owner.selected), before)
                 self.assertEqual(self.last(channel), history)
 
-    async def test_callback_acknowledges_first_reply_before_following_parts(self):
-        """Длинный ответ снимает индикатор после первой принятой части."""
+    async def test_callback_acknowledges_before_any_part_of_reply(self):
+        """Подтверждение предшествует всем частям ответа и сбою доставки."""
         class LongReplyCapability(NeutralScreenCapability):
             def enter(self, context, event, arguments):
                 """Показывает кнопку отправки большого ответа."""
@@ -1465,7 +1466,7 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 operations = self.telegram_operations if channel == "telegram" else self.vk.operations
                 operations.clear()
                 self.assertEqual(await self.press(channel, *action), [None])
-                self.assertEqual(operations, ["send", "ack", "send", "send"])
+                self.assertEqual(operations, ["ack", "send", "send", "send"])
 
                 # Если выбор завершился ошибкой до ответа, индикатор всё равно снимается.
                 await self.send(channel, "/screens")
@@ -1489,7 +1490,7 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 with self.assertLogs(self.logger, level="ERROR"):
                     self.assertEqual(await self.press(channel, *action, event_id="failed-send"), [None])
                 self.assertEqual(await self.press(channel, *action, event_id="failed-send"), [])
-                self.assertEqual(operations, ["send", "ack"])
+                self.assertEqual(operations, ["ack", "send"])
 
     async def test_callback_edit_stays_selected_when_acknowledgement_fails(self):
         """Ошибка API подтверждения не повторяет доставленную редакцию или команду."""
@@ -1516,15 +1517,15 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                                             else (self.vk, "answer_message_event", reject_vk_ack))
                 with patch.object(instance, method, reject), self.assertLogs(self.logger, level="WARNING"):
                     await self.press(channel, *action, event_id="failed-ack")
-                self.assertEqual(operations, ["edit", "ack"])
+                self.assertEqual(operations, ["ack", "edit"])
                 self.assertEqual(await self.press(channel, *action, event_id="failed-ack"), [])
-                self.assertEqual(operations, ["edit", "ack"])
+                self.assertEqual(operations, ["ack", "edit"])
                 self.assertEqual(await self.press(channel, *action), ["Действие уже выбрано"])
-                self.assertEqual(operations, ["edit", "ack", "ack"])
+                self.assertEqual(operations, ["ack", "edit", "ack"])
                 self.assertEqual(len(self.owner.pages), pages_before + 1)
 
-    async def test_callback_delivers_receipt_and_acknowledges_before_background_work_then_cancels(self):
-        """Нажатие запускает задачу после квитанции, её можно отменить с нового экрана."""
+    async def test_callback_acknowledges_then_delivers_receipt_before_background_work(self):
+        """После подтверждения и квитанции задача запускается и доступна для отмены."""
         class SlowCapability(NeutralScreenCapability):
             def enter(self, context, event, arguments):
                 """Выводит действие, которое владелец выполняет в фоне."""
@@ -1557,7 +1558,7 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                     operations.clear()
                     self.assertEqual(await self.press(channel, *action), [None])
                     self.assertTrue(await asyncio.to_thread(started.wait, 5))
-                    self.assertEqual(operations, ["send", "ack", "work"])
+                    self.assertEqual(operations, ["ack", "send", "work"])
                     self.assertIn("Обработка началась.", self.last(channel)[0])
                     await self.choose_section(channel, "Отмена", "1001")
                     self.assertIn("Обработка отменена", self.last(channel)[0])
@@ -1566,6 +1567,72 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(await asyncio.to_thread(finished.wait, 5))
                 self.assertEqual(cancelled, [True])
 
+    async def test_same_chat_early_callback_replies_wait_for_one_acknowledgement(self):
+        """Две синхронные доставки ждут одного ACK, доставка другому чату независима."""
+        class EarlyReplyCapability(NeutralScreenCapability):
+            def enter(self, context, event, arguments):
+                """Показывает кнопку запуска прямой доставки через порт."""
+                return CapabilityResult(IncomingResponse(
+                    text_content("Готово"), suggested_actions=(ReplyAction("Запустить", "/note"),),
+                ))
+
+            def handle(self, context, event):
+                """Доставляет самостоятельный ответ и две квитанции исходному чату."""
+                context.delivery.send(ReplyAddress(event.channel, "1002"), IncomingResponse(text_content("Другой чат")))
+
+                def receipt(number):
+                    submitted[number].set()
+                    context.delivery.send(event.reply_address, IncomingResponse(text_content(f"Квитанция {number}")))
+
+                with ThreadPoolExecutor(2) as executor:
+                    deliveries = [executor.submit(receipt, number) for number in range(2)]
+                    for delivery in deliveries:
+                        delivery.result()
+                operations.append("work")
+                return CapabilityResult(IncomingResponse(text_content("Результат")))
+
+        for channel in ("telegram", "vk"):
+            with self.subTest(channel=channel):
+                self.open_channels({}, capabilities=(EarlyReplyCapability(),))
+                await self.send(channel, "/screens")
+                action = self.inline_action(channel, "Запустить")
+                operations = self.telegram_operations if channel == "telegram" else self.vk.operations
+                operations.clear()
+                started, release, *submitted = (Event() for _ in range(4))
+
+                async def telegram_ack(**_kwargs):
+                    started.set()
+                    await asyncio.to_thread(release.wait, 5)
+                    operations.append("ack")
+
+                vk_ack = self.vk.answer_message_event
+
+                def delayed_vk_ack(**kwargs):
+                    started.set()
+                    release.wait(5)
+                    vk_ack(**kwargs)
+
+                if channel == "telegram":
+                    self.telegram_acknowledge = telegram_ack
+                    press = asyncio.create_task(self.press(channel, *action))
+                else:
+                    self.vk.answer_message_event = delayed_vk_ack
+                    press = asyncio.create_task(asyncio.to_thread(
+                        lambda: asyncio.run(self.press(channel, *action)),
+                    ))
+                try:
+                    for signal in (started, *submitted):
+                        self.assertTrue(await asyncio.to_thread(signal.wait, 5))
+                    self.assertEqual(operations, ["send"])
+                    if channel == "telegram":
+                        self.assertIn("Другой чат", self.telegram[-1][1]["text"])
+                    else:
+                        self.assertIn("Другой чат", self.last(channel)[0])
+                finally:
+                    release.set()
+                    self.assertEqual(await asyncio.wait_for(press, 5), [None])
+                self.assertEqual(operations, ["send", "ack", "send", "send", "work", "send"])
+                self.assertIn("Результат", self.last(channel)[0])
 
     async def test_expense_category_pages_show_full_names_in_both_channels(self):
         """Список повторяет порядок кнопок при перелистывании и возврате к выбору."""
@@ -1651,6 +1718,44 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(check_page(4), last_text)
                 await choose(f"14. {second_name}"[:40])
                 self.assertIn(second_name, unescape(self.last(channel)[0]))
+
+    async def test_telegram_stepwise_expense_waits_for_ack_after_commit(self):
+        """Telegram показывает результат и семейные действия после ответа на ACK."""
+        channel = "telegram"
+        self.open_channels({}, capabilities=(create_family_capability(self.path, lambda ids: {}),))
+        for value in ("/family", "/family_create", "Дом"):
+            await self.send(channel, value)
+        for label in ("Расходы", "Добавить расход", "Ввести пошагово"):
+            await self.press(channel, *self.inline_action(channel, label))
+        await self.send(channel, "Такси")
+        await self.send(channel, "160")
+        await self.press(channel, *self.inline_action(channel, "Транспорт"))
+        save = self.inline_action(channel, "Сохранить")
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def delayed_ack(**_kwargs):
+            entered.set()
+            await release.wait()
+            self.telegram_operations.append("ack")
+
+        self.telegram_acknowledge = delayed_ack
+        self.telegram_operations.clear()
+        pressing = asyncio.create_task(self.press(channel, *save, event_id="family-expense"))
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            with connect_database(self.path) as db:
+                self.assertEqual([row[0] for row in db.execute("SELECT amount FROM family_expense_items")], [16000])
+            self.assertEqual(self.telegram_operations, [])
+        finally:
+            release.set()
+            self.assertEqual(await asyncio.wait_for(pressing, 5), [None])
+        self.assertEqual(self.telegram_operations, ["ack", "send"])
+        text, actions, _ = self.last(channel)
+        self.assertIn("Расход сохранён.", text)
+        self.assertIn("Покупки", dict(actions))
+        self.assertEqual(await self.press(channel, *save, event_id="family-expense"), [])
+        with connect_database(self.path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM family_expenses").fetchone()[0], 1)
 
 
 if __name__ == "__main__":
