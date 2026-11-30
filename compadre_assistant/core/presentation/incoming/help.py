@@ -115,6 +115,6 @@ def format_contextual_help(
     command("/help", ChatCommand.HELP.description)
     if snapshot.confirmations or snapshot.status != "complete":
         parts.append(compose_content("\n\n", confirmation.content))
-        if personal is not None and snapshot.status == "complete" and confirmation.actions:
+        if personal is not None:
             command("/confirm", "показать актуальные действия без выбора решения")
     return IncomingResponse(compose_content(*parts), actions=confirmation.actions)

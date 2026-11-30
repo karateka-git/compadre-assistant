@@ -23,7 +23,7 @@ from compadre_assistant.core.presentation.incoming.ports import (
     IncomingCapabilityPort, IncomingResponse, PendingInputContinuationPort,
     PendingInputResult, PendingInputOutcome, PendingInput,
     PendingConfirmation, ConfirmationQueryResult, PendingConfirmationQueryPort, ReplyAction, SectionActionsQueryPort,
-    ContextualCommandQueryPort,
+    ContextualCommandQueryPort, ScreenLinkQueryPort,
 )
 from compadre_assistant.capabilities.obsidian.presentation.commands import ObsidianCommand, ParsedObsidianCommand
 from compadre_assistant.capabilities.obsidian.presentation.commands import obsidian_descriptor
@@ -127,12 +127,12 @@ _APPROVAL_REPLIES = frozenset({"да", "yes", "y"})
 _REJECTION_REPLIES = frozenset({"нет", "no", "n"})
 
 
-_STATUS_ACTION = ReplyAction("Проверить состояние", ObsidianCommand.GITHUB_STATUS.value, scope=ActionScope.SECTION)
-_SYNC_ACTION = ReplyAction("Синхронизировать", ObsidianCommand.GITHUB_SYNC.value, scope=ActionScope.SECTION)
-_DISCONNECT_ACTION = ReplyAction("Отключить хранилище", ObsidianCommand.GITHUB_DISCONNECT.value, scope=ActionScope.SECTION)
-_REANALYZE_ACTION = ReplyAction("Повторить анализ", ObsidianCommand.REANALYZE.value, scope=ActionScope.SECTION)
-_CONFIRM_ACTION = ReplyAction("Подтверждения", "/confirm", scope=ActionScope.SECTION)
-_EXIT_ACTION = ReplyAction("Выйти из режима", "/exit", scope=ActionScope.SECTION,
+_STATUS_ACTION = ReplyAction("Проверить состояние", ObsidianCommand.GITHUB_STATUS.value, scope=ActionScope.SECTION, expose_command=True)
+_SYNC_ACTION = ReplyAction("Синхронизировать", ObsidianCommand.GITHUB_SYNC.value, scope=ActionScope.SECTION, expose_command=True)
+_DISCONNECT_ACTION = ReplyAction("Отключить хранилище", ObsidianCommand.GITHUB_DISCONNECT.value, scope=ActionScope.SECTION, expose_command=True)
+_REANALYZE_ACTION = ReplyAction("Повторить анализ", ObsidianCommand.REANALYZE.value, scope=ActionScope.SECTION, expose_command=True)
+_CONFIRM_ACTION = ReplyAction("Подтверждения", "/confirm", scope=ActionScope.SECTION, expose_command=True)
+_EXIT_ACTION = ReplyAction("Выйти из режима", "/exit", scope=ActionScope.SECTION, expose_command=True,
                            purpose=ActionPurpose.NAVIGATION, destination=ScreenDestination("main"))
 
 _WAITING_ACTIONS = (CANCEL_SECTION_ACTION, HELP_SECTION_ACTION)
@@ -157,13 +157,14 @@ class _PendingDecisions:
         """
         confirmations = [
             PendingConfirmation("obsidian", "proposal", proposal.id, proposal.version,
-                                origin, _proposal_actions(proposal))
+                                origin, _proposal_actions(proposal), _proposal_description(proposal))
             for proposal in self.proposals
         ]
         if self.operation is not None:
             pending = self.operation
             confirmations.append(PendingConfirmation(
                 "obsidian", pending.action.value, pending.id, pending.version, origin, _vault_operation_actions(pending),
+                _vault_description(pending),
             ))
         return ConfirmationQueryResult("complete" if self.complete else "unavailable", tuple(confirmations))
 
@@ -176,7 +177,7 @@ def _is_confirmation_reply(text: str) -> bool:
 
 class ObsidianMessageHandler(
     IncomingCapabilityPort, PendingInputContinuationPort, PendingConfirmationQueryPort, SectionActionsQueryPort,
-    ContextualCommandQueryPort,
+    ContextualCommandQueryPort, ScreenLinkQueryPort,
 ):
     """Обрабатывает текст, команды и подтверждения возможности Obsidian."""
 
@@ -291,8 +292,7 @@ class ObsidianMessageHandler(
             actions += response.actions
         if pending.operation is not None:
             operation = pending.operation
-            label = "замены" if operation.action is VaultConfirmationAction.REPLACE else "отключения"
-            lines.append(f"Ожидает подтверждения {label} хранилища. Ожидание действует 10 минут с момента создания.")
+            lines.append(_vault_description(operation) + " Ожидание действует 10 минут с момента создания.")
             actions += _vault_operation_actions(operation)
         if not pending.complete:
             lines.append("Не удалось прочитать все запросы. Открой «Подтверждения», чтобы попробовать снова.")
@@ -309,9 +309,20 @@ class ObsidianMessageHandler(
                 lines.append(response.content)
                 links = response.suggested_actions
         response = IncomingResponse(
-            join_content("\n", lines), actions=actions, suggested_actions=section_actions + links,
+            join_content("\n", lines), actions=actions, manual_screen=True, suggested_actions=section_actions + links,
         )
         return CapabilityResult(_with_short_answer_hint(response, pending.as_query_result(address)))
+
+    def link_available(self, user_id: int, address: ReplyAddress, url: str, revision: str) -> bool:
+        """Проверяет ссылку и прежний пользовательский код текущего подключения GitHub."""
+        starter = self._github_connection_starter
+        if starter is None:
+            return False
+        if revision == "installation":
+            return url == starter.installation_url
+        current = starter.get_pending(user_id, PendingOrigin(address.channel, address.chat_id))
+        auth = current.authorization if current else None
+        return bool(auth and auth.verification_uri == url and revision == "device:" + auth.user_code)
 
     def visible_mode_commands(
         self, app_user: AppUser, address: ReplyAddress, mode_revision: int,
@@ -385,7 +396,7 @@ class ObsidianMessageHandler(
                         and not context.pending_inputs.expired(current)):
                     return CapabilityResult(IncomingResponse(text_content(
                         "В этом чате ожидается ввод от другого участника. Дождись завершения его шага."
-                    ), suggested_actions=(HELP_SECTION_ACTION,)))
+                    ), manual_screen=True, suggested_actions=(HELP_SECTION_ACTION,)))
                 context.pending_inputs.begin(event.reply_address, "obsidian", "reanalyze_article",
                                              app_user_id=context.app_user.id, required_mode="obsidian",
                                              value_label="ID статьи Obsidian", retry_command="/reanalyze",
@@ -393,7 +404,7 @@ class ObsidianMessageHandler(
             return CapabilityResult(IncomingResponse(text_content(
                 "Укажи числовой ID статьи для повторного анализа. "
                 "Ожидание действует 10 минут."
-            ), suggested_actions=_WAITING_ACTIONS))
+            ), manual_screen=True, suggested_actions=_WAITING_ACTIONS))
         return self._handle(context, event)
 
     def continue_input(
@@ -412,18 +423,18 @@ class ObsidianMessageHandler(
         if pending.input_kind != "reanalyze_article":
             return PendingInputResult(IncomingResponse(text_content(
                 "Ожидание ID недоступно. Начни повторный анализ заново."
-            ), suggested_actions=(_REANALYZE_ACTION, HELP_SECTION_ACTION)), PendingInputOutcome.COMPLETE)
+            ), manual_screen=True, suggested_actions=(_REANALYZE_ACTION, HELP_SECTION_ACTION)), PendingInputOutcome.COMPLETE)
         value = event.text.strip()
         if not _valid_article_id(value):
             return PendingInputResult(IncomingResponse(text_content(
                 "Не удалось распознать ID статьи. Введи числовой ID или отмени ввод "
                 "кнопкой отмены. Ожидание ID продолжается."
-            ), suggested_actions=_WAITING_ACTIONS), PendingInputOutcome.RETRY)
+            ), manual_screen=True, suggested_actions=_WAITING_ACTIONS), PendingInputOutcome.RETRY)
         article = self._article_url_use_case.get_saved_for_user(int(value), context.app_user.id)
         if article is None:
             return PendingInputResult(IncomingResponse(text_content(
                 "Статья недоступна в этом профиле. Введи другой ID или отмени ввод."
-            ), suggested_actions=_WAITING_ACTIONS), PendingInputOutcome.RETRY)
+            ), manual_screen=True, suggested_actions=_WAITING_ACTIONS), PendingInputOutcome.RETRY)
         if self._obsidian_confirmation_service is not None:
             active = self._obsidian_confirmation_service.get_active_for_article(
                 app_user_id=context.app_user.id, article_id=article.id or 0
@@ -432,7 +443,7 @@ class ObsidianMessageHandler(
                 return PendingInputResult(IncomingResponse(text_content(
                     "Для этой статьи уже ожидается действие. Заверши его в исходном чате "
                     "перед повторным анализом. Введи другой ID или отмени ввод."
-                ), suggested_actions=_WAITING_ACTIONS), PendingInputOutcome.RETRY)
+                ), manual_screen=True, suggested_actions=_WAITING_ACTIONS), PendingInputOutcome.RETRY)
 
         def analyze() -> IncomingResponse:
             """Отправляет квитанцию после принятия ID и повторяет предметные проверки."""
@@ -451,9 +462,9 @@ class ObsidianMessageHandler(
         address = event.reply_address
 
         def complete(result: ObsidianMessageResult) -> None:
-            """Оформляет предметный результат до передачи независимой доставке."""
+            """Оформляет результат без обращения к закрытому соединению исходного запроса."""
             if delivery is not None:
-                delivery.send(address, self._result_response(result, address))
+                delivery.send(address, _present_result(result))
 
         text = event.text if arguments is None else arguments
         if delivery is not None and should_acknowledge(text):
@@ -486,11 +497,11 @@ class ObsidianMessageHandler(
         pending = self._read_pending_decisions(user_id, PendingOrigin(address.channel, address.chat_id))
         try:
             vault = self._selected_vault(user_id)
-            response = replace(response, suggested_actions=response.suggested_actions + self._section_actions(vault, pending))
+            response = replace(response, manual_screen=True, suggested_actions=response.suggested_actions + self._section_actions(vault, pending))
         except Exception:
             # Сбой чтения действий после операции не должен скрывать её итог.
             LOGGER.exception("Could not read actions after Obsidian operation")
-            response = replace(response, suggested_actions=response.suggested_actions + (_CONFIRM_ACTION, HELP_SECTION_ACTION))
+            response = replace(response, manual_screen=True, suggested_actions=response.suggested_actions + (_CONFIRM_ACTION, HELP_SECTION_ACTION))
         return _with_short_answer_hint(response, pending.as_query_result(address))
 
     def _selected_vault(self, app_user_id: int) -> ObsidianVault | None:
@@ -1664,7 +1675,7 @@ def _present_result(result: ObsidianMessageResult) -> IncomingResponse:
         actions += _vault_operation_actions(pending)
     content = (text_content(result.text_override) if result.text_override is not None
                else format_obsidian_message_result(result))
-    return IncomingResponse(content, result.error, actions, suggested_actions=_github_link_actions(result))
+    return IncomingResponse(content, result.error, actions, manual_screen=True, suggested_actions=_github_link_actions(result))
 
 
 def _github_link_actions(result: ObsidianMessageResult) -> tuple[ReplyAction, ...]:
@@ -1673,14 +1684,32 @@ def _github_link_actions(result: ObsidianMessageResult) -> tuple[ReplyAction, ..
     if (result.type in (ObsidianResultType.GITHUB_CONNECT_STARTED, ObsidianResultType.GITHUB_CONNECT_ALREADY_PENDING)
             and connection is not None and connection.authorization is not None):
         label, url = "Авторизовать GitHub", connection.authorization.verification_uri
+        revision = "device:" + connection.authorization.user_code
     elif result.installation_url:
         label, url = "Открыть настройки GitHub App", result.installation_url
+        revision = "installation"
     else:
         return ()
     try:
-        return (ReplyAction(label, url=url),)
+        return (ReplyAction(label, url=url, url_revision=revision),)
     except ValueError:
         return ()
+
+
+def _proposal_description(proposal: ObsidianProposal) -> str:
+    action = {
+        ObsidianProposalAction.ADD: "Создать заметку", ObsidianProposalAction.UPDATE: "Обновить заметку",
+        ObsidianProposalAction.SKIP: "Завершить разбор без изменений",
+    }.get(proposal.action, "Проверить предложение")
+    target = f" «{proposal.target_path}»" if proposal.target_path else ""
+    return f"{action}{target} по статье №{proposal.article_id}."
+
+
+def _vault_description(pending: VaultActionConfirmation) -> str:
+    target = pending.replacement
+    if pending.action is VaultConfirmationAction.REPLACE and target:
+        return f"Заменить хранилище на {target.owner}/{target.repository} ({target.root_path or '/'})."
+    return "Отключить текущее хранилище заметок."
 
 
 def _proposal_actions(proposal: ObsidianProposal) -> tuple[ConfirmationAction, ...]:

@@ -1,5 +1,6 @@
 """Проверяет текстовые последовательности через процессор и настоящую SQLite."""
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import re
@@ -336,6 +337,8 @@ class TextCommandSequencesTest(unittest.TestCase):
         event = IncomingEvent("telegram", "1001", "callback", "выбор", "1001")
 
         entered = self.send("/ai", **address)
+        entered.after_delivery(True)
+        event = replace(event, callback_message_id="15")
         button = next(action for action in entered.bound_actions if action.label == "Задать вопрос")
         selected = self.processor.select_action(event, button.token)
         self.assertIn("Введи один вопрос", response_text(selected))
@@ -343,10 +346,12 @@ class TextCommandSequencesTest(unittest.TestCase):
         self.assertEqual(self.model.answer.call_args.kwargs["question"], "Вопрос из кнопки")
 
         entered = self.send("/ai", **address)
+        entered.after_delivery(True)
+        event = replace(event, callback_message_id="18", message_id="second-click")
         button = next(action for action in entered.bound_actions if action.label == "Задать вопрос")
         self.say("/exit", **address)
         rejected = self.processor.select_action(event, button.token)
-        self.assertIn("больше недоступна", response_text(rejected))
+        self.assertEqual(rejected.callback_outcome.value, "stale_menu")
         self.assertEqual(self.model.answer.call_count, 1)
 
     def test_text_confirmation_makes_visible_old_button_unusable(self):
@@ -358,19 +363,21 @@ class TextCommandSequencesTest(unittest.TestCase):
         self.say("/obsidian", **address)
         response = self.send("/vault_disconnect", **address)
         self.assertTrue(response.bound_actions)
+        response.after_delivery(True)
         old_button = response.bound_actions[0]
         cancel = next(action.command for action in response.actions if action.command.endswith(" no"))
         self.say(cancel, **address)
         self.assertFalse(self.manager.disconnect_pending)
         self.assertIsNotNone(self.manager.selected)
-        event = IncomingEvent("telegram", "1001", "old-click", "выбор", "1001")
+        event = IncomingEvent("telegram", "1001", "old-click", "выбор", "1001", callback_message_id="15")
         selected = self.processor.select_action(event, old_button.token)
         self.assertIn("больше недоступна", response_text(selected))
         self.assertFalse(self.manager.disconnect_pending)
         self.assertIsNotNone(self.manager.selected)
 
         fresh = self.send("/vault_disconnect", **address)
+        fresh.after_delivery(True)
         cancel_button = fresh.bound_actions[1]
-        self.processor.select_action(event, cancel_button.token)
+        self.processor.select_action(replace(event, callback_message_id="19", message_id="fresh-click"), cancel_button.token)
         self.assertFalse(self.manager.disconnect_pending)
         self.assertIsNotNone(self.manager.selected)

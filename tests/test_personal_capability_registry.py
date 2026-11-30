@@ -56,7 +56,7 @@ class PersonalCapabilityRegistryTest(unittest.TestCase):
         self.assertIn("нет доступных разделов", first.entry_hint())
         self.assertFalse(any(item.effective for item in first.access))
         self.assertIsNotNone(second.by_command("/example"))
-        self.assertIn("Выбери", second.entry_hint())
+        self.assertIn("Доступные разделы: пример", second.entry_hint())
         self.assertIsNotNone(registry.by_id("example"))
         with self.assertRaises(FrozenInstanceError):
             first.access = ()

@@ -127,7 +127,9 @@ class MenuLifecycleTest(unittest.TestCase):
             response = self.send(self.telegram, "/confirm")
             self.assertNotIn("/confirm core identity 4 1 yes", response_text(response))
             self.assertEqual([action.command for action in response.actions], ["/confirm core identity 4 1 yes"])
-            self.assertIn("/confirm core identity 4 1 yes", response_text(self.send(self.telegram, "/help")))
+            help_text = response_text(self.send(self.telegram, "/help"))
+            self.assertIn("Подтвердить", help_text)
+            self.assertNotIn("/confirm core identity", help_text)
         with patch.object(IncomingMessageDispatcher, "_confirmation_snapshot",
                           return_value=ConfirmationQueryResult("unavailable", ())):
             self.processor.reconcile_menus(self.updates.append)

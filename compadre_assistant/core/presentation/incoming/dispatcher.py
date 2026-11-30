@@ -7,7 +7,7 @@ from enum import StrEnum
 import logging
 
 from compadre_assistant.core.presentation.message_content import (
-    MessageContent, code_span, compose_content, confirmation_action_paragraph, text_content,
+    MessageContent, code_span, compose_content, text_content,
 )
 from compadre_assistant.core.presentation.incoming.commands import PROFILE_COMMANDS, ChatCommand, ParsedChatCommand
 from compadre_assistant.core.presentation.incoming.action_contracts import ActionPurpose, ActionScope, SectionMenuDelivery
@@ -25,7 +25,7 @@ from compadre_assistant.core.presentation.incoming.ports import (
     PendingConfirmation, ConfirmationQueryResult, PendingConfirmationQueryPort, CommandMenu,
     CommandMenuUpdate, CommandMenuUpdateHandler, ReplyAction,
     CapabilityHelp, CommandSuggestion, ContextualCommandQueryPort, HelpSection,
-    PreparedResult, ReplyActionRecoveryPort, ResponseView, SectionActionsQueryPort,
+    PreparedResult, ReplyActionRecoveryPort, ResponseView, ScreenLinkQueryPort, SectionActionsQueryPort,
 )
 from compadre_assistant.core.presentation.incoming.pending_input import PendingInput, PendingInputStore
 from compadre_assistant.core.presentation.incoming.registry import CapabilityRegistry
@@ -620,9 +620,11 @@ class IncomingMessageDispatcher:
         """Разрешает ручной выбор и помощь по одному подтверждённому набору."""
         store = self._response_actions
         actions = ()
+        context = None
         if store is not None:
             try:
-                actions = store.screen_actions(event, self.action_context(event))
+                context = self.action_context(event)
+                actions = store.screen_actions(event, context)
             except Exception:
                 LOGGER.warning("Could not verify manual screen context", exc_info=True)
 
@@ -636,6 +638,7 @@ class IncomingMessageDispatcher:
             return hint(text_content("Экран для выбора недоступен. Введи /help и открой нужный раздел."))
         commands: dict[str, BoundReplyAction] = {}
         action_number = 0
+        requested = " ".join(("/screen", *parsed.arguments.split())) if parsed.command == ChatCommand.SCREEN else None
         for action in actions:
             if action.pick_number is not None:
                 name = f"/screen pick {action.pick_number}"
@@ -644,12 +647,28 @@ class IncomingMessageDispatcher:
             else:
                 action_number += 1
                 name = f"/screen action {action_number}"
+            if action.url_revision:
+                owner = self._registry.by_id(context.mode_id) if context and context.mode_id else None
+                try:
+                    available = (isinstance(owner, ScreenLinkQueryPort) and context.app_user_id and action.url and
+                                 owner.link_available(context.app_user_id, event.reply_address, action.url, action.url_revision))
+                except Exception:
+                    LOGGER.exception("Could not verify screen link")
+                    available = False
+                if not available:
+                    if name == requested:
+                        return hint(text_content("Эта ссылка больше недоступна. Открой раздел заново и повтори запрос ссылки."))
+                    continue
             if name in commands:
                 return hint(text_content("На экране неоднозначные варианты. Открой раздел заново."))
             commands[name] = action
         if parsed.command == ChatCommand.HELP:
             lines = [text_content("Доступные команды этого экрана")]
+            previous_description = None
             for name, action in commands.items():
+                if action.confirmation_description and action.confirmation_description != previous_description:
+                    lines.append(text_content("\n" + action.confirmation_description))
+                previous_description = action.confirmation_description
                 lines.append(compose_content("\n", code_span(name), " — ", action.label))
             pending = self._pending_for_event(event)
             direct = set(commands)
@@ -671,8 +690,7 @@ class IncomingMessageDispatcher:
                             if item.name == name and (item.parameters or name not in direct):
                                 lines.append(compose_content("\n", code_span(item.usage), " — ", item.description))
             return hint(compose_content(*lines))
-        name = " ".join(("/screen", *parsed.arguments.split()))
-        selected = commands.get(name)
+        selected = commands.get(requested)
         if selected is None:
             return hint(text_content("Такого выбора на этой странице нет. Введи /help для доступных команд."))
         if selected.url is not None:
@@ -1804,7 +1822,7 @@ class IncomingMessageDispatcher:
             context = self._command_context(event, known_user=user)
         personal, mode_id, pending, snapshot, active_help, section_actions = context
         response = format_contextual_help(
-            personal, mode_id, pending, snapshot, self._confirmation_response(snapshot, show_commands=True),
+            personal, mode_id, pending, snapshot, self._confirmation_response(snapshot, for_help=True),
             active_help=active_help, allow_link=self._profile_link_allowed(event),
         )
         common_screen = mode_id is None or (pending is not None and pending.owner_id == "core")
@@ -2081,14 +2099,14 @@ class IncomingMessageDispatcher:
         return ConfirmationQueryResult("complete" if complete else "unavailable", tuple(confirmations))
 
     @staticmethod
-    def _confirmation_response(result: ConfirmationQueryResult, *, show_commands: bool = False) -> IncomingResponse:
+    def _confirmation_response(result: ConfirmationQueryResult, *, for_help: bool = False) -> IncomingResponse:
         """Показывает обе стороны каждого решения с явной оговоркой неполноты."""
         if not result.confirmations:
             return IncomingResponse(text_content(
                 "В этом чате нет действий, которые нужно подтвердить."
                 if result.status == "complete" else
                 "Не удалось получить полный список действий для подтверждения. Попробуй позже."
-            ), suggested_actions=() if show_commands else (
+            ), suggested_actions=() if for_help else (
                 ((_CONFIRM_SCREEN_ACTION,) if result.status != "complete" else ()) + (_HELP_SCREEN_ACTION,)
             ))
         prefix = ("Список действий неполный: часть источников подтверждений недоступна.\n"
@@ -2104,10 +2122,8 @@ class IncomingMessageDispatcher:
                 lines.append(marker + action.label)
                 actions.append(replace(action, label=(marker + action.label)[:40]) if several else action)
         content = text_content("\n".join(lines))
-        if show_commands:
-            content = MessageContent((*content.blocks, *(confirmation_action_paragraph(action) for action in actions)))
         return IncomingResponse(content, actions=tuple(actions),
-                                suggested_actions=() if show_commands else (_HELP_SCREEN_ACTION,))
+                                suggested_actions=() if for_help else (_HELP_SCREEN_ACTION,))
 
     def _save_name(
         self,

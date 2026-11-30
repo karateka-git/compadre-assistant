@@ -500,7 +500,7 @@ class ResponseActionStore:
                     description.scope, description.purpose, description.destination, description.url,
                     description.pick_number,
                     description.command if description.expose_command or description.command in ("/help", "/cancel")
-                    else None,
+                    else None, description.url_revision, confirmation.description if confirmation else "",
                 ))
             return tuple(result)
 

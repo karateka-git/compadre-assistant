@@ -116,6 +116,7 @@ class ReplyAction:
     callback_in_menu: bool = False
     pick_number: int | None = None  # Номер выбираемой строки, напечатанный владельцем в тексте.
     expose_command: bool = False  # Команда этой кнопки пригодна для дословного ручного ввода.
+    url_revision: str | None = None  # Версия ограниченной по времени ссылки у владельца.
 
     def __post_init__(self) -> None:
         """Проверяет единственность цели и явный контекст нового перехода.
@@ -126,6 +127,8 @@ class ReplyAction:
         """
         if self.url is None and not self.command.strip():
             raise ValueError("action must have a command or URL target")
+        if self.url_revision is not None and (self.url is None or not self.url_revision.strip()):
+            raise ValueError("link revision requires an HTTP(S) URL and a non-empty revision")
         if self.url is not None:
             parsed = urlsplit(self.url)
             if self.command or parsed.scheme not in {"http", "https"} or not parsed.hostname:
@@ -195,6 +198,8 @@ class BoundReplyAction:
     url: str | None = None
     pick_number: int | None = None  # Сохраняет соответствие номеру строки при привязке.
     public_command: str | None = None  # Проверенная пользовательская команда для справки.
+    url_revision: str | None = None
+    confirmation_description: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -368,6 +373,15 @@ class HandlerContext:
     # Ревизия режима владельца, уже выбранного в этом чате. При входе её ещё нет.
     mode_revision: int | None = None
     action_layout: ActionLayoutLimits = ActionLayoutLimits()
+
+
+@runtime_checkable
+class ScreenLinkQueryPort(Protocol):
+    """Проверяет ссылку текущего экрана перед её повторной выдачей вручную."""
+
+    def link_available(self, user_id: int, address: ReplyAddress, url: str, revision: str) -> bool:
+        """Сверяет назначение и редакцию ссылки в исходном чате без начала новой операции."""
+        ...
 
 
 @runtime_checkable

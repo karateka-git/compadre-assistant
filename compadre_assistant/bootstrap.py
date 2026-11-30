@@ -824,14 +824,21 @@ class ChannelMessageProcessor:
                                 chat_mode_repository=SQLiteChatModeRepository(background_connection),
                                 capability_preference_repository=SQLiteUserCapabilityPreferenceRepository(background_connection),
                             )
-                            if background_dispatcher.action_context(origin) == completion_context:
+                            current = background_dispatcher.action_context(origin)
+                            if not completion_context.same_access(current):
+                                return
+                            if current == completion_context:
                                 response = background_dispatcher.resume_navigation(origin, response)
                                 response = background_dispatcher.bind_response_actions(
                                     origin, response, action_store, view_origin=completion_context,
                                     generation=generation, expected_context=completion_context,
                                 )
+                            else:
+                                response = replace(response, manual_screen=False, suggested_actions=(), actions=(),
+                                                   preserve_manual_screen=True, preserve_source_actions=True)
                     except Exception:
                         LOGGER.exception("Could not bind background response actions")
+                        return
                 response = replace(response, suggested_actions=tuple(
                     action for action in response.suggested_actions if action.url is None
                 ))

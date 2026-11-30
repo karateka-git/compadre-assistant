@@ -28,8 +28,13 @@ class ReplySuggestionsTest(unittest.TestCase):
         fixture = ContextualHelpTest()
         fixture.setUp()
         user = AppUser(23, "Имя")
-        fixture.identity.resolve.side_effect = [None, None, user, user, user]
-        fixture.identity.register_with_name.return_value = user
+        fixture.identity.resolve.return_value = None
+
+        def register(*args, **kwargs):
+            fixture.identity.resolve.return_value = user
+            return user
+
+        fixture.identity.register_with_name.side_effect = register
 
         event = replace(_event("/register", "123"), external_user_id="123")
         fixture.dispatcher.execute(event)
@@ -54,7 +59,7 @@ class ReplySuggestionsTest(unittest.TestCase):
         response = ask.handle(HandlerContext(AppUser(23, "Имя"), pending_inputs=Mock()),
                               _event("/ask вопрос")).response
         self.assertEqual(response.suggested_actions,
-                         (ReplyAction("Задать вопрос", "/ask", scope=ActionScope.SECTION), HELP_SECTION_ACTION))
+                         (ReplyAction("Задать вопрос", "/ask", scope=ActionScope.SECTION, expose_command=True), HELP_SECTION_ACTION))
         self.assertIn("начни ввод заново", content_text(response.content))
         self.assertNotIn("/ask", "".join(part.text for part in render_telegram_content(response.content)))
         self.assertNotIn("/ask", "".join(part.text for part in render_vk_content(response.content)))
@@ -131,7 +136,8 @@ class ReplySuggestionsTest(unittest.TestCase):
         help_response = fixture.dispatcher.execute(_event("/help"))
         for action in response.actions:
             self.assertNotIn(action.command, content_text(response.content))
-            self._assert_command_visible_in_channels(help_response, action.command)
+            self.assertNotIn(action.command, content_text(help_response.content))
+            self._assert_command_visible_in_channels(help_response, action.label)
 
     def _assert_command_visible_in_channels(self, response, command: str) -> None:
         """Проверяет текстовый путь при отсутствии кнопок ответа в каналах."""

@@ -179,7 +179,7 @@ class ContextualHelpTest(unittest.TestCase):
         self.assertIn("/cancel", text)
 
     def test_confirmations_complete_incomplete_and_pre_profile(self):
-        """Адресные команды отделены; голая confirm требует профиля и полного снимка."""
+        """Справка называет решения и разрешает профилю перечитать неполный список."""
         self.rebind()
         self.modes.save(ChatMode(self.key, "obsidian"))
         for registered, complete in ((True, True), (True, False), (False, True)):
@@ -187,9 +187,10 @@ class ContextualHelpTest(unittest.TestCase):
                 self.identity.resolve.return_value = AppUser(23, "Имя") if registered else None
                 self.obsidian.query.return_value = ConfirmationQueryResult("complete" if complete else "unavailable")
                 text = self.send()
-                self.assertIn("/confirm core identity 4 1 yes", text)
-                self.assertIn("/confirm core identity 4 1 no", text)
-                self.assertEqual("/confirm —" in text, registered and complete)
+                self.assertIn("Перенести аккаунт", text)
+                self.assertIn("Отменить перенос", text)
+                self.assertNotIn("/confirm core identity", text)
+                self.assertEqual("/confirm —" in text, registered)
                 self.assertEqual("неполный" in text, not complete)
         self.identity.confirm_rebind.assert_not_called()
         self.identity.cancel_rebind.assert_not_called()
@@ -226,13 +227,13 @@ class ContextualHelpTest(unittest.TestCase):
         self.assertIn("/cancel", self.send(chat="adjacent"))
         self.assertNotIn("/cancel", self.send(channel="vk"))
 
-    def test_empty_incomplete_snapshot_does_not_offer_bare_confirmation(self):
+    def test_empty_incomplete_snapshot_offers_reread_without_decision(self):
         """Неудачный опрос без известных действий остаётся явной неполнотой."""
         self.modes.save(ChatMode(self.key, "obsidian"))
         self.obsidian.query.return_value = ConfirmationQueryResult("unavailable")
         text = self.send()
         self.assertIn("Не удалось получить полный список", text)
-        self.assertNotIn("/confirm", text)
+        self.assertIn("/confirm — показать актуальные действия без выбора решения", text)
 
     def test_saved_one_shot_is_not_an_active_mode(self):
         """Сохранённый одноразовый режим даёт выход и рабочие входы."""

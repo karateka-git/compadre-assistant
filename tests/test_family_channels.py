@@ -1873,7 +1873,9 @@ class FamilyChannelsTest(unittest.TestCase):
             now += 599
             listed = self._send(processor, self.guest, "/confirm")
             self.assertIn(self._decision(pending), [action.command for action in listed.actions])
-            self.assertIn(self._decision(pending), response_text(self._send(processor, self.guest, "/help")))
+            help_text = response_text(self._send(processor, self.guest, "/help"))
+            self.assertIn("Выйти из семьи", help_text)
+            self.assertNotIn(self._decision(pending), help_text)
             now += 1
             self.assertNotIn(self._decision(pending), response_text(self._send(processor, self.guest, "/confirm")))
             self.assertIn("Подтверждение недоступно", response_text(self._send(
