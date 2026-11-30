@@ -254,6 +254,8 @@ class PersonalCapabilityRegistry:
 
     def entry_hint(self) -> str:
         """Предлагает выбрать раздел из меню с проверенными правами профиля."""
-        if not any(entry.effective for entry in self.access):
+        labels = [entry.descriptor.display_name or entry.descriptor.entry.description
+                  for entry in self.access if entry.effective]
+        if not labels:
             return "Сейчас нет доступных разделов."
-        return "Выбери, что сделать дальше."
+        return "Доступные разделы: " + ", ".join(labels) + "."

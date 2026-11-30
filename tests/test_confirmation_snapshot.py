@@ -104,12 +104,17 @@ class ConfirmationSnapshotTest(unittest.TestCase):
     def test_complete_multiple_is_read_only_and_contains_both_choices(self):
         """Полный просмотр объединяет решения, не исполняя ни одного."""
         self.identity.get_pending_rebind.return_value = self.rebind()
-        self.capability.query.return_value = ConfirmationQueryResult("complete", (self.pending(),))
+        pending = replace(self.pending(), description="Изменить название проекта.")
+        self.capability.query.return_value = ConfirmationQueryResult("complete", (pending,))
         response = self.send()
         self.assertEqual(len(response.actions), 4)
+        self.assertIn("1. Перенести аккаунт", response_text(response))
+        self.assertIn("2. Изменить название проекта", response_text(response))
+        self.assertEqual([item.label.split()[0] for item in response.actions], ["1.", "1.", "2.", "2."])
         for action in response.actions:
             self.assertNotIn(action.command, response_text(response))
-            self.assertIn(action.command, response_text(self.send("/help")))
+            self.assertNotIn(action.command, response_text(self.send("/help")))
+            self.assertIn(action.label, response_text(self.send("/help")))
         self.assertNotIn("неполный", response_text(response))
         self.identity.confirm_rebind.assert_not_called()
         self.identity.cancel_rebind.assert_not_called()
@@ -375,7 +380,9 @@ class ObsidianConfirmationChannelTest(unittest.TestCase):
                     command = f"/confirm obsidian proposal {proposal.id} {proposal.version} no"
                     self.assertNotIn(command, "".join(part.text for part in render(report.content)))
                     help_response = processor(replace(event, text="/help"))
-                    self.assertIn(command, "".join(part.text for part in render(help_response.content)))
+                    help_text = "".join(part.text for part in render(help_response.content))
+                    self.assertNotIn(command, help_text)
+                    self.assertIn("/confirm", help_text)
                     decided = processor(replace(event, text=command))
                 self.assertIn("Предложение отменено", response_text(decided))
                 service.cancel.assert_called_once_with(

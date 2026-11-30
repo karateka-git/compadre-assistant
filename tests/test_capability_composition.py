@@ -416,7 +416,7 @@ class ObsidianEntryStateTest(unittest.TestCase):
         manager.disconnect_pending = True
         response = handler.enter(context, event, "").response
         self.assertIn("octocat/changed", response_text(response))
-        self.assertIn("отключения", response_text(response))
+        self.assertIn("Отключить текущее хранилище", response_text(response))
         self.assertEqual(len(response.actions), 2)
         self.assertTrue(manager.disconnect_pending)
         self.assertFalse(manager.replacement_pending)

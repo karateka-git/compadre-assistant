@@ -33,6 +33,11 @@ class CapabilityCommand:
     parameters: tuple[CommandParameter, ...]
     description: str
 
+    @property
+    def usage(self) -> str:
+        """Собирает синтаксис для ручного ввода из параметров, объявленных владельцем."""
+        return " ".join((self.name, *(parameter.syntax for parameter in self.parameters)))
+
 
 @dataclass(frozen=True, slots=True)
 class HelpSection:
@@ -109,6 +114,9 @@ class ReplyAction:
     url: str | None = None
     menu_revision: str | None = None  # Привязка нижней кнопки к показанной редакции данных.
     callback_in_menu: bool = False
+    pick_number: int | None = None  # Номер выбираемой строки, напечатанный владельцем в тексте.
+    expose_command: bool = False  # Команда этой кнопки пригодна для дословного ручного ввода.
+    url_revision: str | None = None  # Версия ограниченной по времени ссылки у владельца.
 
     def __post_init__(self) -> None:
         """Проверяет единственность цели и явный контекст нового перехода.
@@ -119,6 +127,8 @@ class ReplyAction:
         """
         if self.url is None and not self.command.strip():
             raise ValueError("action must have a command or URL target")
+        if self.url_revision is not None and (self.url is None or not self.url_revision.strip()):
+            raise ValueError("link revision requires an HTTP(S) URL and a non-empty revision")
         if self.url is not None:
             parsed = urlsplit(self.url)
             if self.command or parsed.scheme not in {"http", "https"} or not parsed.hostname:
@@ -131,10 +141,16 @@ class ReplyAction:
             raise ValueError("an addressed selection must belong to its screen")
         if self.callback_in_menu and (self.scope != ActionScope.SECTION or self.url is not None):
             raise ValueError("a menu callback must be a command action of its section")
+        if self.pick_number is not None and (type(self.pick_number) is not int or self.pick_number < 1):
+            raise ValueError("screen item number must be a positive integer")
 
 
 # Закрывает ожидание, когда доступна только отмена ввода.
 CANCEL_SECTION_ACTION = ReplyAction("Отмена", "/cancel", scope=ActionScope.SECTION, purpose=ActionPurpose.CANCEL)
+
+
+# Четыре пары решений оставляют место для переходов и справки на клавиатуре.
+CONFIRMATIONS_PER_PAGE = 4
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,6 +172,7 @@ class PendingConfirmation:
     version: int
     origin: ReplyAddress
     actions: tuple[ConfirmationAction, ...]
+    description: str = ""  # Объект и последствия решения для списка одновременных запросов.
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,6 +200,10 @@ class BoundReplyAction:
     purpose: ActionPurpose = ActionPurpose.ACTION
     destination: ScreenDestination | None = None
     url: str | None = None
+    pick_number: int | None = None  # Сохраняет соответствие номеру строки при привязке.
+    public_command: str | None = None  # Проверенная пользовательская команда для справки.
+    url_revision: str | None = None
+    confirmation_description: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -308,6 +329,8 @@ class IncomingResponse:
     # Канал доставляет PNG, сохраняя содержательный текст и действия ответа.
     png_image: bytes | None = field(default=None, repr=False)
     callback_outcome: CallbackOutcome | None = None
+    manual_screen: bool = False  # Владелец перечислил полный набор действий этого экрана.
+    preserve_manual_screen: bool = False  # Подсказка или ссылка оставляет исходный экран действующим.
 
     @classmethod
     def for_callback(cls, outcome: CallbackOutcome) -> IncomingResponse:
@@ -357,6 +380,15 @@ class HandlerContext:
 
 
 @runtime_checkable
+class ScreenLinkQueryPort(Protocol):
+    """Проверяет ссылку текущего экрана перед её повторной выдачей вручную."""
+
+    def link_available(self, user_id: int, address: ReplyAddress, url: str, revision: str) -> bool:
+        """Сверяет назначение и редакцию ссылки в исходном чате без начала новой операции."""
+        ...
+
+
+@runtime_checkable
 class NotificationEntryPort(Protocol):
     """Разрешает адресную кнопку фонового уведомления в команду раздела."""
 
@@ -386,29 +418,6 @@ class SectionActionsQueryPort(Protocol):
             действий, а не просьбу сохранить прежнее меню. Для сохранения
             используется SectionMenuDelivery.PRESERVE у ответа. Ошибка чтения
             не должна превращаться в достоверный пустой набор.
-        """
-        ...
-
-
-@runtime_checkable
-class ScreenHelpPort(Protocol):
-    """Предоставляет справку и возврат к текущему экрану активной возможности."""
-
-    def screen_help(
-        self, app_user: AppUser, address: ReplyAddress, mode_revision: int,
-        pending: PendingInput | None, arguments: str,
-    ) -> IncomingResponse | None:
-        """Возвращает справку экрана либо None для обычной справки ядра.
-
-        Args:
-            app_user: Допущенный профиль.
-            address: Личный чат.
-            mode_revision: Активная редакция режима.
-            pending: Действующее ожидание ввода, если есть.
-            arguments: Аргументы /help для адресного возврата со справки.
-
-        Returns:
-            Ответ без изменений ожидаемого значения или его срока.
         """
         ...
 

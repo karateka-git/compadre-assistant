@@ -27,6 +27,7 @@ from compadre_assistant.capabilities.ai.domain.use_cases.ask_question import Ask
 from compadre_assistant.capabilities.ai.presentation.handler import AiCapability
 from compadre_assistant.capabilities.admin.domain.cost_report import CostSourceError, CostStatistics, GetGatewayCostReport
 from compadre_assistant.capabilities.admin.presentation.handler import AdminCapability
+from compadre_assistant.capabilities.obsidian.data.configuration.config import ObsidianConfig
 from compadre_assistant.capabilities.obsidian.domain.pending import PendingOrigin
 from compadre_assistant.capabilities.obsidian.domain.reviews.confirmation import ObsidianConfirmationResult, ObsidianConfirmationStatus
 from compadre_assistant.capabilities.obsidian.domain.vaults.github_models import GitHubGatewayError
@@ -311,14 +312,21 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                         if k and not k["inline"] and (chat is None or str(self.vk.peer_ids[message_id]) == chat))
         return {button["action"]["label"]: button["action"] for row in keyboard["buttons"] for button in row}
 
-    async def choose_section(self, channel, label, chat):
+    async def choose_section(self, channel, label, chat, *, author=None):
         """Нажимает реально показанное действие раздела по правилам канала."""
         if channel == "vk":
-            self.assertIn(label, self.bottom(chat))
-            await self.send(channel, label, chat=chat, menu=True)
+            action = self.bottom(chat)[label]
+            if action["type"] == "callback":
+                await self.press(channel, json.loads(action["payload"])["token"], 0, chat=chat, author=author)
+            else:
+                await self.send(channel, label, chat=chat, menu=True, author=author)
         else:
-            _, actions, message_id = self.last(channel)
-            await self.press(channel, dict(actions)[label], message_id, chat=chat)
+            # Справка оставляет клавиатуру на исходном сообщении.
+            message_id, kwargs = next((mid, kw) for mid, kw in reversed(self.telegram)
+                                      if kw.get("reply_markup") and mid not in self.telegram_cleared
+                                      and str(kw.get("chat_id")) == chat)
+            actions = {b.text: b.callback_data for row in kwargs["reply_markup"].inline_keyboard for b in row}
+            await self.press(channel, actions[label], message_id, chat=chat, author=author)
 
     def inline_action(self, channel, label):
         """Читает кнопку на последнем ответе с inline-клавиатурой в канале."""
@@ -326,10 +334,11 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
             _, actions, message_id = self.last(channel)
             return dict(actions)[label], message_id
         _, message_id, keyboard = next(event for event in reversed(self.vk.events)
-                                       if event[2] and event[2]["inline"])
+                                       if event[2] and any(b["action"]["label"] == label
+                                                           for row in event[2]["buttons"] for b in row))
         actions = {button["action"]["label"]: button["action"] for row in keyboard["buttons"] for button in row}
         action = actions[label]
-        return action.get("link") or json.loads(action["payload"])["token"], message_id
+        return action.get("link") or json.loads(action["payload"])["token"], message_id if keyboard["inline"] else 0
 
     async def test_admin_timezone_help_retry_cancel_expiry_and_access_in_both_channels(self):
         """Отчёт проходит ввод IANA, справку и возврат с повторной проверкой допуска."""
@@ -449,6 +458,38 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(self.processor._pending_inputs.get(ReplyAddress(channel, group)))
                 reader.read_period.assert_not_called()
 
+    async def test_ai_and_admin_typed_arguments_with_keyboards_hidden(self):
+        """Без клавиатуры справка даёт синтаксис вопроса, период и пояс доставленного отчёта."""
+        from html import unescape
+
+        for channel, flag in (("telegram", "TELEGRAM_INLINE_ACTIONS_ENABLED"), ("vk", "VK_INLINE_ACTIONS_ENABLED")):
+            with self.subTest(channel=channel), patch(f"compadre_assistant.presentation.{channel}.bot.{flag}", False):
+                model = Mock()
+                model.answer.return_value = "Ответ с /ask в тексте"
+                reader = Mock()
+                reader.read_period.return_value = CostStatistics(Decimal("3.50"))
+                report = GetGatewayCostReport(reader, currency="RUB", clock=lambda: datetime(2026, 1, 2, tzinfo=UTC))
+                self.open_channels({}, capabilities=(AiCapability(AskQuestion(model=model, max_question_chars=100), Mock()),
+                                                     AdminCapability(report)), profile_access={"admin": lambda _: True})
+                await self.send(channel, "/ai")
+                await self.send(channel, "/help")
+                self.assertIn("/ask <question>", unescape(self.last(channel)[0]))
+                await self.send(channel, "/ask Где чек?")
+                async with asyncio.timeout(5):
+                    while "Ответ с /ask в тексте" not in self.last(channel)[0]:
+                        await asyncio.sleep(0.01)
+                self.assertEqual(model.answer.call_args.kwargs["question"], "Где чек?")
+                await self.send(channel, "/admin")
+                await self.send(channel, "/help")
+                self.assertIn("/llm_costs <DAY|MONTH|YEAR> <timezone>", unescape(self.last(channel)[0]))
+                await self.send(channel, "/llm_costs MONTH Europe/Moscow")
+                self.assertIn("Текущий месяц", self.last(channel)[0])
+                await self.send(channel, "/help")
+                self.assertIn("/llm_costs YEAR Europe/Moscow", self.last(channel)[0])
+                await self.send(channel, "/llm_costs YEAR Europe/Moscow")
+                self.assertIn("Текущий год", self.last(channel)[0])
+                self.assertNotIn("Текущий месяц —", self.last(channel)[0])
+
     async def test_admin_report_failure_and_unconfigured_source_keep_navigation(self):
         """Отмена из меню и после ошибки источника даёт один ответ с меню без запроса статистики."""
         for channel in ("telegram", "vk"):
@@ -525,8 +566,8 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 private = chat == "1001"
 
                 async def choose(label):
-                    if private:
-                        await self.choose_section(channel, label, chat)
+                    if private or channel == "telegram":
+                        await self.choose_section(channel, label, chat, author="1001")
                     else:
                         await self.press(channel, *self.inline_action(channel, label), chat=chat, author="1001")
 
@@ -584,7 +625,8 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 await send("https://github.com/owner/other")
                 cancel_token, replacement_message = self.inline_action(channel, "Сохранить подключение")
                 await choose("Помощь")
-                self.assertIn("/confirm obsidian replace", self.last(channel)[0])
+                self.assertIn("Подтвердить замену", self.last(channel)[0])
+                self.assertNotIn("/confirm obsidian", self.last(channel)[0])
                 await self.press(channel, cancel_token, replacement_message, chat=chat, author="1001")
                 self.assertIn("Замена отменена", self.last(channel)[0])
                 await send("https://github.com/owner/other")
@@ -596,7 +638,8 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                     await self.press(channel, token, message_id, chat=chat, author="1002")
                     self.assertIsNotNone(selection.selected)
                 await send("/help")
-                self.assertIn("/confirm obsidian disconnect", self.last(channel)[0])
+                self.assertIn("Подтвердить отключение", self.last(channel)[0])
+                self.assertNotIn("/confirm obsidian", self.last(channel)[0])
                 await self.press(channel, token, message_id, chat=chat, author="1001")
                 self.assertIsNone(selection.selected)
                 await choose("Помощь")
@@ -618,8 +661,8 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 self.open_channels({}, capabilities=(handler,))
 
                 async def choose(label):
-                    if chat == "1001":
-                        await self.choose_section(channel, label, chat)
+                    if chat == "1001" or channel == "telegram":
+                        await self.choose_section(channel, label, chat, author="1001")
                     else:
                         await self.press(channel, *self.inline_action(channel, label), chat=chat, author="1001")
 
@@ -639,6 +682,154 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("device-secret", texts)
                 await choose("Помощь")
                 self.assertNotIn("/vault_sync", self.last(channel)[0])
+
+    async def test_obsidian_registered_owner_continues_input_on_open_connection(self):
+        """Реальный реестр передаёт помощь и отложенный ручной ввод владельцу на валидном соединении."""
+        user = self.enable_obsidian("vk")
+        analysis = FakeAnalysisUseCase()
+        selection = FakeVaultSelectionManager(selected=_test_vault(user.id))
+        checked_connections = []
+
+        def entry(connection, **_options):
+            articles = FakeArticleUrlUseCase()
+            saved = articles.get_saved_for_user
+
+            def read_article(article_id, app_user_id):
+                connection.execute("SELECT 1")
+                checked_connections.append(connection)
+                return saved(article_id, app_user_id)
+
+            articles.get_saved_for_user = read_article
+            return ObsidianMessageHandler(article_url_use_case=articles, article_analysis_use_case=analysis,
+                                          vault_selection_manager=selection)
+
+        processor = self.enterContext(create_channel_message_processor(database_path=self.path,
+                                                                      obsidian_config=ObsidianConfig()))
+        self.open_channels({}, processors=(processor, processor))
+        with patch("compadre_assistant.capabilities.obsidian.bootstrap.create_obsidian_entry", side_effect=entry):
+            await self.send("vk", "/obsidian")
+            await self.send("vk", "/help")
+            self.assertIn("/reanalyze", self.last("vk")[0])
+            await self.send("vk", "/reanalyze")
+            await self.send("vk", "/help")
+            self.assertIn("/cancel", self.last("vk")[0])
+            await self.send("vk", "7")
+        self.assertEqual([command.article_id for command in analysis.commands], [7])
+        self.assertGreaterEqual(len(set(checked_connections)), 2)
+
+    async def test_obsidian_link_and_two_note_decisions_without_buttons(self):
+        """Связывает ручную ссылку с текущим кодом, а ручное решение с выбранной заметкой."""
+        from compadre_assistant.capabilities.obsidian.domain.reviews.entities import ObsidianProposalAction
+
+        for channel, flag in (("telegram", "TELEGRAM_INLINE_ACTIONS_ENABLED"), ("vk", "VK_INLINE_ACTIONS_ENABLED")):
+            with self.subTest(channel=channel), patch(f"compadre_assistant.presentation.{channel}.bot.{flag}", False):
+                user = self.enable_obsidian(channel)
+                starter = FakeGitHubConnectionStarter()
+                start = starter.start
+                current = []
+                def begin(*args, **kwargs):
+                    current.append(start(*args, **kwargs))
+                    return current[-1]
+                starter.start = Mock(side_effect=begin)
+                starter.get_pending = lambda *_: current[-1] if current else None
+                service = Mock()
+                service.list_pending.return_value = ()
+                handler = ObsidianMessageHandler(article_url_use_case=FakeArticleUrlUseCase(),
+                    vault_selection_manager=FakeVaultSelectionManager(error=GitHubAccountNotConnectedError()),
+                    github_connection_starter=starter, obsidian_confirmation_service=service)
+                self.open_channels({}, capabilities=(handler,))
+                await self.send(channel, "/obsidian")
+                await self.send(channel, "https://github.com/owner/repository")
+                self.assertIn("ABCD-EFGH", self.last(channel)[0])
+                await self.send(channel, "/help")
+                command = re.search(r"(/screen action \d+)(?:</code>)? — Авторизовать GitHub", self.last(channel)[0])[1]
+                await self.send(channel, command)
+                self.assertIn("https://github.com/login/device", self.last(channel)[0])
+                current.clear()
+                await self.send(channel, command)
+                self.assertIn("повтори запрос ссылки", self.last(channel)[0])
+                self.assertNotIn("https://github.com/", self.last(channel)[0])
+                await self.send(channel, "/help")
+                self.assertNotIn("Авторизовать GitHub", self.last(channel)[0])
+                starter.start.assert_called_once()
+
+                first = replace(_proposal(), origin=PendingOrigin(channel, "1001"), app_user_id=user.id,
+                                action=ObsidianProposalAction.UPDATE, target_path="Дом/Заметка.md",
+                                target_blob_sha="previous", proposed_markdown="Обновлённый текст.")
+                second = replace(first, id=93, article_id=17, version=4, target_path="Работа/Заметка.md")
+                service.list_pending.return_value = (first, second)
+                service.confirm.return_value = ObsidianConfirmationResult(ObsidianConfirmationStatus.APPLIED, second)
+                await self.send(channel, "/confirm")
+                self.assertIn("1. Обновить заметку «Дом/Заметка.md»", self.last(channel)[0])
+                self.assertIn("2. Обновить заметку «Работа/Заметка.md»", self.last(channel)[0])
+                await self.send(channel, "/help")
+                help_text = self.last(channel)[0]
+                self.assertNotIn("/confirm obsidian", help_text)
+                self.assertIn("Работа/Заметка.md", help_text)
+                choice = re.search(r"(/screen action \d+)(?:</code>)? — 2\. Принять предложение", help_text)[1]
+                await self.send(channel, choice, chat="1002")
+                service.confirm.assert_not_called()
+                await self.send(channel, choice)
+                self.assertEqual(service.confirm.call_args.kwargs["proposal_id"], second.id)
+                self.assertEqual(service.confirm.call_args.kwargs["version"], second.version)
+
+    async def test_many_confirmations_keep_pages_and_exact_decisions_in_both_channels(self):
+        """Проходит длинный список командами и кнопками, проверяя выбранный объект."""
+        from compadre_assistant.capabilities.obsidian.domain.reviews.entities import ObsidianProposalAction
+
+        for channel in ("vk", "telegram"):
+            with self.subTest(channel=channel):
+                user = self.enable_obsidian(channel)
+                proposals = tuple(replace(_proposal(), id=n, article_id=n, app_user_id=user.id,
+                    action=ObsidianProposalAction.UPDATE, origin=PendingOrigin(channel, "1001"),
+                    target_path=f"Записи/Заметка-{n}.md", target_blob_sha="old", proposed_markdown="Обновление")
+                    for n in range(1, 31))
+                service = Mock()
+                service.list_pending.return_value = proposals
+                service.confirm.return_value = ObsidianConfirmationResult(ObsidianConfirmationStatus.APPLIED, proposals[-1])
+                handler = ObsidianMessageHandler(article_url_use_case=FakeArticleUrlUseCase(),
+                                                  vault_selection_manager=FakeVaultSelectionManager(),
+                                                  obsidian_confirmation_service=service)
+                self.open_channels({}, capabilities=(handler,))
+                await self.send(channel, "/obsidian")
+                await self.choose_section(channel, "Подтверждения", "1001")
+                seen = []
+                page = 1
+                while True:
+                    content, inline, _ = self.last(channel)
+                    labels = list(self.bottom()) if channel == "vk" else [label for label, _ in inline]
+                    self.assertIn(f"Страница {page} из ", content)
+                    numbers = [int(n) for n in re.findall(r"Заметка-(\d+)\.md", content)]
+                    self.assertTrue(numbers)
+                    self.assertIn("Помощь", labels)
+                    if page == 1:
+                        self.assertNotIn("Ранее", labels)
+                    await self.send(channel, "/help")
+                    help_text = self.last(channel)[0]
+                    for n in numbers:
+                        self.assertIn(f"{n}. Принять предложение", help_text)
+                        self.assertTrue(any(label.startswith(f"{n}. Принять предложение") for label in labels))
+                    seen.extend(numbers)
+                    if "Далее" not in labels:
+                        break
+                    if page % 2:
+                        await self.choose_section(channel, "Далее", "1001")
+                    else:
+                        self.assertIn(f"/confirm page {page + 1}", help_text)
+                        await self.send(channel, f"/confirm page {page + 1}")
+                    page += 1
+                    self.assertLessEqual(page, len(proposals))
+                self.assertEqual(seen, list(range(1, 31)))
+                self.assertIn("Ранее", labels)
+                await self.choose_section(channel, "Ранее", "1001")
+                self.assertIn(f"Страница {page - 1} из {page}", self.last(channel)[0])
+                await self.send(channel, f"/confirm page {page + 1}")
+                self.assertIn(f"Страница {page} из {page}", self.last(channel)[0])
+                await self.send(channel, "/help")
+                help_text = self.last(channel)[0]
+                choice = re.search(r"(/screen action \d+)(?:</code>)? — 30\. Принять предложение", help_text)[1]
+                await self.send(channel, choice)
+                self.assertEqual(service.confirm.call_args.kwargs["proposal_id"], proposals[-1].id)
 
     async def test_obsidian_saved_proposal_retry_checks_author_version_and_access(self):
         """Сохранённое решение переживает сбой, помощь и обновление версии в обоих каналах."""
@@ -660,8 +851,8 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 self.open_channels({}, capabilities=(handler,))
 
                 async def choose(label):
-                    if chat == "1001":
-                        await self.choose_section(channel, label, chat)
+                    if chat == "1001" or channel == "telegram":
+                        await self.choose_section(channel, label, chat, author="1001")
                     else:
                         await self.press(channel, *self.inline_action(channel, label), chat=chat, author="1001")
 
@@ -673,7 +864,8 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 await self.press(channel, token, message_id, chat=chat, author="1002")
                 service.confirm.assert_not_called()
                 await self.send(channel, "/help", chat=chat, author="1001")
-                self.assertIn("/confirm obsidian proposal 1 1 yes", self.last(channel)[0])
+                self.assertNotIn("/confirm obsidian proposal 1 1 yes", self.last(channel)[0])
+                self.assertRegex(self.last(channel)[0], r"/screen action \d+(?:</code>)? — Завершить разбор")
                 await self.press(channel, token, message_id, chat=chat, author="1001")
                 self.assertIn("Предложение и текст статьи сохранены", self.last(channel)[0])
                 self.assertNotIn("/confirm", self.last(channel)[0])
@@ -738,13 +930,71 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("Новых позиций: 20.", text)
                 self.assertIn("Продукт 01, Продукт 02, Продукт 03, Продукт 04, Продукт 05 и ещё 15", text)
                 self.assertEqual(text.count("Продукт"), 5)
-                token = dict(actions)["Открыть покупки"]
+                token, message_id = self.inline_action(recipient, "Открыть покупки")
+                if recipient == "vk":
+                    self.assertFalse(actions)
+                    self.assertTrue({"Профиль", "Изменить имя", "Открыть покупки"} <= self.bottom(chat).keys())
                 await self.send(recipient, "/help", chat=chat)
                 self.assertIn("/connect", self.last(recipient)[0])
-                await self.press(recipient, token, message_id, chat=chat)
+                self.assertIn("/family shopping", self.last(recipient)[0])
+                if recipient == "telegram":
+                    await self.press(recipient, token, message_id, chat=chat)
+                else:
+                    await self.choose_section(recipient, "Изменить имя", chat)
+                    self.assertIn("Пришли новое имя профиля", self.last(recipient)[0])
+                    await self.send(recipient, "/family shopping", chat=chat)
                 self.assertIn("10. Продукт 10", self.last(recipient)[0])
                 await self.send(recipient, "/family_shopping page 2", chat=chat)
                 self.assertIn("20. Продукт 20", self.last(recipient)[0])
+                await self.send(recipient, "/settings", chat=chat)
+                if recipient == "telegram":
+                    await self.send(recipient, "/family shopping", chat=chat)
+                else:
+                    await self.press(recipient, token, 0, chat=chat)
+                self.assertIn("10. Продукт 10", self.last(recipient)[0])
+
+    async def test_expense_manual_draft_and_catalog_without_buttons(self):
+        """Проводит расход от ввода до сохранения и поиска одними командами доставленного экрана."""
+        self.open_channels({}, capabilities=(create_family_capability(self.path, lambda _: {}),))
+        for channel, flag in (("telegram", "TELEGRAM_INLINE_ACTIONS_ENABLED"), ("vk", "VK_INLINE_ACTIONS_ENABLED")):
+            with self.subTest(channel=channel), patch(f"compadre_assistant.presentation.{channel}.bot.{flag}", False):
+                async def action(label):
+                    await self.send(channel, "/help")
+                    help_text = self.last(channel)[0]
+                    matched = re.search(r"(/screen action \d+)(?:</code>)? — " + re.escape(label) + r"(?=\n|$)", help_text)
+                    self.assertIsNotNone(matched, help_text)
+                    await self.send(channel, matched[1])
+
+                for text in ("/family", "/family_create", "Дом", "/family_expenses"):
+                    await self.send(channel, text)
+                await action("Настроить категории")
+                self.assertRegex(self.last(channel)[0], r"1\. [^\n]+")
+                await self.send(channel, "/screen pick 1")
+                await action("Назад")
+                await action("Назад")
+                await action("Добавить расход")
+                await action("Ввести пошагово")
+                await self.send(channel, "Такси")
+                await self.send(channel, "не число")
+                self.assertIn("сумму", self.last(channel)[0])
+                await self.send(channel, "450,50")
+                self.assertRegex(self.last(channel)[0], r"1\. [^\n]+")
+                await self.send(channel, "/screen pick 1")
+                self.assertIn("Такси — 450,50 ₽", self.last(channel)[0])
+                await action("Исправить")
+                await action("Позиции")
+                self.assertIn("1. Такси — 450,50 ₽", self.last(channel)[0])
+                await self.send(channel, "/screen pick 1")
+                await action("Сумма")
+                await self.send(channel, "480")
+                await action("Сохранить")
+                self.assertIn("Расход сохранён", self.last(channel)[0])
+                await self.send(channel, "/family_expenses")
+                await action("Найти товар")
+                await self.send(channel, "Такси")
+                self.assertIn("480 ₽", self.last(channel)[0])
+                await self.send(channel, "/screen pick 1")
+                self.assertIn("Такси — 480 ₽", self.last(channel)[0])
 
     async def test_family_buttons_help_and_membership_decisions_in_both_channels(self):
         """Проходит семью без команд, сохраняя исходные кнопки при открытии справки."""
@@ -779,7 +1029,7 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 create_token, invitation_id = self.inline_action(channel, "Создать код")
                 await self.choose_section(channel, "Помощь", "1001")
                 help_text = self.last(channel)[0]
-                self.assertIn("/family_invite", help_text)
+                self.assertRegex(help_text, r"/screen action \d+(?:</code>)? — Создать код")
                 self.assertNotIn("/family_remove", help_text)
                 await self.send(channel, "/help")
                 self.assertEqual(help_text, self.last(channel)[0])
@@ -800,12 +1050,12 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 if channel == "telegram":
                     labels = dict(self.last(channel)[1])
                 else:
-                    keyboard = next(event[2] for event in reversed(self.vk.events) if event[2] and event[2]["inline"])
-                    labels = {button["action"]["label"] for row in keyboard["buttons"] for button in row}
-                await inline(next(label for label in labels if label.startswith("2. ")))
+                    labels = self.bottom("1001")
+                self.assertTrue(any(label.startswith("2. ") for label in labels))
+                await self.send(channel, "/screen pick 2")
                 remove_token, card_id = self.inline_action(channel, "Исключить")
                 await self.choose_section(channel, "Помощь", "1001")
-                self.assertIn("/family_remove", self.last(channel)[0])
+                self.assertRegex(self.last(channel)[0], r"/screen action \d+(?:</code>)? — Исключить")
                 self.assertNotIn("/family_invite", self.last(channel)[0])
                 await self.press(channel, remove_token, card_id)
                 self.assertIn("Подтверждение действует", self.last(channel)[0])
@@ -813,8 +1063,8 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 check_reply("1001")
                 await self.choose_section(channel, "Помощь", "1001")
                 help_text = self.last(channel)[0]
-                for decision in ("yes", "no"):
-                    self.assertRegex(help_text, rf"/confirm family remove \d+ \d+ {decision}")
+                for decision in ("Исключить", "Отменить"):
+                    self.assertRegex(help_text, rf"/screen action \d+(?:</code>)? — {decision}")
                 self.assertNotIn("/confirm family close", help_text)
                 await self.send(channel, "/help")
                 self.assertEqual(help_text, self.last(channel)[0])
@@ -854,7 +1104,8 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertNotRegex(self.last(channel)[0], r"/[a-z_]+")
                 await self.press(channel, *self.inline_action(channel, "Выключить возможность"), chat=chat)
                 self.assertNotRegex(self.last(channel)[0], r"/[a-z_]+")
-                await self.press(channel, *self.inline_action(channel, "Выключить screens"), chat=chat)
+                self.assertIn("1. screens", self.last(channel)[0])
+                await self.send(channel, "/screen pick 1", chat=chat)
                 self.assertIn("выключена", self.last(channel)[0])
                 await self.choose_section(channel, "Помощь", chat)
                 help_text = self.last(channel)[0]
@@ -863,7 +1114,7 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("/name", help_text)
                 await self.choose_section(channel, "Личные возможности", chat)
                 await self.press(channel, *self.inline_action(channel, "Включить возможность"), chat=chat)
-                await self.press(channel, *self.inline_action(channel, "Включить screens"), chat=chat)
+                await self.press(channel, *self.inline_action(channel, "1. Включить screens"), chat=chat)
                 self.assertIn("включена", self.last(channel)[0])
                 await self.choose_section(channel, "Назад", chat)
                 self.assertIn("Новое имя", self.last(channel)[0])
@@ -954,7 +1205,12 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 await self.choose_section(source, f"Привязать {title}", chat)
                 prompt, buttons, _ = self.last(source)
                 code = re.search(r"Код привязки: (?:<code>)?([\w-]+)", prompt).group(1)
-                self.assertEqual(dict(buttons)["Открыть бота"], url)
+                self.assertEqual(self.inline_action(source, "Открыть бота")[0], url)
+                await self.send(source, "/help", chat=chat)
+                link_command = re.search(r"(/screen action \d+)(?:</code>)? — Открыть бота",
+                                         self.last(source)[0]).group(1)
+                await self.send(source, link_command, chat=chat)
+                self.assertIn(url, self.last(source)[0])
                 self.assertNotIn("/link", prompt)
                 await self.send(target, "/start", chat=chat)
                 await self.choose_section(target, "Настройки", chat)
@@ -975,8 +1231,10 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 reject = self.inline_action(target, "Отменить перенос")
                 self.assertNotIn("/confirm", self.last(target)[0])
                 await self.press(target, *self.inline_action(target, "Помощь"), chat=chat)
-                self.assertRegex(self.last(target)[0], r"/confirm core identity \d+ \d+ yes")
-                await self.press(target, *reject, chat=chat)
+                self.assertNotIn("/confirm core identity", self.last(target)[0])
+                manual = re.search(r"(/screen action \d+)(?:</code>)? — Отменить перенос",
+                                   self.last(target)[0]).group(1)
+                await self.send(target, manual, chat=chat)
                 self.assertIn("оставляю текущую привязку", self.last(target)[0])
                 await self.choose_section(target, f"Привязать {title} к другому профилю", chat)
                 await self.send(target, code, chat=chat)
@@ -1140,6 +1398,14 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
 
                 model.recognize_text.side_effect = recognize
                 self.open_channels({}, capabilities=(AiCapability(AskQuestion(model=Mock(), max_question_chars=100), ExtractImageText(model=model)),))
+                delivered = Event()
+                run = self.processor._deferred_actions._run
+                def deliver_and_signal(*args):
+                    try:
+                        run(*args)
+                    finally:
+                        delivered.set()
+                self.enterContext(patch.object(self.processor._deferred_actions, "_run", side_effect=deliver_and_signal))
                 private = chat == "1001"
 
                 async def press(label):
@@ -1193,6 +1459,7 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                     self.assertIs(self.processor._pending_inputs.get(address), pending)
                     await photo(b"invalid")
                     await wait_text("Не удалось прочитать фото")
+                    self.assertTrue(await asyncio.to_thread(delivered.wait, 5))
                     self.assertNotIn("/get_text_from_image", self.last(channel)[0])
                     await press("Извлечь текст с фото")
                     await photo(b"\xff\xd8\xffslow")
@@ -1216,6 +1483,43 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(any("Отменённый OCR" in text for text in all_texts))
                 finally:
                     release.set()
+
+    async def test_late_ai_result_after_identity_transfer_keeps_new_owners_screen(self):
+        """Поздний ответ модели не доставляется новому владельцу того же личного адреса."""
+        for channel in ("telegram", "vk"):
+            with self.subTest(channel=channel):
+                entered, release, finished = Event(), Event(), Event()
+                model = Mock()
+                def answer(**kwargs):
+                    entered.set()
+                    release.wait(5)
+                    return "Ответ прежнему владельцу"
+                model.answer.side_effect = answer
+                self.open_channels({}, capabilities=(AiCapability(AskQuestion(model=model, max_question_chars=100), Mock()),))
+                run = self.processor._deferred_actions._run
+                def observe(*args):
+                    try:
+                        run(*args)
+                    finally:
+                        finished.set()
+                with patch.object(self.processor._deferred_actions, "_run", side_effect=observe):
+                    try:
+                        await self.send(channel, "/ai")
+                        await self.send(channel, "/ask До переноса")
+                        self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+                        with connect_database(self.path) as db, db:
+                            owner = db.execute("INSERT INTO app_users(display_name) VALUES ('Новый') RETURNING id").fetchone()[0]
+                            db.execute("UPDATE external_identities SET app_user_id = ? WHERE channel = ? AND external_user_id = '1001'",
+                                       (owner, channel))
+                    finally:
+                        release.set()
+                    self.assertTrue(await asyncio.to_thread(finished.wait, 5))
+                texts = [kw["text"] for _, kw in self.telegram] if channel == "telegram" else self.vk.texts.values()
+                self.assertFalse(any("Ответ прежнему владельцу" in text for text in texts))
+                await self.send(channel, "/settings")
+                await self.send(channel, "/help")
+                self.assertIn("/connect", self.last(channel)[0])
+                self.assertNotIn("/ask", self.last(channel)[0])
 
     async def test_background_cancellation_help_result_and_failure_in_both_channels(self):
         """Справка, отмена и ответы фоновой работы возвращают актуальные действия."""
@@ -1270,8 +1574,9 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                     await self.send(channel, "Второй вопрос")
                     self.assertTrue(await asyncio.to_thread(entered_second.wait, 5))
                     if channel == "telegram":
-                        await self.press(channel, *earlier_cancel)
-                        self.assertIn("больше недоступна", self.last(channel)[0])
+                        result = await self.press(channel, *earlier_cancel)
+                        self.assertTrue(any(result))
+                        self.assertNotIn("Обработка отменена", self.last(channel)[0])
                     release_second.set()
                     await wait_for_reply("Ответ модели с /ask как данными")
                     await self.choose_section(channel, "Помощь", "1001")
@@ -1379,6 +1684,112 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(self.telegram) if channel == "telegram" else len(self.vk.events), history)
                 self.assertEqual(await self.press(channel, first_token, message_id, chat="1002"), [None])
                 self.assertIn("больше недоступна", self.last(channel)[0])
+
+    async def test_manual_screen_uses_the_same_list_for_text_help_and_channel_buttons(self):
+        """Страница, помощь и обе клавиатуры ведут к одной строке через публичный вход."""
+        class ManualOwner(NeutralScreenCapability):
+            def handle(self, context, event):
+                """Открывает обычную карточку или многочастный управляемый список."""
+                if event.text in ("/note", "/objects"):
+                    view = ResponseView("rows") if event.text == "/objects" else None
+                    body = ("Подробности. " * 700 if view else "") + "\n7. Хлеб\nСтраница 2 из 2"
+                    actions = (
+                        ReplyAction("7. Хлеб", "/pick id-7", purpose=ActionPurpose.SELECTION, pick_number=7),
+                        ReplyAction("Назад", "/menu", scope=ActionScope.SECTION),
+                        ReplyAction("Сайт", url="https://example.org/"),
+                        HELP_SECTION_ACTION, replace(HELP_SECTION_ACTION, scope=ActionScope.SCREEN),
+                    )
+                    return CapabilityResult(IncomingResponse(text_content(body), suggested_actions=actions,
+                                                             manual_screen=True, view=view))
+                return super().handle(context, event)
+
+        for channel in ("telegram", "vk"):
+            with self.subTest(channel=channel):
+                owner = ManualOwner()
+                self.open_channels({}, capabilities=(owner,))
+                await self.send(channel, "/screens")
+                for command in ("/note", "/objects"):
+                    await self.send(channel, command)
+                    text, inline, message_id = self.last(channel)
+                    self.assertIn("7. Хлеб", text)
+                    labels = ["7. Хлеб", "Назад", "Сайт", "Помощь"]
+                    if channel == "vk":
+                        self.assertFalse(inline)
+                        bottom = self.bottom()
+                        self.assertEqual(list(bottom), labels)
+                        self.assertEqual([entry["type"] for entry in bottom.values()],
+                                         ["callback", "callback", "open_link", "callback"])
+                        source = 0
+                        tokens = {label: json.loads(action["payload"])["token"]
+                                  for label, action in bottom.items() if "payload" in action}
+                    else:
+                        self.assertEqual([label for label, _ in inline], labels)
+                        source = message_id
+                        tokens = dict(inline)
+                    await self.press(channel, tokens["Помощь"], source)
+                    help_text = self.last(channel)[0]
+                    for name in ("/screen pick 7", "/screen action 1", "/screen action 2", "/help", *labels):
+                        self.assertIn(name, help_text)
+                    await self.send(channel, "/help")
+                    self.assertEqual(help_text, self.last(channel)[0])
+                    await self.send(channel, "/screen action 2")
+                    self.assertIn("https://example.org/", self.last(channel)[0])
+                    if command == "/note":
+                        await self.send(channel, "/screen action 1")
+                        self.assertIn("Раздел примеров", self.last(channel)[0])
+                    else:
+                        await self.send(channel, "/screen pick 7")
+                        self.assertEqual(owner.selected[-1][1], "id-7")
+                        await self.press(channel, tokens["7. Хлеб"], source)
+                        self.assertEqual(len(owner.selected), 1)
+
+    async def test_failed_manual_vk_page_keeps_the_previous_menu_and_command(self):
+        """Неотправленная клавиатура не переназначает команду с тем же номером."""
+        class Pages(NeutralScreenCapability):
+            def handle(self, context, event):
+                """Для двух команд возвращает одинаковый номер с различимыми целями."""
+                if event.text in ("/note", "/objects"):
+                    target = "id-1" if event.text == "/note" else "id-2"
+                    label = "1. " + target
+                    return CapabilityResult(IncomingResponse(text_content(label), manual_screen=True,
+                        suggested_actions=(ReplyAction(label, "/pick " + target, pick_number=1), HELP_SECTION_ACTION)))
+                return super().handle(context, event)
+
+        owner = Pages()
+        self.open_channels({}, capabilities=(owner,))
+        await self.send("vk", "/screens")
+        await self.send("vk", "/note")
+        old_menu = self.bottom()
+        self.vk.fail_menu = True
+        await self.send("vk", "/objects")
+        self.vk.fail_menu = False
+        self.assertEqual(self.bottom(), old_menu)
+        await self.send("vk", "/screen pick 1")
+        self.assertEqual(owner.selected[-1][1], "id-1")
+
+    async def test_manual_group_screen_stays_with_its_author_in_both_channels(self):
+        """Клавиатура группы остаётся у сообщения, а команды читают только экран автора."""
+        class GroupOwner(NeutralScreenCapability):
+            def handle(self, context, event):
+                """Привязывает публичную команду без аргументов к нумерованной строке."""
+                if event.text == "/note":
+                    return CapabilityResult(IncomingResponse(text_content("3. Раздел примеров"), manual_screen=True,
+                        suggested_actions=(ReplyAction("3. Раздел примеров", "/menu", pick_number=3),)))
+                return super().handle(context, event)
+
+        self.open_channels({}, capabilities=(GroupOwner(),))
+        for channel, chat in (("telegram", "-100321"), ("vk", "2000000321")):
+            with self.subTest(channel=channel):
+                for user in ("1001", "1002"):
+                    await self.send(channel, "/screens", chat=chat, author=user)
+                await self.send(channel, "/note", chat=chat, author="1001")
+                self.assertEqual([label for label, _ in self.last(channel)[1]], ["3. Раздел примеров"])
+                await self.send(channel, "/screen pick 3", chat=chat, author="1002")
+                self.assertIn("недоступен", self.last(channel)[0])
+                await self.send(channel, "/help", chat=chat, author="1001")
+                self.assertIn("/screen pick 3", self.last(channel)[0])
+                await self.send(channel, "/screen pick 3", chat=chat, author="1001")
+                self.assertIn("Раздел примеров", self.last(channel)[0])
 
     async def test_manual_number_without_buttons_uses_delivered_snapshot_and_rejects_shift(self):
         """Отключённые кнопки сохраняют ручной выбор; сдвиг номеров не меняет цель."""

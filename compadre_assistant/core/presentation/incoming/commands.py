@@ -58,6 +58,9 @@ class ChatCommand(StrEnum):
         "",
         "показать список доступных команд",
     )
+    SCREEN = (
+        "/screen", CommandSection.BASIC, "<pick|action> <номер>", "выбрать действие текущего экрана",
+    )
     EXIT = (
         "/exit",
         CommandSection.BASIC,

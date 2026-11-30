@@ -190,7 +190,7 @@ class SettingsCapability(IncomingCapabilityPort, PendingConfirmationQueryPort, S
         screen = tuple(action for action in response.suggested_actions if action.scope == ActionScope.SCREEN)
         screen_commands = {action.command for action in screen}
         section = tuple(action for action in actions if action.command not in screen_commands)
-        response = replace(response, suggested_actions=(*screen, *section),
+        response = replace(response, suggested_actions=(*screen, *section), manual_screen=True,
                            command_menu_delivery=SectionMenuDelivery.RECONCILE)
         return CapabilityResult(response, CapabilityMode.ACTIVE)
 
@@ -211,8 +211,11 @@ class SettingsCapability(IncomingCapabilityPort, PendingConfirmationQueryPort, S
             ), suggested_actions=(ReplyAction("Настройки", "/settings"),)), CapabilityMode.COMPLETE)
         name = context.app_user.display_name or "имя ещё не задано"
         self._screens.pop((context.app_user.id, event.reply_address), None)
-        content = compose_content("Настройки открыты. Профиль: ", name, ".")
-        return self._screen(context, event, IncomingResponse(content))
+        result = self._screen(context, event, IncomingResponse(compose_content("Настройки открыты. Профиль: ", name, ".")))
+        options = ", ".join(action.label for action in result.response.suggested_actions)
+        return replace(result, response=replace(result.response, content=compose_content(
+            result.response.content, "\n", options,
+        )))
 
     def handle(self, context: HandlerContext, event: IncomingEvent) -> CapabilityResult:
         """Передаёт распознанную команду настроек публичной операции ядра.
@@ -246,12 +249,12 @@ class SettingsCapability(IncomingCapabilityPort, PendingConfirmationQueryPort, S
                         text_content("Выбери доступный связанный мессенджер для уведомлений.")
                     ))
                 response = context.profile_operation(parsed.command, target)
-                return CapabilityResult(replace(response, command_menu_delivery=SectionMenuDelivery.RECONCILE),
-                                        CapabilityMode.ACTIVE)
+                return CapabilityResult(replace(response, manual_screen=True,
+                                                command_menu_delivery=SectionMenuDelivery.RECONCILE))
             if parsed.command is ChatCommand.CONNECT:
                 response = self._connect(context, event, parsed.arguments.strip().lower())
-                return CapabilityResult(replace(response, command_menu_delivery=SectionMenuDelivery.RECONCILE),
-                                        CapabilityMode.ACTIVE)
+                return CapabilityResult(replace(response, manual_screen=True,
+                                                command_menu_delivery=SectionMenuDelivery.RECONCILE))
             return self._screen(context, event, context.profile_operation(parsed.command, parsed.arguments))
         return self._screen(context, event, IncomingResponse(text_content("Выбери действие в настройках.")))
 

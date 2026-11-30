@@ -125,6 +125,41 @@ class SQLiteFamilyShoppingRepositoryTest(unittest.TestCase):
             self.assertEqual(other.current_items(batch), ())
             self.assertEqual(other.due_batches(retry), ())
 
+    def test_delivered_notice_keeps_only_confirmed_address_and_current_membership(self) -> None:
+        """Подтверждение доставки и завершение попытки переживают рестарт одной транзакцией."""
+        self.shopping.add(1, self.home, "Лук", actor_joined_at=_NOW)
+        due = _NOW + timedelta(minutes=2)
+        queue = SQLiteShoppingBatchRepository(self.db)
+        batch, = queue.due_batches(due)
+        queue.mark_delivered(batch, "vk", "12")
+        self.assertIsNone(queue.delivered_batch(batch.recipient_id, "vk", "12"))
+        self.assertTrue(queue.claim(batch, due))
+        queue.mark_delivered(replace(batch, joined_at=due), "vk", "12")
+        self.assertIsNone(queue.delivered_batch(batch.recipient_id, "vk", "12"))
+        with self.db:
+            self.db.execute("""CREATE TRIGGER refuse_notice BEFORE INSERT ON family_shopping_notice_receipts
+                               BEGIN SELECT RAISE(ABORT, 'rollback'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            queue.mark_delivered(batch, "vk", "12")
+        self.assertTrue(queue.current_items(batch))
+        with self.db:
+            self.db.execute("DROP TRIGGER refuse_notice")
+        queue.mark_delivered(batch, "vk", "12")
+        with connect_database(self.path) as reopened:
+            restored = SQLiteShoppingBatchRepository(reopened)
+            self.assertEqual(restored.current_items(batch), ())
+            self.assertEqual(restored.delivered_batch(batch.recipient_id, "vk", "12"), batch)
+            for owner, channel, chat in ((1, "vk", "12"), (batch.recipient_id, "telegram", "12"),
+                                         (batch.recipient_id, "vk", "21")):
+                self.assertIsNone(restored.delivered_batch(owner, channel, chat))
+            restored.mark_delivered(batch, "vk", "21")
+            self.assertIsNone(restored.delivered_batch(batch.recipient_id, "vk", "21"))
+            with reopened:
+                reopened.execute("DELETE FROM family_members WHERE app_user_id = ?", (batch.recipient_id,))
+                reopened.execute("INSERT INTO family_members VALUES (?, ?, ?)",
+                                 (self.home, batch.recipient_id, due.isoformat()))
+            self.assertIsNone(restored.delivered_batch(batch.recipient_id, "vk", "12"))
+
     def test_batch_failure_rolls_back_receipt_goods_and_number_allocation(self) -> None:
         """Сбой очереди откатывает всё добавление и разрешает повтор того же сообщения."""
         key = ShoppingAddMessage("vk", "42", "23")

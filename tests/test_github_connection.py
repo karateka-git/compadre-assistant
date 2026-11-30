@@ -384,10 +384,12 @@ class GitHubConnectionCoordinatorTest(unittest.TestCase):
     def test_repeated_start_returns_same_pending_challenge(self) -> None:
         """Повторная команда не создаёт второй Device Flow для пользователя."""
         gateway = BlockingGateway()
+        clock = FakeClock()
         coordinator = GitHubConnectionCoordinator(
             gateway=gateway,
             account_writer=FakeWriter(),
             state_store=FakeStateStore(),
+            clock=clock,
             installation_url="https://github.com/apps/compadre-assistant/installations/new",
             sleeper=lambda _seconds: None,
         )
@@ -404,6 +406,8 @@ class GitHubConnectionCoordinatorTest(unittest.TestCase):
         self.assertEqual(other_chat.status, GitHubConnectionStartStatus.IN_PROGRESS)
         self.assertIsNone(other_chat.authorization)
         repeated = coordinator.start(42, PendingOrigin("telegram", "chat"))
+        clock.now += timedelta(seconds=first.authorization.expires_in)
+        self.assertIsNone(coordinator.get_pending(42, PendingOrigin("telegram", "chat")))
         gateway.release_poll.set()
         self.assertTrue(gateway.finished.wait(timeout=1))
 

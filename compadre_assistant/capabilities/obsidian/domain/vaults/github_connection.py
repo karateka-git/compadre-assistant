@@ -41,6 +41,7 @@ class _GitHubConnectionSession:
     completion_handler: GitHubConnectionCompletionHandler | None
     owner: str
     origin: PendingOrigin
+    expires_at: datetime | None = None
 
 
 class GitHubConnectionCoordinator(GitHubConnectionStarter):
@@ -117,12 +118,15 @@ class GitHubConnectionCoordinator(GitHubConnectionStarter):
             Текущий challenge или признак незавершённой shared attempt без запуска API.
         """
         with self._lock:
-            if app_user_id in self._sessions:
-                if self._sessions[app_user_id].origin != origin:
+            session = self._sessions.get(app_user_id)
+            if session is not None:
+                if session.expires_at is not None and self._clock() >= session.expires_at:
+                    return None
+                if session.origin != origin:
                     return GitHubConnectionStartResult(
                         GitHubConnectionStartStatus.IN_PROGRESS, self._installation_url
                     )
-                authorization = self._sessions[app_user_id].authorization
+                authorization = session.authorization
                 status = (
                     GitHubConnectionStartStatus.ALREADY_PENDING
                     if authorization is not None
@@ -177,6 +181,7 @@ class GitHubConnectionCoordinator(GitHubConnectionStarter):
                 completion_handler=completion_handler,
                 owner=owner,
                 origin=origin,
+                expires_at=self._clock() + timedelta(seconds=authorization.expires_in),
             )
             with self._lock:
                 self._sessions[app_user_id] = session
@@ -208,9 +213,9 @@ class GitHubConnectionCoordinator(GitHubConnectionStarter):
         session: _GitHubConnectionSession,
     ) -> None:
         authorization = session.authorization
-        if authorization is None:
+        if authorization is None or session.expires_at is None:
             raise RuntimeError("Background GitHub session has no authorization")
-        deadline = self._clock() + timedelta(seconds=authorization.expires_in)
+        deadline = session.expires_at
         interval = float(authorization.interval)
         completion: GitHubConnectionCompletion | None = None
         try:

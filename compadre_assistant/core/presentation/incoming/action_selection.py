@@ -53,6 +53,8 @@ class RegisteredAction:
     view: PreparedResponseView | None = None
     delivered_message_id: str | None = None
     selected: bool = False
+    screen_bound: bool = False  # Кнопка действует только на подтверждённом ручном экране.
+    section_revision: str | None = None  # Поколение данных раздела, например членство в семье.
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +96,18 @@ class PreparedResponseView:
 
 
 @dataclass(slots=True)
+class _DeliveredScreen:
+    """Помнит подтверждённый экран конкретного автора до окончания срока."""
+
+    expires_at: float
+    generation: int = -1
+    actions_expire_at: float = 0
+    context: ActionContext | None = None
+    actions: tuple[BoundReplyAction, ...] = ()
+    view: PreparedResponseView | None = None
+
+
+@dataclass(slots=True)
 class _ViewSlot:
     """Хранит отдельно запланированную и подтверждённую доставку."""
 
@@ -122,6 +136,7 @@ class ResponseActionStore:
         self._limit = max_entries
         self._clock = clock
         self._entries: dict[str, RegisteredAction] = {}
+        self._screens: dict[tuple[ReplyAddress, str], _DeliveredScreen] = {}
         self._views: dict[_ViewScope, _ViewSlot] = {}
         self._retirements: dict[_ViewOwner, tuple[int, float]] = {}
         self._menu_selections: dict[str, _MenuSelection] = {}
@@ -173,6 +188,79 @@ class ResponseActionStore:
         with self._lock:
             self._generation += 1
             return self._generation
+
+    def screen_receipt(
+        self, event: IncomingEvent, context: ActionContext, generation: int,
+        actions: tuple[BoundReplyAction, ...], view: PreparedResponseView | None,
+        previous: Callable[[bool], None] | None,
+    ) -> Callable[[bool], None] | None:
+        """Готовит подтверждение доставки ручных действий или очистку старого экрана.
+
+        Args:
+            event: Адрес чата и автор, включая пользователя до регистрации.
+            context: Допуск на момент подготовки ответа.
+            generation: Порядок исходного события.
+            actions: Полный набор проверенных действий либо пустой набор при выходе.
+            view: Управляемое представление с отдельным подтверждением ID сообщения.
+            previous: Уведомление владельца, которое также должно получить результат.
+
+        Returns:
+            Однократный обработчик факта доставки для адаптера канала.
+        """
+        if not event.external_user_id:
+            return previous
+        key = event.reply_address, event.external_user_id
+        with self._lock:
+            self._prune()
+            slot = self._screens.get(key)
+            if slot is None:
+                if len(self._screens) >= self._limit:
+                    del self._screens[next(iter(self._screens))]
+                slot = self._screens[key] = _DeliveredScreen(self._clock() + self._ttl)
+            expires = self._clock() + self._ttl
+            slot.expires_at = expires
+        finished = False
+
+        def finish(delivered: bool) -> None:
+            nonlocal finished
+            with self._lock:
+                if finished:
+                    return
+                finished = True
+                view_slot = self._views.get(view.scope) if view else None
+                view_ready = view is None or (
+                    view_slot is not None and not view_slot.retired
+                    and view_slot.delivered_generation == view.generation
+                )
+                if (delivered and self._screens.get(key) is slot and expires > self._clock()
+                        and generation >= slot.generation and view_ready):
+                    slot.actions_expire_at = expires
+                    slot.generation = generation
+                    slot.context = context
+                    slot.actions = actions
+                    slot.view = view
+            if previous is not None:
+                previous(delivered)
+
+        return finish
+
+    def screen_actions(self, event: IncomingEvent, context: ActionContext) -> tuple[BoundReplyAction, ...]:
+        """Возвращает снимок подтверждённой страницы только её текущему владельцу."""
+        with self._lock:
+            self._prune()
+            slot = self._screens.get((event.reply_address, event.external_user_id or ""))
+            if slot is None or slot.context != context or slot.actions_expire_at <= self._clock():
+                return ()
+            if slot.view is not None:
+                view = self._views.get(slot.view.scope)
+                if (view is None or view.retired or view.sending
+                        or view.delivered_generation != slot.view.generation):
+                    return ()
+            # Успешный выбор уже мог погасить действие, пока следующий экран ещё в пути.
+            if any(action.token and (not (entry := self._entries.get(action.token)) or entry.selected)
+                   for action in slot.actions):
+                return ()
+            return slot.actions
 
     def prepare_view(
         self, event: IncomingEvent, context: ActionContext, generation: int, view: ResponseView,
@@ -377,7 +465,7 @@ class ResponseActionStore:
 
     def register(self, event: IncomingEvent, context: ActionContext,
                  actions: tuple[tuple[ReplyAction, PendingConfirmation | None, ConfirmationAction | None], ...],
-                 *, view: PreparedResponseView | None = None,
+                 *, view: PreparedResponseView | None = None, screen_bound: bool = False,
                  ) -> tuple[BoundReplyAction, ...]:
         """Связывает действия одного ответа с непрозрачными случайными токенами.
 
@@ -386,6 +474,7 @@ class ResponseActionStore:
             context: Снимок допуска именно этого ответа.
             actions: Проверенные описания действий и необязательные адресные ожидания.
             view: Поколение управляемого ответа, требующее подтверждения доставки.
+            screen_bound: Обычная кнопка также требует активного снимка экрана.
 
         Returns:
             Контракт сериализации адаптером; команда в callback не передаётся.
@@ -404,16 +493,20 @@ class ResponseActionStore:
                     self._entries[token] = RegisteredAction(
                         response_id, event.reply_address, event.external_user_id, context,
                         description.command, self._clock() + self._ttl, confirmation, action, view,
+                        screen_bound=screen_bound, section_revision=description.menu_revision,
                     )
                 result.append(BoundReplyAction(
                     description.label, token, response_id, description.row,
                     description.scope, description.purpose, description.destination, description.url,
+                    description.pick_number,
+                    description.command if description.expose_command or description.command in ("/help", "/cancel")
+                    else None, description.url_revision, confirmation.description if confirmation else "",
                 ))
             return tuple(result)
 
     def claim(
         self, event: IncomingEvent, token: str, *, context: ActionContext | None = None,
-        allowed_commands: frozenset[str] | None = None,
+        allowed_commands: frozenset[str] | None = None, manual: bool = False,
     ) -> RegisteredAction | CallbackOutcome | None:
         """Атомарно принимает один выбор, обезвреживая соседние кнопки.
 
@@ -426,6 +519,7 @@ class ResponseActionStore:
             token: Непрозрачный токен действия.
             context: Проверенный текущий контекст автора кнопки.
             allowed_commands: Команды, которые чат может принять в текущем состоянии.
+            manual: Проверить принадлежность токена текущему доставленному экрану.
 
         Returns:
             Действие после допуска, подсказка владельцу известного экрана либо None.
@@ -437,11 +531,19 @@ class ResponseActionStore:
             entry = self._entries.get(token)
             if entry is None or entry.origin != event.reply_address or entry.external_user_id != event.external_user_id:
                 return None
+            if entry.screen_bound and not entry.selected and (context is None or not any(
+                    item.token == token for item in self.screen_actions(event, context))):
+                return CallbackOutcome.STALE_MENU if entry.context.same_access(context) else None
             if entry.selected or entry.view is not None:
                 in_menu = entry.view is not None and entry.view.delivery.screen_actions_in_menu
                 matches_source = (event.callback_message_id == entry.delivered_message_id
                                   or event.callback_message_id is None and in_menu)
-                if entry.delivered_message_id is None or not matches_source or not entry.context.same_access(context):
+                screen_menu = entry.screen_bound and event.channel == "vk" and event.callback_message_id is None
+                # У ручного выбора простого сообщения канал не сообщает ID самой клавиатуры.
+                selected_by_text = entry.screen_bound and entry.selected and entry.delivered_message_id is None
+                valid_source = (entry.delivered_message_id is not None and (manual or matches_source)
+                                or screen_menu or selected_by_text)
+                if not valid_source or not entry.context.same_access(context):
                     return None
                 if entry.selected:
                     return CallbackOutcome.ALREADY_SELECTED
@@ -450,20 +552,22 @@ class ResponseActionStore:
                 if (context != entry.context or slot is None or slot.retired
                         or slot.delivered_generation != entry.view.generation):
                     return CallbackOutcome.STALE_MENU
-                if slot.sending or event.callback_message_id != slot.delivered_message_id:
+                if slot.sending or (not manual and event.callback_message_id != slot.delivered_message_id):
                     return None
             if allowed_commands is not None and entry.command not in allowed_commands:
                 return None
             # Справка читает текущий контекст. Она оставляет кнопки шага действующими.
-            if entry.command == "/help" and entry.confirmation is None:
+            if entry.command.split(maxsplit=1)[0] == "/help" and entry.confirmation is None:
                 return entry
             selected_source = event.callback_message_id if context == entry.context else None
+            if manual and entry.view is not None:
+                selected_source = entry.delivered_message_id
             for key, other in tuple(self._entries.items()):
                 same_confirmation = (entry.confirmation is not None
                                      and other.origin == entry.origin
                                      and other.context.app_user_id == entry.context.app_user_id
                                      and other.confirmation == entry.confirmation)
-                if other.response_id == entry.response_id and selected_source is not None:
+                if other.response_id == entry.response_id and (selected_source is not None or entry.screen_bound):
                     self._entries[key] = replace(other, selected=True, delivered_message_id=selected_source)
                 elif other.response_id == entry.response_id or (same_confirmation and not other.selected):
                     del self._entries[key]
@@ -471,6 +575,9 @@ class ResponseActionStore:
 
     def _prune(self) -> None:
         now = self._clock()
+        for key, slot in tuple(self._screens.items()):
+            if now >= slot.expires_at:
+                del self._screens[key]
         for token, entry in tuple(self._entries.items()):
             if now >= entry.expires_at:
                 del self._entries[token]

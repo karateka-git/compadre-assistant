@@ -109,13 +109,11 @@ class MembersView:
             if show_commands:
                 parts.extend((" — ", code_span(command)))
                 continue
-            if not inline:
-                continue
-            limit = min(layout.max_label_length, 30)
+            limit = min(layout.max_label_length, 30) if inline else 30
             label = f"{index}. {name}"
             if len(label) > limit:
                 label = label[:limit - 1] + "…"
-            actions.append(ReplyAction(label, command, row=row, purpose=ActionPurpose.SELECTION))
+            actions.append(ReplyAction(label, command, row=row, purpose=ActionPurpose.SELECTION, pick_number=index))
 
         links = [(label, destination) for label, destination in ((_PREVIOUS, page - 1), (_NEXT, page + 1))
                  if 1 <= destination <= total_pages]
@@ -128,8 +126,6 @@ class MembersView:
             parts.extend(("\nВ меню семьи — ", code_span("/family"), "."))
             return IncomingResponse(compose_content(*parts))
 
-        if not inline:
-            return IncomingResponse(compose_content(*parts, "\n\nКнопки недоступны. Открой помощь для ручного управления."))
         row = len(visible)
         for label, destination in links:
             actions.append(ReplyAction(
@@ -187,10 +183,8 @@ class MembersView:
             _BACK, f"{MEMBERS_COMMAND} open {family.id}", purpose=ActionPurpose.NAVIGATION,
             destination=ScreenDestination("family-members", 1),
         ),)
-        layout = context.action_layout
-        if (layout.selection_capacity() < len(actions)
-                or layout.max_label_length < max(len(action.label) for action in actions)):
-            return IncomingResponse(text_content(title + "\n\nКнопки недоступны. Открой помощь для ручного управления."))
+        if available:
+            title += "\n" + ", ".join(label for label, _ in available)
         return IncomingResponse(text_content(title), suggested_actions=actions, view=_members_view())
 
     def display_name(self, member: FamilyMember) -> str:

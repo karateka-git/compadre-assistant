@@ -143,7 +143,7 @@ class FamilyChannelsTest(unittest.TestCase):
             returned = choose(vk, cancelled, "Вернуться")
             self.assertIn("Зоотовары", response_text(returned))
             fallback = open_category(tg, catalog(tg), "Прочее")
-            self.assertEqual([a.label for a in fallback.suggested_actions], ["Назад"])
+            self.assertEqual([a.label for a in fallback.suggested_actions], ["Назад", "Помощь"])
             self._send(processor, self.other, "/family")
             self._send(processor, self.other, "/family_create")
             self._send(processor, self.other, "Другая семья")
@@ -425,7 +425,7 @@ class FamilyChannelsTest(unittest.TestCase):
                     self.assertIsNone(chart.view_delivery.target_message_id)
                     keyboard = _serialize_telegram_inline_keyboard(chart, aiogram)
                     self.assertEqual([button.text for row in keyboard.inline_keyboard for button in row],
-                                     ["По категориям", "Назад"])
+                                     ["По категориям", "Назад", "Помощь"])
                 else:
                     self.assertTrue(chart.view_delivery.screen_actions_in_menu)
                     self.assertIsNotNone(chart.view_delivery.target_message_id)
@@ -889,6 +889,8 @@ class FamilyChannelsTest(unittest.TestCase):
         self.assertIsNotNone(response.view_delivery)
         self.assertTrue(response.view_delivery.start())
         response.view_delivery.finish(message_id)
+        if response.after_delivery:
+            response.after_delivery(True)
 
     def _choose(
         self, processor: ChannelMessageProcessor, identity: IncomingIdentity, response: IncomingResponse, label: str,
@@ -898,6 +900,8 @@ class FamilyChannelsTest(unittest.TestCase):
             message_id = response.view_delivery.target_message_id or str(self._message_id)
             self._deliver(response, message_id)
             event = replace(event, callback_message_id=message_id)
+        elif response.after_delivery:
+            response.after_delivery(True)
         action = next(action for action in response.bound_actions if action.label == label)
         return processor.select_action(event, action.token)
 
@@ -992,7 +996,12 @@ class FamilyChannelsTest(unittest.TestCase):
             with ThreadPoolExecutor(max_workers=2) as pool:
                 list(pool.map(run, (first, second)))
             self.assertEqual(len(calls), 2)
-            self.assertEqual(calls[0], calls[1])
+            self.assertEqual(calls[0][0], calls[1][0])
+            self.assertEqual(calls[0][1].content, calls[1][1].content)
+            self.assertEqual(
+                [a for a in calls[0][1].bound_actions if a.public_command == "/family shopping"],
+                [a for a in calls[1][1].bound_actions if a.public_command == "/family shopping"],
+            )
             self.assertIn("/connect", response_text(self._send(first, self.owner_vk, "/help")))
 
             self._send(first, self.guest, "/add Хлеб")
@@ -1027,8 +1036,9 @@ class FamilyChannelsTest(unittest.TestCase):
             vk.send_message.return_value = 42
             _send_vk_notification(vk, address, response)
             markup = json.loads(vk.send_message.call_args.kwargs["keyboard"])
-            self.assertTrue(markup["inline"])
-            key = markup["buttons"][0][0]["action"]
+            self.assertFalse(markup["inline"])
+            key = next(button["action"] for row in markup["buttons"] for button in row
+                       if button["action"]["label"] == "Открыть покупки")
             self.assertEqual(key["label"], "Открыть покупки")
             token = json.loads(key["payload"])["token"]
             vk.send_message.side_effect = VkRateLimitError()
@@ -1060,17 +1070,38 @@ class FamilyChannelsTest(unittest.TestCase):
             self._send(processor, self.guest, "/family_shopping")
             self._send(processor, self.guest, "/add Чай")
             telegram = AsyncMock()
-            processor.dispatch_notifications("telegram", lambda addr, msg: asyncio.run(
-                _send_telegram_notification(telegram, aiogram, addr, msg)), now=due)
+            outgoing = []
+            processor.dispatch_notifications("telegram", lambda addr, msg: outgoing.append((addr, msg)), now=due)
+            (telegram_address, telegram_response), = outgoing
+            asyncio.run(_send_telegram_notification(telegram, aiogram, telegram_address, telegram_response))
             button = telegram.send_message.call_args.kwargs["reply_markup"].inline_keyboard[0][0]
             telegram.send_message.side_effect = aiogram.exceptions.TelegramRetryAfter(
                 method=aiogram.methods.SendMessage(chat_id="1", text="тест"), message="test", retry_after=3,
             )
             with self.assertRaises(NotificationRetry):
-                asyncio.run(_send_telegram_notification(telegram, aiogram, address, response))
+                asyncio.run(_send_telegram_notification(telegram, aiogram, telegram_address, telegram_response))
             self.assertEqual(button.text, "Открыть покупки")
             opened = processor.select_action(self._event(self.owner_tg, "callback"), button.callback_data)
             self.assertIn("Чай", response_text(opened))
+
+    def test_delivered_notice_manual_entry_survives_restart_in_its_own_chat(self) -> None:
+        """Сводка хранит ручной вход через рестарт лишь на адресе подтверждённой доставки."""
+        with self._runtime("family") as first:
+            self._joined_family(first)
+            self._send(first, self.owner_vk, "/settings")
+            self._send(first, self.owner_vk, "/connect")
+            self._send(first, self.owner_vk, "/notifications vk")
+            self._send(first, self.guest, "/family_shopping")
+            self._send(first, self.guest, "/add Клюква")
+            self.assertNotIn("/family shopping", response_text(self._send(first, self.owner_vk, "/help")))
+            sent = []
+            first.dispatch_notifications("vk", lambda address, message: sent.append(message),
+                                         now=datetime.now(UTC) + timedelta(minutes=3))
+            self.assertEqual(len(sent), 1)
+        with self._runtime("family") as restarted:
+            self.assertNotIn("/family shopping", response_text(self._send(restarted, self.owner_tg, "/help")))
+            self.assertIn("/family shopping", response_text(self._send(restarted, self.owner_vk, "/help")))
+            self.assertIn("Клюква", response_text(self._send(restarted, self.owner_vk, "/family shopping")))
 
     def test_notification_entry_from_settings_and_restarted_processor(self) -> None:
         """Оба личных канала проверяют исходный адрес и открывают обычную страницу покупок."""
@@ -1130,15 +1161,15 @@ class FamilyChannelsTest(unittest.TestCase):
             opened = self._choose(processor, self.owner_tg, home, "Покупки")
             self.assertIn("Список покупок пуст", response_text(opened))
             self.assertIsNotNone(opened.view_delivery)
-            self.assertTrue(opened.view_delivery.start())
-            opened.view_delivery.finish("1")
+            self._deliver(opened, "1")
             self.assertNotIn("/family_members", response_text(self._send(processor, self.owner_tg, "/help")))
             self.assertIn("/family_members", response_text(self._send(processor, self.owner_vk, "/help")))
             home_action = next(action for action in opened.bound_actions if action.label == "Назад")
             event = replace(self._event(self.owner_tg, "callback"), callback_message_id="1")
             back = processor.select_action(event, home_action.token)
             self.assertIn("Семья «Дом»", response_text(back))
-            self.assertIn("/family_members", response_text(self._send(processor, self.owner_tg, "/help")))
+            back.after_delivery(True)
+            self.assertIn("/screen action 3 — Участники", response_text(self._send(processor, self.owner_tg, "/help")))
             self._send(processor, self.owner_tg, "/family_shopping")
             self._send(processor, self.owner_tg, "/family")
             self.assertIn("/family_members", response_text(self._send(processor, self.owner_tg, "/help")))
@@ -1151,14 +1182,15 @@ class FamilyChannelsTest(unittest.TestCase):
             for identity in (self.owner_tg, self.owner_vk):
                 with self.subTest(channel=identity.channel):
                     home = self._send(processor, identity, "/family")
-                    self.assertEqual(response_text(home), "Семья «Дом»")
+                    self.assertIn("Семья «Дом»", response_text(home).splitlines())
                     self.assertIn("/family_members commands [<page>]", response_text(
                         self._send(processor, identity, "/help"),
                     ))
                     roster = (self._choose(processor, identity, home, "Участники") if identity.channel == "telegram"
                               else self._send(processor, identity, "/family_members"))
                     member = self._choose(processor, identity, roster, "2. Илья")
-                    self.assertEqual(response_text(member), "Илья\nУчастник семьи «Дом».")
+                    self.assertIn("Илья\nУчастник семьи «Дом».", response_text(member))
+                    self.assertIn("Исключить, Передать роль", response_text(member))
                     roster = self._choose(processor, identity, member, "Назад")
                     self.assertIn("Участники семьи «Дом»", response_text(roster))
                     home = self._choose(processor, identity, roster, "Назад")
@@ -1166,12 +1198,12 @@ class FamilyChannelsTest(unittest.TestCase):
                     invitation = (self._choose(processor, identity, home, "Пригласить")
                                   if identity.channel == "telegram"
                                   else self._send(processor, identity, "/family_invite"))
-                    self.assertEqual(response_text(invitation), "Приглашение в семью «Дом»")
+                    self.assertIn("Приглашение в семью «Дом»", response_text(invitation).splitlines())
                     issued = self._choose(processor, identity, invitation, "Создать код")
                     self.assertIn("По коду можно вступить один раз", response_text(issued))
                     self.assertNotIn("/family_invite", response_text(issued))
                     invitation = self._choose(processor, identity, issued, "Назад")
-                    self.assertEqual(response_text(invitation), "Приглашение в семью «Дом»")
+                    self.assertIn("Приглашение в семью «Дом»", response_text(invitation).splitlines())
                     self.assertIn("Семья «Дом»", response_text(self._choose(processor, identity, invitation, "Назад")))
 
     def test_shopping_pages_preserve_groups_numbers_and_full_titles(self) -> None:
@@ -1187,13 +1219,11 @@ class FamilyChannelsTest(unittest.TestCase):
             self.assertIn("Нужно купить", first_page)
             self.assertNotIn("Куплено", first_page)
             self.assertNotIn("Смотри другие страницы", first_page)
-            self.assertIn(f"1. {long_title[:90]}...", first_page.splitlines())
+            self.assertIn(f"1. {long_title}", first_page.splitlines())
             self.assertNotIn("/family_shopping item", first_page)
-            self.assertNotIn(long_title, first_page)
             self.assertEqual(response_text(self._send(processor, self.owner_tg, "/family_shopping item 1")),
                              f"1. {long_title}")
-            self.assertTrue(opened.view_delivery.start())
-            opened.view_delivery.finish("4")
+            self._deliver(opened, "4")
             action = next(action for action in opened.bound_actions if action.label == "Следующая страница")
             event = replace(self._event(self.owner_tg, "callback"), callback_message_id="4")
             updated = processor.select_action(event, action.token)
@@ -1237,8 +1267,7 @@ class FamilyChannelsTest(unittest.TestCase):
             direct = self._send(processor, self.owner_tg, "/add Хлеб\n\n Чай ")
             self.assertIn("1. Хлеб\n2. Чай", response_text(direct))
             self.assertIsNone(direct.view_delivery.target_message_id)
-            self.assertTrue(direct.view_delivery.start())
-            direct.view_delivery.finish("100")
+            self._deliver(direct, "100")
             self.assertIn("На ввод 10 минут", response_text(self._send(processor, self.owner_tg, "/add")))
             added = self._send(processor, self.owner_tg, "Чай\n\nМолоко, 2 л")
             self.assertIn("3. Чай\n4. Молоко, 2 л", response_text(added))
@@ -1355,8 +1384,7 @@ class FamilyChannelsTest(unittest.TestCase):
             self.assertIsNone(self._send(processor, self.guest, "/family_shopping").view_delivery.target_message_id)
             selecting = self._send(processor, self.guest, "/buy")
             self.assertIsNone(selecting.view_delivery.target_message_id)
-            self.assertTrue(selecting.view_delivery.start())
-            selecting.view_delivery.finish("40")
+            self._deliver(selecting, "40")
             old_choice = next(action for action in selecting.bound_actions if action.label == "1. Хлеб")
 
             self._rejoin_guest()
@@ -1482,7 +1510,7 @@ class FamilyChannelsTest(unittest.TestCase):
             self.assertIn("Нужно купить\n1. Сыр\n\nКуплено\n1. Хлеб\n2. Молоко", response_text(ordinary))
 
     def test_choice_beyond_ten_keeps_the_product_after_another_chat_shifts_numbers(self) -> None:
-        """Номер требует пересмотра страницы, а кнопка выбирает показанный товар."""
+        """Оба способа выбора требуют пересмотра страницы после сдвига номеров."""
         with self._runtime("family") as processor:
             self._joined_family(processor)
             self._seed_shopping("\n".join(f"Товар {number:02d}" for number in range(1, 14)))
@@ -1504,15 +1532,18 @@ class FamilyChannelsTest(unittest.TestCase):
             self.assertIn("11. Товар 12", response_text(shifted))
             self._deliver(shifted, "101")
             chosen = next(action for action in shifted.bound_actions if action.label == "11. Товар 12")
-            # Второй чат снова меняет позицию. Кнопка хранит номер показанного товара.
+            # Второй чат снова меняет позицию до нажатия старой кнопки.
             self._deliver(self._send(processor, self.guest, "1"), "102")
             after = processor.select_action(event, chosen.token)
+            self.assertIn("Нумерация изменилась", response_text(after))
             self._deliver(after, "101")
-            back = next(action for action in after.bound_actions if action.label == "Назад")
+            self.assertIn("11. Товар 13", response_text(after))
+            selected = self._send(processor, self.owner_tg, "/screen pick 11")
+            self._deliver(selected, "101")
+            back = next(action for action in selected.bound_actions if action.label == "Назад")
             ordinary = response_text(processor.select_action(event, back.token))
-            self.assertIn("Куплено\n1. Товар 12", ordinary)
-            self.assertIn("9. Товар 11\n10. Товар 13", ordinary)
-            self.assertNotIn("2/2", ordinary)
+            self.assertIn("Куплено\n1. Товар 13", ordinary)
+            self.assertIn("9. Товар 11\n10. Товар 12", ordinary)
 
     def test_family_is_server_opt_in_and_private_only(self) -> None:
         """Семейный вход недоступен без включения, регистрации и личного чата."""
@@ -1534,7 +1565,7 @@ class FamilyChannelsTest(unittest.TestCase):
         """Проверяет кнопки и ручные команды на одном хранилище обоих каналов."""
         with self._runtime("family") as processor:
             initial = self._send(processor, self.owner_tg, "/family")
-            self.assertEqual(response_text(initial), "Семья")
+            self.assertIn("Семья", response_text(initial).splitlines())
             self.assertIn("/family_create", response_text(self._send(processor, self.owner_tg, "/help")))
             waiting = self._choose(processor, self.owner_tg, initial, "Создать семью")
             self.assertIn("10 минут", response_text(waiting))
@@ -1640,7 +1671,7 @@ class FamilyChannelsTest(unittest.TestCase):
             choice = next(action for action in previous.bound_actions if action.label == "2. Илья")
             self.assertEqual(choice.purpose, ActionPurpose.SELECTION)
             at_source = replace(self._event(self.owner_vk, "callback"), callback_message_id="40")
-            self.assertIn("больше недоступна", response_text(processor.select_action(at_source, choice.token)))
+            self.assertEqual(processor.select_action(at_source, choice.token).callback_outcome, CallbackOutcome.STALE_MENU)
             self._deliver(previous, "40")
             wrong_message = replace(at_source, callback_message_id="899")
             self.assertIn("больше недоступна", response_text(processor.select_action(wrong_message, choice.token)))
@@ -1669,8 +1700,11 @@ class FamilyChannelsTest(unittest.TestCase):
             self.assertIn("Илья\nУчастник семьи «Дом»", response_text(card))
             self.assertNotIn("/family_remove ", response_text(card))
             help_text = response_text(processor(replace(no_inline, text="/help")))
-            self.assertIn("/family_remove ", help_text)
-            self.assertIn("/family_transfer ", help_text)
+            self.assertIn("/screen pick 2 — 2. Илья", help_text)
+            self._deliver(card, "43")
+            help_text = response_text(processor(replace(no_inline, text="/help")))
+            self.assertIn("/screen action 1 — Исключить", help_text)
+            self.assertIn("/screen action 2 — Передать роль", help_text)
 
     def test_members_with_equal_names_have_distinct_references(self) -> None:
         """Совпадение имени не подменяет участника в ручной команде."""
@@ -1694,12 +1728,12 @@ class FamilyChannelsTest(unittest.TestCase):
             self._joined_family(processor)
             open_invitation = replace(self._event(self.owner_tg, "/family_invite"), action_layout=ActionLayoutLimits())
             invitation = processor(open_invitation)
-            self.assertEqual([action.label for action in invitation.bound_actions], ["Помощь"])
+            self.assertEqual([action.label for action in invitation.bound_actions], ["Создать код", "Назад", "Помощь"])
             self.assertNotIn("/family_invite", response_text(invitation))
-            self.assertIn("/family_invite create", response_text(processor(replace(open_invitation, text="/help"))))
-            self.assertIn("Кнопки недоступны", response_text(invitation))
-            issued = processor(replace(open_invitation, text="/family_invite create"))
-            self.assertEqual([action.label for action in issued.bound_actions], ["Помощь"])
+            self._deliver(invitation, "42")
+            self.assertIn("/screen action 1 — Создать код", response_text(processor(replace(open_invitation, text="/help"))))
+            issued = processor(replace(open_invitation, text="/screen action 1"))
+            self.assertEqual([action.label for action in issued.bound_actions], ["Назад", "Помощь"])
             self.assertIn("Действует до", response_text(issued))
             self.assertNotIn("/family_invite", response_text(issued))
 
@@ -1771,8 +1805,9 @@ class FamilyChannelsTest(unittest.TestCase):
             listed = self._send(processor, self.owner_tg, "/confirm")
             self.assertNotIn(approve, response_text(listed))
             self.assertIn(approve, [action.command for action in listed.actions])
-            self.assertIn(approve, response_text(self._send(processor, self.owner_tg, "/help")))
-            self.assertIn(approve, response_text(self._send(processor, self.owner_tg, "/help")))
+            help_text = response_text(self._send(processor, self.owner_tg, "/help"))
+            self.assertIn("/screen action 1 — Исключить", help_text)
+            self.assertNotIn(approve, help_text)
             self.assertIn("Илья", response_text(self._send(processor, self.owner_tg, "/family_members")))
             self.assertIn("Действие отменено", response_text(self._send(
                 processor, self.owner_tg, self._decision(pending, "no"),
@@ -1838,7 +1873,9 @@ class FamilyChannelsTest(unittest.TestCase):
             now += 599
             listed = self._send(processor, self.guest, "/confirm")
             self.assertIn(self._decision(pending), [action.command for action in listed.actions])
-            self.assertIn(self._decision(pending), response_text(self._send(processor, self.guest, "/help")))
+            help_text = response_text(self._send(processor, self.guest, "/help"))
+            self.assertIn("Выйти из семьи", help_text)
+            self.assertNotIn(self._decision(pending), help_text)
             now += 1
             self.assertNotIn(self._decision(pending), response_text(self._send(processor, self.guest, "/confirm")))
             self.assertIn("Подтверждение недоступно", response_text(self._send(

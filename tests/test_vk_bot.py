@@ -52,13 +52,14 @@ class FakeVkClient:
         random_id: int | None = None,
         format_data: str | None = None,
         keyboard: str | None = None,
-    ) -> None:
-        """Запоминает отправленное сообщение."""
+    ) -> int:
+        """Запоминает отправленное сообщение и подтверждает его ID как messages.send."""
         self.random_ids.append(random_id)
         self.attempt_keyboards.append(keyboard)
         self.messages.append((peer_id, text))
         self.formats.append(format_data)
         self.keyboards.append(keyboard)
+        return 100 + len(self.messages)
 
     def send_editable_message(self, **kwargs) -> int:
         """Запоминает управляемое сообщение и выдаёт подтверждённый cmid."""

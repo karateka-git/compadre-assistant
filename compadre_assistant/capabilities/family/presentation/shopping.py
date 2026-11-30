@@ -13,11 +13,11 @@ from compadre_assistant.capabilities.family.domain.shopping import (
     MAX_ITEM_NUMBER, ItemChange, ItemChangeStatus, ShoppingItem, ShoppingItemStatus,
 )
 from compadre_assistant.core.presentation.incoming.action_contracts import (
-    ActionLayoutLimits, ActionPurpose, ActionScope, ScreenDestination, SectionMenuDelivery,
+    ActionLayoutLimits, ActionPurpose, ActionScope, ScreenDestination,
 )
 from compadre_assistant.core.presentation.incoming.menu import HELP_SECTION_ACTION
 from compadre_assistant.core.presentation.incoming.events import ReplyAddress
-from compadre_assistant.core.presentation.incoming.ports import IncomingResponse, ReplyAction, ResponseView
+from compadre_assistant.core.presentation.incoming.ports import CANCEL_SECTION_ACTION, IncomingResponse, ReplyAction, ResponseView
 from compadre_assistant.core.presentation.message_content import TextSpan, compose_content, text_content
 
 
@@ -30,7 +30,7 @@ _ORDINARY_PAGE_SIZE = 10  # Лимит группы «Нужно купить» 
 _SELECTION_PAGE_SIZE = 5  # Предметный предел числа товаров на странице выбора.
 _SELECTION_RESERVED_ROWS = 2  # Перелистывание и возврат занимают разные ряды.
 _SELECTION_RESERVED_BUTTONS = 3  # Две страницы и возврат доступны одновременно.
-_TITLE_PREVIEW = 90  # Предел длины названия перед тремя точками в тексте списка.
+_TITLE_PREVIEW = 90  # Резервный предел подписи кнопки при неизвестном бюджете канала.
 _MAX_SECTIONS = 4096  # Разделы давно не использованных чатов вытесняются из памяти.
 _RECENT_NUMBER_MESSAGES = 128  # Повторное событие канала не меняет следующий товар.
 
@@ -301,8 +301,8 @@ def shopping_list(
         layout: Вместимость кнопок и подписей в сообщении выбора.
 
     Returns:
-        Ответ со списком и действиями. Длинные названия в списке сокращаются,
-        а последняя страница может занять несколько сообщений.
+        Ответ со списком и действиями. Полные названия сохраняются в тексте,
+        длинная страница может занять несколько сообщений.
     """
     groups = _SHOPPING_GROUPS[:1] if selection is not None else _SHOPPING_GROUPS
     snapshot = selection_page if selection_page is not None else shopping_page(items, section.ordinary_page)
@@ -322,10 +322,7 @@ def shopping_list(
             if not group:
                 parts.append("\nСписок пуст.")
             for position, item in group:
-                title = item.name
-                if len(title) > _TITLE_PREVIEW:
-                    title = title[:_TITLE_PREVIEW] + "..."
-                parts.append(f"\n{position}. {title}")
+                parts.append(f"\n{position}. {item.name}")
 
     if selection is None:
         actions = shopping_section_actions(section)
@@ -348,7 +345,7 @@ def shopping_list(
     unavailable = text_content("Не удалось обновить список. Открой его заново.")
     return IncomingResponse(
         compose_content(*parts), suggested_actions=(*actions, HELP_SECTION_ACTION),
-        command_menu_delivery=SectionMenuDelivery.PRESERVE if selection is not None else SectionMenuDelivery.RECONCILE,
+        manual_screen=True,
         view=ResponseView(
             f"shopping:{section.action_key}", update=update, unavailable=unavailable if update else None,
             on_delivered=on_delivered,
@@ -371,7 +368,7 @@ def _selection_actions(
             label = label[:label_limit - 1] + "…"
         actions.append(ReplyAction(
             label, f"{command} pick {page.number} {selection} {position} {item.number}", row=row,
-            purpose=ActionPurpose.SELECTION,
+            purpose=ActionPurpose.SELECTION, pick_number=position,
         ))
     links = _shopping_page_links(page.number, page.last)
     row = len(page.visible)
@@ -388,4 +385,6 @@ def _selection_actions(
         "Назад", f"{command} show {section.ordinary_page} page", row=row,
         purpose=ActionPurpose.NAVIGATION, destination=ScreenDestination("shopping-list", section.ordinary_page),
     ))
+    if page.visible:
+        actions.append(replace(CANCEL_SECTION_ACTION, row=row + (layout.max_columns == 1)))
     return tuple(actions)

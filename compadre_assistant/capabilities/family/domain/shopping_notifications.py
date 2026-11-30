@@ -43,6 +43,14 @@ class ShoppingBatchRepository(Protocol):
         """Возвращает ещё нужные товары либо пустой кортеж для завершённого членства."""
         ...
 
+    def mark_delivered(self, batch: ShoppingBatch, channel: str, chat_id: str) -> None:
+        """Завершает подтверждённую попытку и сохраняет вход в указанном чате получателя."""
+        ...
+
+    def delivered_batch(self, recipient_id: int, channel: str, chat_id: str) -> ShoppingBatch | None:
+        """Находит последнюю доставленную сводку этого профиля и чата при прежнем членстве."""
+        ...
+
 
 @dataclass(frozen=True, slots=True)
 class ShoppingBatchWindow:

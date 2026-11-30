@@ -23,16 +23,16 @@ from compadre_assistant.core.presentation.incoming.ports import (
 
 _OCR_COMMAND = "/get_text_from_image"
 _OCR_INPUT_KIND = "ocr_image"
-_ASK_ACTION = ReplyAction("Задать вопрос", "/ask", scope=ActionScope.SECTION)
-_OCR_ACTION = ReplyAction("Извлечь текст с фото", _OCR_COMMAND, scope=ActionScope.SECTION)
+_ASK_ACTION = ReplyAction("Задать вопрос", "/ask", scope=ActionScope.SECTION, expose_command=True)
+_OCR_ACTION = ReplyAction("Извлечь текст с фото", _OCR_COMMAND, scope=ActionScope.SECTION, expose_command=True)
 _AI_ACTIONS = (
     _ASK_ACTION, _OCR_ACTION,
-    ReplyAction("Выйти из режима", "/exit", scope=ActionScope.SECTION,
+    ReplyAction("Выйти из режима", "/exit", scope=ActionScope.SECTION, expose_command=True,
                 purpose=ActionPurpose.NAVIGATION, destination=ScreenDestination("main")),
     HELP_SECTION_ACTION,
 )
 _WAITING_ACTIONS = (CANCEL_SECTION_ACTION, HELP_SECTION_ACTION)
-_QUESTION_RECEIPT = IncomingResponse(text_content("Вопрос принят. Готовлю ответ…"), suggested_actions=_WAITING_ACTIONS)
+_QUESTION_RECEIPT = IncomingResponse(text_content("Вопрос принят. Готовлю ответ…"), manual_screen=True, suggested_actions=_WAITING_ACTIONS)
 
 
 class AiCapability(IncomingCapabilityPort, PendingInputContinuationPort, SectionActionsQueryPort):
@@ -74,7 +74,7 @@ class AiCapability(IncomingCapabilityPort, PendingInputContinuationPort, Section
             ), ValueError("Аргументы команды входа в режим ИИ")))
         return CapabilityResult(IncomingResponse(text_content(
             "Режим ИИ включён. Здесь можно задать вопрос или распознать текст на фото.",
-        ), suggested_actions=_AI_ACTIONS))
+        ), manual_screen=True, suggested_actions=_AI_ACTIONS))
 
     def section_actions(
         self, app_user: AppUser, address: ReplyAddress, mode_revision: int, pending: PendingInput | None,
@@ -105,14 +105,14 @@ class AiCapability(IncomingCapabilityPort, PendingInputContinuationPort, Section
         if event.images:
             return CapabilityResult(IncomingResponse(text_content(
                 "Выбери «Извлечь текст с фото» и пришли фото следующим сообщением.",
-            ), suggested_actions=(_OCR_ACTION, HELP_SECTION_ACTION)))
+            ), manual_screen=True, suggested_actions=(_OCR_ACTION, HELP_SECTION_ACTION)))
         parts = event.text.split(maxsplit=1)
         if parts and parts[0] == _OCR_COMMAND:
             return CapabilityResult(self._begin_ocr(context, event, parts[1] if len(parts) > 1 else ""))
         if not parts or parts[0] != "/ask":
             return CapabilityResult(IncomingResponse(text_content(
                 "Выбери «Задать вопрос» и пришли свой вопрос следующим сообщением.",
-            ), suggested_actions=(_ASK_ACTION, HELP_SECTION_ACTION)))
+            ), manual_screen=True, suggested_actions=(_ASK_ACTION, HELP_SECTION_ACTION)))
 
         question = parts[1] if len(parts) > 1 else ""
         if not question.strip() and context.pending_inputs is not None:
@@ -122,11 +122,11 @@ class AiCapability(IncomingCapabilityPort, PendingInputContinuationPort, Section
         except EmptyQuestionError as error:
             return CapabilityResult(IncomingResponse(text_content(
                 "Выбери «Задать вопрос» и пришли непустой вопрос следующим сообщением."
-            ), error, suggested_actions=(_ASK_ACTION, HELP_SECTION_ACTION)))
+            ), error, manual_screen=True, suggested_actions=(_ASK_ACTION, HELP_SECTION_ACTION)))
         except QuestionTooLongError as error:
             return CapabilityResult(IncomingResponse(
                 text_content(str(error) + " Сократи вопрос и начни ввод заново."), error,
-                suggested_actions=(_ASK_ACTION, HELP_SECTION_ACTION)
+                manual_screen=True, suggested_actions=(_ASK_ACTION, HELP_SECTION_ACTION)
                 if context.pending_inputs is not None else (HELP_SECTION_ACTION,),
             ))
         return CapabilityResult(_QUESTION_RECEIPT, cancellable_action=self._question_action(question))
@@ -135,7 +135,7 @@ class AiCapability(IncomingCapabilityPort, PendingInputContinuationPort, Section
         """Запоминает профиль и режим, в которых можно принять одно фото."""
         if arguments.strip():
             return IncomingResponse(text_content("Выбери «Извлечь текст с фото» и пришли одно фото следующим сообщением."),
-                                    suggested_actions=(_OCR_ACTION, HELP_SECTION_ACTION))
+                                    manual_screen=True, suggested_actions=(_OCR_ACTION, HELP_SECTION_ACTION))
         return self._begin_input(context, event, image=True)
 
     def _begin_input(self, context: HandlerContext, event: IncomingEvent, *, image: bool) -> IncomingResponse:
@@ -143,14 +143,14 @@ class AiCapability(IncomingCapabilityPort, PendingInputContinuationPort, Section
         pending_inputs = context.pending_inputs
         if pending_inputs is None:
             return IncomingResponse(text_content("Ожидание ввода недоступно. Попробуй позже."),
-                                    suggested_actions=(HELP_SECTION_ACTION,))
+                                    manual_screen=True, suggested_actions=(HELP_SECTION_ACTION,))
         with pending_inputs.lock(event.reply_address):
             current = pending_inputs.get(event.reply_address)
             if (current is not None and current.external_user_id not in (None, event.external_user_id)
                     and not pending_inputs.expired(current)):
                 return IncomingResponse(text_content(
                     "В этом чате ожидается ввод от другого участника. Дождись завершения его шага.",
-                ), suggested_actions=(HELP_SECTION_ACTION,))
+                ), manual_screen=True, suggested_actions=(HELP_SECTION_ACTION,))
             pending_inputs.begin(
                 event.reply_address, self.descriptor.capability_id, _OCR_INPUT_KIND if image else "ask_question",
                 app_user_id=context.app_user.id, required_mode=self.descriptor.capability_id, accepts_images=image,
@@ -160,7 +160,7 @@ class AiCapability(IncomingCapabilityPort, PendingInputContinuationPort, Section
             )
         prompt = "Пришли одно фото или скриншот" if image else "Введи один вопрос для модели"
         return IncomingResponse(text_content(prompt + " следующим сообщением. Ожидание действует 10 минут."),
-                                suggested_actions=_WAITING_ACTIONS)
+                                manual_screen=True, suggested_actions=_WAITING_ACTIONS)
 
     def _recognize(self, attachment: ImageAttachment, is_cancelled: Callable[[], bool]) -> IncomingResponse:
         """Преобразует результат распознавания в текст для исходного канала."""
@@ -177,9 +177,9 @@ class AiCapability(IncomingCapabilityPort, PendingInputContinuationPort, Section
             failure = "Не удалось распознать текст на фото. "
         else:
             return IncomingResponse(text_content(result.text if result.text is not None else "На фото нет текста."),
-                                    suggested_actions=_AI_ACTIONS)
+                                    manual_screen=True, suggested_actions=_AI_ACTIONS)
         return IncomingResponse(text_content(failure + "Начни распознавание заново и пришли фото."),
-                                suggested_actions=(_OCR_ACTION, HELP_SECTION_ACTION))
+                                manual_screen=True, suggested_actions=(_OCR_ACTION, HELP_SECTION_ACTION))
 
     def _question_action(self, question: str) -> CancellableAction:
         """Передаёт исполнителю только уже проверенный вопрос."""
@@ -193,13 +193,13 @@ class AiCapability(IncomingCapabilityPort, PendingInputContinuationPort, Section
     def _answer(self, question: str) -> IncomingResponse:
         """Выполняет проверенный вопрос и преобразует ошибки модели в ответы чата."""
         try:
-            response = IncomingResponse(text_content(self._question.execute(question)), suggested_actions=_AI_ACTIONS)
+            response = IncomingResponse(text_content(self._question.execute(question)), manual_screen=True, suggested_actions=_AI_ACTIONS)
         except AiModelTimeoutError as error:
             response = IncomingResponse(text_content('Модель не успела ответить. Попробуй задать вопрос позже.'),
-                                        error, suggested_actions=(_ASK_ACTION, HELP_SECTION_ACTION))
+                                        error, manual_screen=True, suggested_actions=(_ASK_ACTION, HELP_SECTION_ACTION))
         except AiModelError as error:
             response = IncomingResponse(text_content('Не удалось получить ответ модели. Попробуй задать вопрос позже.'),
-                                        error, suggested_actions=(_ASK_ACTION, HELP_SECTION_ACTION))
+                                        error, manual_screen=True, suggested_actions=(_ASK_ACTION, HELP_SECTION_ACTION))
         return response
 
     def continue_input(
@@ -219,24 +219,24 @@ class AiCapability(IncomingCapabilityPort, PendingInputContinuationPort, Section
             if len(event.images) != 1:
                 return PendingInputResult(IncomingResponse(text_content(
                     "Пришли одно фото или скриншот. Для отмены нажми «Отмена».",
-                ), suggested_actions=_WAITING_ACTIONS), PendingInputOutcome.RETRY)
+                ), manual_screen=True, suggested_actions=_WAITING_ACTIONS), PendingInputOutcome.RETRY)
             attachment = event.images[0]
-            receipt = IncomingResponse(text_content("Фото получено. Распознаю текст."), suggested_actions=_WAITING_ACTIONS)
+            receipt = IncomingResponse(text_content("Фото получено. Распознаю текст."), manual_screen=True, suggested_actions=_WAITING_ACTIONS)
             return PendingInputResult(receipt, PendingInputOutcome.COMPLETE,
                                       cancellable_action=lambda is_cancelled: self._recognize(attachment, is_cancelled))
         if pending.input_kind != "ask_question":
             return PendingInputResult(IncomingResponse(text_content(
                 "Ожидание вопроса недоступно. Начни ввод заново."
-            ), suggested_actions=(_ASK_ACTION, HELP_SECTION_ACTION)), PendingInputOutcome.COMPLETE)
+            ), manual_screen=True, suggested_actions=(_ASK_ACTION, HELP_SECTION_ACTION)), PendingInputOutcome.COMPLETE)
         try:
             question = self._question.validate_question(event.text)
         except EmptyQuestionError as error:
             return PendingInputResult(IncomingResponse(text_content(
                 "Вопрос пуст. Пришли непустой вопрос или нажми «Отмена»."
-            ), error, suggested_actions=_WAITING_ACTIONS), PendingInputOutcome.RETRY)
+            ), error, manual_screen=True, suggested_actions=_WAITING_ACTIONS), PendingInputOutcome.RETRY)
         except QuestionTooLongError as error:
             return PendingInputResult(IncomingResponse(text_content(
                 str(error) + " Сократи вопрос и пришли его ещё раз или нажми «Отмена»."
-            ), error, suggested_actions=_WAITING_ACTIONS), PendingInputOutcome.RETRY)
+            ), error, manual_screen=True, suggested_actions=_WAITING_ACTIONS), PendingInputOutcome.RETRY)
         return PendingInputResult(_QUESTION_RECEIPT, PendingInputOutcome.COMPLETE,
                                   cancellable_action=self._question_action(question))

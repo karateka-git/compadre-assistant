@@ -343,7 +343,7 @@ class IncomingBoundaryTest(unittest.TestCase):
         """Содержание сообщения никогда не выбирает возможность автоматически."""
         for text in ("обычный текст", "https://example.com/article", "да", "/unknown"):
             reply = self.dispatcher.execute(_event(text))
-            self.assertIn("Выбери, что сделать дальше", response_text(reply))
+            self.assertIn("Доступные разделы", response_text(reply))
         self.assertFalse(self.capability.calls)
         self.assertIsNone(self.repository.get(self.key))
 

@@ -32,6 +32,7 @@ from compadre_assistant.core.domain.capability_preferences import CapabilityDefa
 from compadre_assistant.core.presentation.notifications import NotificationRetry, NotificationSend, NotificationSource, NotificationTarget
 from compadre_assistant.core.presentation.incoming.events import IncomingEvent, ReplyAddress
 from compadre_assistant.core.presentation.incoming.ports import (
+    BoundReplyAction,
     CallbackOutcome,
     ChannelCompletionHandler,
     CommandMenuUpdate,
@@ -222,6 +223,7 @@ class ChannelMessageProcessor:
         self._deferred_actions = DeferredActions()
         self._deferred_menu_closed = Event()
         self._response_actions = ResponseActionStore()
+        # Ручной вход связан с последней подтверждённой доставкой в данном личном чате.
         self._registry = CapabilityRegistry(
             (*capabilities, SettingsCapability(messenger_dialogs, self._linked_channels)),
             disabled_capabilities, profile_access=profile_access,
@@ -277,9 +279,39 @@ class ChannelMessageProcessor:
                     raise NotificationRetry(5) from error
                 if address.channel != channel or current != NotificationTarget(True, address):
                     raise NotificationRetry(1)
-                send(address, response)
-
+                if channel == "vk":
+                    with self._menu_lock:
+                        send(address, self._vk_notice_with_screen(address, response))
+                else:
+                    send(address, response)
             source.dispatch(channel, now or datetime.now(UTC), route, deliver)
+
+    def _delivered_notice_actions(self, user_id: int, address: ReplyAddress) -> tuple[BoundReplyAction, ...]:
+        return tuple(action for _, source in self._notification_sources
+                     for action in source.delivered_actions(user_id, address))
+
+    def _vk_notice_with_screen(self, address: ReplyAddress, response: IncomingResponse) -> IncomingResponse:
+        """Добавляет кнопку сводки к проверенным действиям текущего экрана личного VK."""
+        event = IncomingEvent(address.channel, address.chat_id, "notification-menu", "/help", address.chat_id)
+        with connect_database(self._database_path) as db:
+            identities = create_user_identity_service(db)
+            known = identities.find_known_private_chat(address.channel, address.chat_id)
+            if known is None:
+                raise NotificationRetry(1)
+            dispatcher = IncomingMessageDispatcher(
+                registry=self._registry, pending_inputs=self._pending_inputs, deferred_actions=self._deferred_actions,
+                user_identity_service=identities, chat_mode_repository=SQLiteChatModeRepository(db),
+                capability_preference_repository=SQLiteUserCapabilityPreferenceRepository(db),
+            )
+            context = dispatcher.action_context(event)
+            actions = self._response_actions.screen_actions(event, context)
+            if not actions:
+                menu, _ = dispatcher.command_menu_snapshot(event, known_user=known[0], preserve_expired=True,
+                                                           cleanup_pending=False)
+                options = replace(response, bound_actions=(), suggested_actions=menu.section_actions or ())
+                actions = dispatcher.bind_response_actions(event, options, self._response_actions,
+                                                           view_origin=context).bound_actions
+        return replace(response, bound_actions=(*actions, *response.bound_actions))
 
     def _linked_channels(self, app_user_id: int) -> frozenset[str]:
         with connect_database(self._database_path) as connection:
@@ -767,6 +799,8 @@ class ChannelMessageProcessor:
                 deferred_actions=self._deferred_actions,
                 deferred_access=self._deferred_access,
                 deferred_menu_refresh=refresh_deferred_menu if menu_update_handler is not None else None,
+                response_actions=action_store,
+                notification_actions=self._delivered_notice_actions,
                 user_identity_service=create_user_identity_service(connection),
                 chat_mode_repository=SQLiteChatModeRepository(connection),
                 capability_preference_repository=SQLiteUserCapabilityPreferenceRepository(connection),
@@ -790,14 +824,21 @@ class ChannelMessageProcessor:
                                 chat_mode_repository=SQLiteChatModeRepository(background_connection),
                                 capability_preference_repository=SQLiteUserCapabilityPreferenceRepository(background_connection),
                             )
-                            if background_dispatcher.action_context(origin) == completion_context:
+                            current = background_dispatcher.action_context(origin)
+                            if not completion_context.same_access(current):
+                                return
+                            if current == completion_context:
                                 response = background_dispatcher.resume_navigation(origin, response)
                                 response = background_dispatcher.bind_response_actions(
                                     origin, response, action_store, view_origin=completion_context,
                                     generation=generation, expected_context=completion_context,
                                 )
+                            else:
+                                response = replace(response, manual_screen=False, suggested_actions=(), actions=(),
+                                                   preserve_manual_screen=True, preserve_source_actions=True)
                     except Exception:
                         LOGGER.exception("Could not bind background response actions")
+                        return
                 response = replace(response, suggested_actions=tuple(
                     action for action in response.suggested_actions if action.url is None
                 ))
@@ -805,6 +846,11 @@ class ChannelMessageProcessor:
 
             completion = deliver if completion_handler is not None else None
             menu_handler = menu_updates.append if menu_update_handler is not None else None
+            if token is None and not incoming_message.menu_choice and incoming_message.text.lstrip().startswith("/"):
+                text = " ".join(incoming_message.text.split())
+                if " " in text and self._registry.by_command(text.split()[0]) is not None:
+                    notices = dispatcher.notification_actions_for(incoming_message)
+                    token = next((action.token for action in notices if action.public_command == text), None)
             if token is None:
                 response = dispatcher.execute(incoming_message, completion, menu_handler)
             elif menu_choice is not None and menu_choice[0] == original_context:

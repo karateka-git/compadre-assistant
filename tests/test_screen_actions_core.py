@@ -14,6 +14,7 @@ from compadre_assistant.core.presentation.incoming.action_contracts import (
     ActionLayoutLimits, ActionPurpose, ActionScope, ScreenDestination,
 )
 from compadre_assistant.core.presentation.incoming.dispatcher import IncomingMessageDispatcher
+from compadre_assistant.core.presentation.incoming.action_selection import ActionContext, ResponseActionStore
 from compadre_assistant.core.presentation.incoming.events import IncomingEvent
 from compadre_assistant.core.presentation.incoming.menu import HELP_SECTION_ACTION
 from compadre_assistant.core.presentation.incoming.ports import (
@@ -80,6 +81,139 @@ class ScreenActionsCoreTest(unittest.TestCase):
         with patch.object(IncomingMessageDispatcher, "execute", return_value=response):
             return self.processor(event or self.event)
 
+    def test_screen_snapshot_uses_confirmed_generation_and_owner(self):
+        """Сбой и поздние квитанции не меняют выбор, пока новая страница не доставлена."""
+        now = [10.0]
+        store = ResponseActionStore(clock=lambda: now[0])
+        context = ActionContext(None, None, 0, (), None)
+        rows = (ReplyAction("Седьмая строка", "/register", pick_number=7),)
+        older, current = (store.register(self.event, context, ((row, None, None),)) for row in rows * 2)
+        notified = []
+        first = store.screen_receipt(self.event, context, 1, older, None, notified.append)
+        second = store.screen_receipt(self.event, context, 2, current, None, None)
+        self.assertFalse(store.screen_actions(self.event, context))
+        second(True)
+        first(True)
+        first(False)
+        self.assertEqual(notified, [True])
+        self.assertEqual(store.screen_actions(self.event, context), current)
+        self.assertEqual(current[0].pick_number, 7)
+        for foreign in (replace(self.event, chat_id="42"), replace(self.event, external_user_id="42")):
+            self.assertFalse(store.screen_actions(foreign, context))
+        self.assertFalse(store.screen_actions(self.event, replace(context, app_user_id=1)))
+        store.screen_receipt(self.event, context, 3, (), None, None)(False)
+        self.assertEqual(store.screen_actions(self.event, context), current)
+        store.screen_receipt(self.event, context, 4, (), None, None)(True)
+        self.assertFalse(store.screen_actions(self.event, context))
+
+    def test_plain_text_delivery_activates_manual_actions_with_zero_button_budget(self):
+        """Публикация текста сохраняет номер из сообщения даже без клавиатуры."""
+        event = replace(self.event, action_layout=ActionLayoutLimits())
+        response = self.issue(IncomingResponse(text_content("7. Чек"),
+            suggested_actions=(ReplyAction("Чек", "/choose first", pick_number=7),),
+            manual_screen=True), event=event)
+        with connect_database(self.path) as connection:
+            # Получаем реальный допуск тестового профиля в активном разделе.
+            user = create_user_identity_service(connection).find_known_private_chat("telegram", "1001")[0]
+        action = response.bound_actions[0]
+        store = self.processor._response_actions
+        context = store._entries[action.token].context
+        self.assertEqual(context.app_user_id, user.id)
+        self.assertFalse(store.screen_actions(event, context))
+        response.after_delivery(True)
+        self.assertEqual(store.screen_actions(event, context), (action,))
+
+    def test_manual_help_choice_url_and_bad_number_use_the_same_delivered_screen(self):
+        """Подсказки и ссылка сохраняют экран; команда один раз выполняет показанный выбор."""
+        self.owner.available = (
+            ReplyAction("7. Хлеб", "/choose buy-id", pick_number=7),
+            ReplyAction("Следующая страница", "/choose page-2"),
+            ReplyAction("Открыть бота", url="https://example.org/bot"),
+            HELP_SECTION_ACTION,
+        )
+        response = self.issue(IncomingResponse(text_content("7. Хлеб"), manual_screen=True,
+                                               suggested_actions=self.owner.available))
+        response.after_delivery(True)
+        def send(text):
+            return self.processor(replace(self.event, text=text))
+
+        for request, expected in (
+            ("/help", "/screen pick 7 — 7. Хлеб"),
+            ("/screen action 2", "https://example.org/bot"),
+            ("/screen pick 1", "нет"),
+            ("/screen action -1", "нет"),
+            ("/screen action 99999999999999999999999999", "нет"),
+            ("/help", "/screen action 1 — Следующая страница"),
+        ):
+            result = send(request)
+            self.assertIn(expected, response_text(result))
+            self.assertNotIn("buy-id", response_text(result))
+            self.assertTrue(result.preserve_manual_screen)
+        calls = len(self.owner.calls)
+        send("/screen pick 7")
+        self.assertEqual(len(self.owner.calls), calls + 1)
+        self.assertEqual(self.owner.calls[-1][1].text, "/choose buy-id")
+        self.assertIn("недоступен", response_text(send("/screen pick 7")))
+        self.assertEqual(len(self.owner.calls), calls + 1)
+
+    def test_manual_choice_for_managed_page_requires_delivery_and_live_generation(self):
+        """Ручной выбор разделяет допуск и одноразовый токен с кнопкой карточки."""
+        def page(label):
+            return self.issue(IncomingResponse(text_content(label), manual_screen=True,
+                view=ResponseView("manual"), suggested_actions=(
+                    ReplyAction(label, "/choose " + label, purpose=ActionPurpose.SELECTION, pick_number=4),)))
+
+        old = page("старая")
+        self.assertTrue(old.view_delivery.start())
+        old.view_delivery.finish("10")
+        old.after_delivery(True)
+        new = page("новая")
+        self.assertTrue(new.view_delivery.start())
+        new.view_delivery.finish(None)
+        new.after_delivery(False)
+        self.assertIn("старая", response_text(self.processor(replace(self.event, text="/help"))))
+        new = page("новая")
+        self.assertTrue(new.view_delivery.start())
+        new.view_delivery.finish("11")
+        new.after_delivery(True)
+        self.processor(replace(self.event, text="/screen pick 4"))
+        self.assertEqual(self.owner.calls[-1][1].text, "/choose новая")
+        count = len(self.owner.calls)
+        self.processor.select_action(replace(self.event, callback_message_id="11"), new.bound_actions[0].token)
+        self.assertEqual(len(self.owner.calls), count)
+
+    def test_screen_help_button_and_invalid_command_preserve_unregistered_input(self):
+        """При регистрации просмотр справки и ошибка номера сохраняют ввод имени."""
+        event = replace(self.event, chat_id="2002", external_user_id="2002", text="/register")
+        self.processor(event)
+        screen = self.issue(IncomingResponse(text_content("Пришли имя."),
+            manual_screen=True, suggested_actions=(ReplyAction("Отмена", "/cancel"), HELP_SECTION_ACTION)),
+            event=event)
+        screen.after_delivery(True)
+        help_reply = self.processor.select_action(event, screen.bound_actions[1].token)
+        self.assertIn("/cancel", response_text(help_reply))
+        self.assertEqual(response_text(help_reply), response_text(self.processor(replace(event, text="/help"))))
+        self.assertIn("нет", response_text(self.processor(replace(event, text="/screen pick 2"))))
+        self.processor(replace(event, text="Света"))
+        with connect_database(self.path) as connection:
+            user, _ = create_user_identity_service(connection).find_known_private_chat("telegram", "2002")
+            self.assertEqual(user.display_name, "Света")
+
+    def test_group_manual_actions_are_scoped_to_author_and_mode(self):
+        """Номер группового экрана доступен только автору до выхода из режима."""
+        group = replace(self.event, chat_id="-2400")
+        self.processor(group)
+        screen = self.issue(IncomingResponse(text_content("4. Выбрать"), manual_screen=True,
+            suggested_actions=(ReplyAction("Выбрать", "/choose", pick_number=4),)), event=group)
+        screen.after_delivery(True)
+        request = replace(group, text="/screen pick 4")
+        count = len(self.owner.calls)
+        self.assertIn("недоступен", response_text(self.processor(replace(request, external_user_id="3003"))))
+        self.assertEqual(len(self.owner.calls), count)
+        self.processor(replace(group, text="/exit"))
+        self.assertIn("недоступен", response_text(self.processor(request)))
+        self.assertEqual(len(self.owner.calls), count)
+
     def test_query_is_read_only_and_uses_the_same_description_in_both_channels(self):
         """Текст запроса /exit не выполняется, а действия не дублируются."""
         before = (len(self.owner.entries), len(self.owner.calls))
@@ -140,9 +274,11 @@ class ScreenActionsCoreTest(unittest.TestCase):
         choice = self.processor(replace(self.event, text="/disable"))
         button = next(action for action in choice.bound_actions if action.purpose == ActionPurpose.SELECTION)
         press = replace(self.event, callback_message_id="42")
-        self.assertIn("недоступна", response_text(self.processor.select_action(press, button.token)))
+        self.assertEqual(self.processor.select_action(press, button.token).callback_outcome.notice,
+                         "Это меню уже устарело")
         self.assertTrue(choice.view_delivery.start())
         choice.view_delivery.finish("42")
+        choice.after_delivery(True)
         self.processor(replace(self.event, text="/cancel"))
         self.assertEqual(self.processor.select_action(press, button.token).callback_outcome.notice,
                          "Это меню уже устарело")

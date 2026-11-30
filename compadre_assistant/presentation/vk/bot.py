@@ -6,6 +6,7 @@ import random
 import time
 from collections import OrderedDict, deque
 from collections.abc import Callable
+from dataclasses import replace
 from functools import partial
 from hashlib import blake2s
 from random import randint
@@ -79,9 +80,15 @@ class VkRateLimitError(VkTransientError):
 def _send_vk_notification(client: VkApiClient, address: ReplyAddress, response: IncomingResponse) -> None:
     """Отправляет короткий анонс с кнопкой, проверяя подтверждение messages.send."""
     chunk, = render_vk_content(response.content)
+    # Сводка дополняет ранее доставленный экран. У копий кнопок сохраняются
+    # исходные токены, по которым ядро проверяет владельца и поколение выбора.
+    columns = max(1, (len(response.bound_actions) + 9) // 10)
+    buttons = tuple(replace(item, response_id="notification", row=index // columns)
+                    for index, item in enumerate(response.bound_actions))
+    keyboard = _vk_screen_menu(replace(response, bound_actions=buttons, manual_screen=True), True)
     try:
         result = client.send_message(peer_id=int(address.chat_id), text=chunk.text, format_data=chunk.format_data,
-                                     keyboard=_serialize_vk_inline_keyboard(response))
+                                     keyboard=keyboard)
     except VkRateLimitError as error:
         raise NotificationRetry(30) from error
     except VkApiRejection as error:
@@ -865,7 +872,8 @@ def _response_menu_delivery(
         return None
 
     def deliver_reply(event: IncomingEvent, send: _SendWithMenu, response: IncomingResponse) -> bool:
-        if response.view_delivery is not None and response.view_delivery.screen_actions_in_menu:
+        if ((response.manual_screen and event.chat_id == event.external_user_id)
+                or response.view_delivery is not None and response.view_delivery.screen_actions_in_menu):
             return deliver(event, handler, send, screen_actions_in_menu=True)
         if response.preserve_source_actions and response.view_delivery is None and response.retire_views_after_delivery is None:
             return deliver(event, handler, send, preserve_screen_menu=True)
@@ -1017,6 +1025,15 @@ def _safe_send_vk_message(
 
     def send(update: CommandMenuUpdate | None) -> tuple[bool, bool | None]:
         keyboard = None
+        if response.manual_screen and 0 < peer_id < 2_000_000_000 and response.view_delivery is None:
+            enabled = VK_INLINE_ACTIONS_ENABLED if include_bound_actions is None else include_bound_actions
+            keyboard = _manual_vk_keyboard(response, enabled, logger)
+            sent, menu_sent = _send_vk_message(
+                client, peer_id=peer_id, response=response, logger=logger, sleeper=sleeper,
+                limit=limit, include_bound_actions=False, menu_keyboard=keyboard,
+                on_confirmed_reply=confirm_replacement,
+            )
+            return sent and replacement_confirmed, menu_sent and replacement_confirmed
         if update is not None and update.address == ReplyAddress("vk", str(peer_id)) and 0 < peer_id < 2_000_000_000:
             try:
                 keyboard = _serialize_vk_command_menu(update)
@@ -1037,8 +1054,9 @@ def _safe_send_vk_message(
         return outcome
 
     try:
-        has_screen_menu = response.view_delivery is not None and response.view_delivery.screen_actions_in_menu
-        if not has_screen_menu:
+        managed_menu = response.view_delivery is not None and response.view_delivery.screen_actions_in_menu
+        has_screen_menu = managed_menu or (response.manual_screen and 0 < peer_id < 2_000_000_000)
+        if not managed_menu:
             response = _send_vk_png(client, peer_id, response, logger)
         reconcile_menu = deliver_menu is not None and (has_screen_menu or response.command_menu_delivery is SectionMenuDelivery.RECONCILE)
         delivered = deliver_menu(send) if reconcile_menu else send(None)[0]
@@ -1090,7 +1108,8 @@ def _send_vk_view(
             if delivery.screen_actions_in_menu:
                 try:
                     enabled = VK_INLINE_ACTIONS_ENABLED if include_bound_actions is None else include_bound_actions
-                    keyboard = _vk_screen_menu(response, enabled)
+                    keyboard = (_manual_vk_keyboard(response, enabled, logger) if response.manual_screen
+                                else _vk_screen_menu(response, enabled))
                 except ValueError:
                     logger.warning("VK screen menu omitted: invalid action layout")
                     # Сохраняем ручной путь; finish(None) не активирует эти токены.
@@ -1362,14 +1381,25 @@ def _serialize_vk_inline_keyboard(response: IncomingResponse) -> str | None:
 
 
 def _vk_screen_menu(response: IncomingResponse, enabled: bool) -> str:
-    rows = _vk_screen_action_rows(response, max_rows=10) if enabled else []
+    rows = _vk_screen_action_rows(response, max_rows=10, include_section=response.manual_screen) if enabled else []
     return json.dumps({"one_time": False, "inline": False, "buttons": rows},
                       ensure_ascii=False, separators=(",", ":"))
 
 
-def _vk_screen_action_rows(response: IncomingResponse, *, max_rows: int) -> list[list[dict[str, object]]]:
+def _manual_vk_keyboard(response: IncomingResponse, enabled: bool, logger: logging.Logger) -> str:
+    """Сохраняет текстовый выбор при невозможности показать точное меню целиком."""
+    try:
+        return _vk_screen_menu(response, enabled)
+    except ValueError:
+        logger.warning("VK screen menu omitted: invalid action layout")
+        return _vk_screen_menu(response, False)
+
+
+def _vk_screen_action_rows(
+    response: IncomingResponse, *, max_rows: int, include_section: bool = False,
+) -> list[list[dict[str, object]]]:
     """Группирует проверенные адресные действия для клавиатуры выбранного вида."""
-    actions = tuple(action for action in response.bound_actions if action.scope == ActionScope.SCREEN)
+    actions = tuple(action for action in response.bound_actions if include_section or action.scope == ActionScope.SCREEN)
     if not actions:
         return []
     max_buttons = max_rows * VK_ACTION_LAYOUT.max_columns

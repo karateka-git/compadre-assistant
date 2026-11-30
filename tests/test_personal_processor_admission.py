@@ -219,9 +219,9 @@ class PersonalProcessorAdmissionTest(unittest.TestCase):
         self.assertIn("Перенести аккаунт?", rebind)
         self.assertNotIn("/confirm", rebind)
         help_text = send_vk("/help")
-        confirmation = re.search(r"/confirm core identity \d+ \d+ yes", help_text)
+        confirmation = re.search(r"(/screen action \d+) — Перенести аккаунт", help_text)
         self.assertIsNotNone(confirmation, help_text)
-        self.assertIn("перепривязал", send_vk(confirmation.group()))
+        self.assertIn("перепривязал", send_vk(confirmation.group(1)))
         self.assertIn("Актуальное состояние", send_vk("/example"))
         self.assertIn("лично выключена", tg("/example"))
         with connect_database(self.path) as connection:

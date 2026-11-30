@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import contextmanager
+from collections.abc import Iterator
 
 from compadre_assistant.capabilities.obsidian.domain.pending import PendingOrigin
 from compadre_assistant.capabilities.obsidian.data.sqlite.article_flow_lease_repository import SQLiteArticleFlowLeaseRepository
 
 from compadre_assistant.core.data.sqlite.connection import connect_database
 from compadre_assistant.core.domain.users.entities import AppUser
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -23,9 +25,13 @@ from compadre_assistant.capabilities.obsidian.domain.articles.ports import Incom
 from compadre_assistant.capabilities.obsidian.domain.articles.processing import ProcessArticleUrlUseCase
 from compadre_assistant.capabilities.obsidian.domain.articles.processing import ProcessArticleUrlCommand, ProcessArticleUrlError
 from compadre_assistant.capabilities.obsidian.presentation.processing import ObsidianMessageHandler, ObsidianMessageResult
-from compadre_assistant.core.presentation.incoming.events import IncomingEvent
+from compadre_assistant.core.presentation.incoming.events import IncomingEvent, ReplyAddress
 from compadre_assistant.capabilities.obsidian.presentation.commands import obsidian_descriptor
-from compadre_assistant.core.presentation.incoming.ports import CapabilityDescriptor, CapabilityResult, HandlerContext, IncomingCapabilityPort
+from compadre_assistant.core.presentation.incoming.ports import (
+    CapabilityDescriptor, CapabilityResult, ConfirmationQueryResult, ContextualCommandQueryPort, HandlerContext,
+    IncomingCapabilityPort, PendingConfirmationQueryPort, PendingInput, PendingInputContinuationPort, PendingInputResult,
+    ReplyAction, ScreenLinkQueryPort, SectionActionsQueryPort,
+)
 from compadre_assistant.capabilities.obsidian.domain.reviews.proposal import PrepareObsidianReviewUseCase
 from compadre_assistant.capabilities.obsidian.domain.reviews.confirmation import (
     ObsidianProposalConfirmationService,
@@ -154,7 +160,8 @@ class ObsidianProcessRuntime:
                 close()
 
 
-class ObsidianCapability(IncomingCapabilityPort):
+class ObsidianCapability(IncomingCapabilityPort, ContextualCommandQueryPort, PendingConfirmationQueryPort,
+                         PendingInputContinuationPort, SectionActionsQueryPort, ScreenLinkQueryPort):
     """Держит один зарегистрированный вход и открывает SQLite только для вызова."""
 
     def __init__(
@@ -205,17 +212,54 @@ class ObsidianCapability(IncomingCapabilityPort):
         """Возвращает статическую справку без обращения к SQLite."""
         return self._descriptor
 
+    @contextmanager
+    def _operation(self) -> Iterator[ObsidianMessageHandler]:
+        with connect_database(self._database_path) as connection:
+            yield create_obsidian_entry(connection, **self._options)
+
+    def section_actions(self, app_user: AppUser, address: ReplyAddress, mode_revision: int,
+                        pending: PendingInput | None) -> tuple[ReplyAction, ...]:
+        """Читает текущий набор действий хранилища на соединении операции."""
+        with self._operation() as handler:
+            return handler.section_actions(app_user, address, mode_revision, pending)
+
+    def visible_mode_commands(self, app_user: AppUser, address: ReplyAddress, mode_revision: int) -> frozenset[str]:
+        """Возвращает доступные команды активного хранилища."""
+        with self._operation() as handler:
+            return handler.visible_mode_commands(app_user, address, mode_revision)
+
+    def list_pending_confirmations(self, context: HandlerContext, origin: ReplyAddress) -> ConfirmationQueryResult:
+        """Загружает актуальные версионные подтверждения указанного чата."""
+        with self._operation() as handler:
+            return handler.list_pending_confirmations(context, origin)
+
+    def link_available(self, user_id: int, address: ReplyAddress, url: str, revision: str) -> bool:
+        """Проверяет адрес и текущее состояние GitHub-ссылки."""
+        with self._operation() as handler:
+            return handler.link_available(user_id, address, url, revision)
+
+    def continue_input(self, context: HandlerContext, pending: PendingInput, event: IncomingEvent) -> PendingInputResult:
+        """Проверяет введённый ID и запускает принятый повтор на новом соединении."""
+        with self._operation() as handler:
+            result = handler.continue_input(context, pending, event)
+        if result.action:
+            # Ядро запускает анализ после выхода из блокировки ввода. Соединение
+            # валидации к тому моменту уже закрыто.
+            command = replace(event, text=f"/reanalyze {event.text.strip()}")
+            return replace(result, action=lambda: self.handle(context, command).response)
+        return result
+
     def enter(
         self, context: HandlerContext, event: IncomingEvent, arguments: str
     ) -> CapabilityResult:
         """Входит в Obsidian с отдельным SQLite operation scope."""
-        with connect_database(self._database_path) as connection:
-            return create_obsidian_entry(connection, **self._options).enter(context, event, arguments)
+        with self._operation() as handler:
+            return handler.enter(context, event, arguments)
 
     def handle(self, context: HandlerContext, event: IncomingEvent) -> CapabilityResult:
         """Передаёт событие Obsidian с отдельным SQLite operation scope."""
-        with connect_database(self._database_path) as connection:
-            return create_obsidian_entry(connection, **self._options).handle(context, event)
+        with self._operation() as handler:
+            return handler.handle(context, event)
 
 
 @dataclass(frozen=True, slots=True)
