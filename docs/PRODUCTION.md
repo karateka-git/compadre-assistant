@@ -1,9 +1,9 @@
 # Production VPS
 
 Здесь находятся доступ, ограничения и **последний документированный снимок** VPS.
-Он зафиксирован 25.11.2026. Перед
-любой работой повторно проверьте факты на VPS. Установка, диагностика, backup и
-восстановление описаны в [OPERATIONS.md](OPERATIONS.md), допуск версии — в
+Он зафиксирован 30.11.2026. Перед любой работой повторно проверьте факты на VPS.
+Установка, диагностика, backup и восстановление описаны в
+[OPERATIONS.md](OPERATIONS.md), допуск версии — в
 [RELEASES.md](RELEASES.md).
 
 ## Доступ
@@ -33,6 +33,33 @@ ssh -i "C:\Users\compadre\Downloads\SSH\H3LLO_CLOUD\karateka" user@91.188.213.14
 окружении. Перед изменением доступа сверяйте права файлов, правило sudo и
 SHA snapshot. [Допустимая SSH-команда](OPERATIONS.md#проверить-ограниченный-ssh-вход-runner) ·
 [Обновить controller snapshot](OPERATIONS.md#обновить-отдельно-установленный-controller-snapshot)
+
+## Снимок 30.11.2026 после выпуска v4.8.1
+
+VPS принял `v4.8.1` (`5cad51dcf177adf79b76475fe3dba26873559abc`). Deployment
+`8158819219` завершился со статусом `success`. Независимая проверка
+`--verify-installed` прошла, оба контейнера имели статус `healthy`.
+Патч связал подтверждение нажатия в VK и доставку ответа в журнале.
+[Версия](https://github.com/karateka-git/compadre-assistant/releases/tag/v4.8.1) ·
+[Журнал установки](https://github.com/karateka-git/compadre-assistant/actions/runs/46367270287/attempts/1) ·
+[Изменение](https://github.com/karateka-git/compadre-assistant/pull/186)
+
+## Снимок 29.11.2026 после выпуска v4.8.0
+
+VPS принял `v4.8.0` (`37c8c3f11221449901e05cab3b76e34ed65f80f9`). Deployment
+`8147538541` завершился со статусом `success`. Независимая проверка
+`--verify-installed` прошла. Оба контейнера имели статус `healthy` и ноль
+перезапусков. Основной сервис и таймер резервного копирования были активны.
+[Версия](https://github.com/karateka-git/compadre-assistant/releases/tag/v4.8.0) ·
+[Журнал установки](https://github.com/karateka-git/compadre-assistant/actions/runs/46281053999/attempts/1) ·
+[CI](https://github.com/karateka-git/compadre-assistant/actions/runs/46278887098)
+
+До выпуска владелец проверил в мобильных Telegram и VK на кандидате
+`80bf422` вход в «Расходы», пошаговый ввод, выбор категории и сохранение.
+При проверке диаграммы в VK открылись суммы и меню, а PNG не загрузился.
+После исправления `6a0ed29` владелец подтвердил видимость PNG в отдельной
+проверочной карточке VK. Карточку удалили после проверки.
+[Сценарии семейных расходов](user-messages/FAMILY.md#внести-семейный-расход)
 
 ## Снимок 25.11.2026 после выпуска v4.7.0
 
