@@ -314,11 +314,18 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
     async def choose_section(self, channel, label, chat):
         """Нажимает реально показанное действие раздела по правилам канала."""
         if channel == "vk":
-            self.assertIn(label, self.bottom(chat))
-            await self.send(channel, label, chat=chat, menu=True)
+            action = self.bottom(chat)[label]
+            if action["type"] == "callback":
+                await self.press(channel, json.loads(action["payload"])["token"], 0, chat=chat)
+            else:
+                await self.send(channel, label, chat=chat, menu=True)
         else:
-            _, actions, message_id = self.last(channel)
-            await self.press(channel, dict(actions)[label], message_id, chat=chat)
+            # Справка оставляет клавиатуру на исходном сообщении.
+            message_id, kwargs = next((mid, kw) for mid, kw in reversed(self.telegram)
+                                      if kw.get("reply_markup") and mid not in self.telegram_cleared
+                                      and str(kw.get("chat_id")) == chat)
+            actions = {b.text: b.callback_data for row in kwargs["reply_markup"].inline_keyboard for b in row}
+            await self.press(channel, actions[label], message_id, chat=chat)
 
     def inline_action(self, channel, label):
         """Читает кнопку на последнем ответе с inline-клавиатурой в канале."""
@@ -326,10 +333,11 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
             _, actions, message_id = self.last(channel)
             return dict(actions)[label], message_id
         _, message_id, keyboard = next(event for event in reversed(self.vk.events)
-                                       if event[2] and event[2]["inline"])
+                                       if event[2] and any(b["action"]["label"] == label
+                                                           for row in event[2]["buttons"] for b in row))
         actions = {button["action"]["label"]: button["action"] for row in keyboard["buttons"] for button in row}
         action = actions[label]
-        return action.get("link") or json.loads(action["payload"])["token"], message_id
+        return action.get("link") or json.loads(action["payload"])["token"], message_id if keyboard["inline"] else 0
 
     async def test_admin_timezone_help_retry_cancel_expiry_and_access_in_both_channels(self):
         """Отчёт проходит ввод IANA, справку и возврат с повторной проверкой допуска."""
@@ -854,7 +862,8 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertNotRegex(self.last(channel)[0], r"/[a-z_]+")
                 await self.press(channel, *self.inline_action(channel, "Выключить возможность"), chat=chat)
                 self.assertNotRegex(self.last(channel)[0], r"/[a-z_]+")
-                await self.press(channel, *self.inline_action(channel, "Выключить screens"), chat=chat)
+                self.assertIn("1. screens", self.last(channel)[0])
+                await self.send(channel, "/screen pick 1", chat=chat)
                 self.assertIn("выключена", self.last(channel)[0])
                 await self.choose_section(channel, "Помощь", chat)
                 help_text = self.last(channel)[0]
@@ -863,7 +872,7 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("/name", help_text)
                 await self.choose_section(channel, "Личные возможности", chat)
                 await self.press(channel, *self.inline_action(channel, "Включить возможность"), chat=chat)
-                await self.press(channel, *self.inline_action(channel, "Включить screens"), chat=chat)
+                await self.press(channel, *self.inline_action(channel, "1. Включить screens"), chat=chat)
                 self.assertIn("включена", self.last(channel)[0])
                 await self.choose_section(channel, "Назад", chat)
                 self.assertIn("Новое имя", self.last(channel)[0])
@@ -954,7 +963,12 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 await self.choose_section(source, f"Привязать {title}", chat)
                 prompt, buttons, _ = self.last(source)
                 code = re.search(r"Код привязки: (?:<code>)?([\w-]+)", prompt).group(1)
-                self.assertEqual(dict(buttons)["Открыть бота"], url)
+                self.assertEqual(self.inline_action(source, "Открыть бота")[0], url)
+                await self.send(source, "/help", chat=chat)
+                link_command = re.search(r"(/screen action \d+)(?:</code>)? — Открыть бота",
+                                         self.last(source)[0]).group(1)
+                await self.send(source, link_command, chat=chat)
+                self.assertIn(url, self.last(source)[0])
                 self.assertNotIn("/link", prompt)
                 await self.send(target, "/start", chat=chat)
                 await self.choose_section(target, "Настройки", chat)
@@ -975,8 +989,10 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 reject = self.inline_action(target, "Отменить перенос")
                 self.assertNotIn("/confirm", self.last(target)[0])
                 await self.press(target, *self.inline_action(target, "Помощь"), chat=chat)
-                self.assertRegex(self.last(target)[0], r"/confirm core identity \d+ \d+ yes")
-                await self.press(target, *reject, chat=chat)
+                self.assertNotIn("/confirm core identity", self.last(target)[0])
+                manual = re.search(r"(/screen action \d+)(?:</code>)? — Отменить перенос",
+                                   self.last(target)[0]).group(1)
+                await self.send(target, manual, chat=chat)
                 self.assertIn("оставляю текущую привязку", self.last(target)[0])
                 await self.choose_section(target, f"Привязать {title} к другому профилю", chat)
                 await self.send(target, code, chat=chat)

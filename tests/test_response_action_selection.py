@@ -122,6 +122,7 @@ class ResponseActionSelectionTest(unittest.TestCase):
                          ("/disable selected", "/cancel", "/help"))
         self.assertTrue(disable.view_delivery.start())
         disable.view_delivery.finish("42")
+        disable.after_delivery(True)
         press = replace(self.event, callback_message_id="42")
         button = disable.bound_actions[0]
         self.processor.select_action(press, button.token)
@@ -133,6 +134,7 @@ class ResponseActionSelectionTest(unittest.TestCase):
                          ("/enable selected", "/cancel", "/help"))
         self.assertTrue(enable.view_delivery.start())
         enable.view_delivery.finish("43")
+        enable.after_delivery(True)
         self.processor.select_action(replace(self.event, callback_message_id="43"), enable.bound_actions[0].token)
         self.processor(replace(self.event, text="/exit"))
         self.assertIn("/selected", response_text(self.processor(replace(self.event, text="/help"))))

@@ -104,9 +104,13 @@ class ConfirmationSnapshotTest(unittest.TestCase):
     def test_complete_multiple_is_read_only_and_contains_both_choices(self):
         """Полный просмотр объединяет решения, не исполняя ни одного."""
         self.identity.get_pending_rebind.return_value = self.rebind()
-        self.capability.query.return_value = ConfirmationQueryResult("complete", (self.pending(),))
+        pending = replace(self.pending(), description="Изменить название проекта.")
+        self.capability.query.return_value = ConfirmationQueryResult("complete", (pending,))
         response = self.send()
         self.assertEqual(len(response.actions), 4)
+        self.assertIn("1. Перенести аккаунт", response_text(response))
+        self.assertIn("2. Изменить название проекта", response_text(response))
+        self.assertEqual([item.label.split()[0] for item in response.actions], ["1.", "1.", "2.", "2."])
         for action in response.actions:
             self.assertNotIn(action.command, response_text(response))
             self.assertIn(action.command, response_text(self.send("/help")))

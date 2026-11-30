@@ -274,9 +274,11 @@ class ScreenActionsCoreTest(unittest.TestCase):
         choice = self.processor(replace(self.event, text="/disable"))
         button = next(action for action in choice.bound_actions if action.purpose == ActionPurpose.SELECTION)
         press = replace(self.event, callback_message_id="42")
-        self.assertIn("недоступна", response_text(self.processor.select_action(press, button.token)))
+        self.assertEqual(self.processor.select_action(press, button.token).callback_outcome.notice,
+                         "Это меню уже устарело")
         self.assertTrue(choice.view_delivery.start())
         choice.view_delivery.finish("42")
+        choice.after_delivery(True)
         self.processor(replace(self.event, text="/cancel"))
         self.assertEqual(self.processor.select_action(press, button.token).callback_outcome.notice,
                          "Это меню уже устарело")

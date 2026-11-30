@@ -160,6 +160,7 @@ class PendingConfirmation:
     version: int
     origin: ReplyAddress
     actions: tuple[ConfirmationAction, ...]
+    description: str = ""  # Объект и последствия решения для списка одновременных запросов.
 
 
 @dataclass(frozen=True, slots=True)

@@ -91,7 +91,8 @@ class ContextualHelpTest(unittest.TestCase):
         for channel in ("telegram", "vk"):
             with self.subTest(channel=channel):
                 response = self.dispatcher.execute(_event("/settings", "101", channel))
-                self.assertEqual(response_text(response), "Настройки открыты. Профиль: Имя.")
+                self.assertIn("Настройки открыты. Профиль: Имя.", response_text(response))
+                self.assertIn("Личные возможности", response_text(response))
                 commands = {action.command for action in response.suggested_actions}
                 help_text = self.send(channel=channel)
                 for command in ("/name", "/connect", "/capabilities", "/help", "/exit"):
