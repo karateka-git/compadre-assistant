@@ -247,6 +247,30 @@ class VkBotTest(unittest.TestCase):
         self.assertEqual(len(client.keyboards), 2)
         self.assertTrue(all(__import__("json").loads(value)["inline"] for value in client.keyboards))
 
+    def test_callback_log_correlates_ack_and_reply_after_success_or_failure(self) -> None:
+        """Один идентификатор связывает результат подтверждения с последующей доставкой."""
+        class Processor:
+            def select_action(self, event, token, completion):
+                return IncomingResponse(text_content("Готово"))
+
+        logger = logging.getLogger("test.vk.callback.log")
+        for error, status in ((None, "success"), (VkBotError("sensitive-error"), "failed")):
+            with self.subTest(status=status):
+                client = FakeVkClient()
+                with patch.object(client, "answer_message_event", side_effect=error), self.assertLogs(logger) as log:
+                    _handle_update({"type": "message_event", "object": {
+                        "peer_id": 22, "user_id": 33, "event_id": "private-event",
+                        "payload": {"token": "private-token"},
+                    }}, incoming_message_processor=Processor(), client=client, logger=logger)
+                lines = [record.getMessage() for record in log.records if "VK callback " in record.getMessage()]
+                self.assertEqual(len(lines), 3)
+                trace = lines[0].split("trace=")[1].split()[0]
+                self.assertRegex(trace, r"^[0-9a-f]{16}$")
+                self.assertIn(f"ack trace={trace} result={status} duration_ms=", lines[0])
+                self.assertIn(f"reply trace={trace} result=started", lines[1])
+                self.assertIn(f"reply trace={trace} result=success duration_ms=", lines[2])
+                self.assertNotRegex(" ".join(lines), "private-|sensitive-error")
+
     def test_message_event_selects_only_payload_token_and_acks_before_the_reply(self) -> None:
         """После выбора callback подтверждается с фактическими ID VK до отправки."""
         seen = []
