@@ -53,6 +53,7 @@ class RegisteredAction:
     view: PreparedResponseView | None = None
     delivered_message_id: str | None = None
     selected: bool = False
+    screen_bound: bool = False  # Кнопка действует только на подтверждённом ручном экране.
 
 
 @dataclass(frozen=True, slots=True)
@@ -463,7 +464,7 @@ class ResponseActionStore:
 
     def register(self, event: IncomingEvent, context: ActionContext,
                  actions: tuple[tuple[ReplyAction, PendingConfirmation | None, ConfirmationAction | None], ...],
-                 *, view: PreparedResponseView | None = None,
+                 *, view: PreparedResponseView | None = None, screen_bound: bool = False,
                  ) -> tuple[BoundReplyAction, ...]:
         """Связывает действия одного ответа с непрозрачными случайными токенами.
 
@@ -472,6 +473,7 @@ class ResponseActionStore:
             context: Снимок допуска именно этого ответа.
             actions: Проверенные описания действий и необязательные адресные ожидания.
             view: Поколение управляемого ответа, требующее подтверждения доставки.
+            screen_bound: Обычная кнопка также требует активного снимка экрана.
 
         Returns:
             Контракт сериализации адаптером; команда в callback не передаётся.
@@ -490,6 +492,7 @@ class ResponseActionStore:
                     self._entries[token] = RegisteredAction(
                         response_id, event.reply_address, event.external_user_id, context,
                         description.command, self._clock() + self._ttl, confirmation, action, view,
+                        screen_bound=screen_bound,
                     )
                 result.append(BoundReplyAction(
                     description.label, token, response_id, description.row,
@@ -527,15 +530,19 @@ class ResponseActionStore:
             entry = self._entries.get(token)
             if entry is None or entry.origin != event.reply_address or entry.external_user_id != event.external_user_id:
                 return None
-            if manual and (context is None or not any(
+            if entry.screen_bound and not entry.selected and (context is None or not any(
                     item.token == token for item in self.screen_actions(event, context))):
-                return None
+                return CallbackOutcome.STALE_MENU if entry.context.same_access(context) else None
             if entry.selected or entry.view is not None:
                 in_menu = entry.view is not None and entry.view.delivery.screen_actions_in_menu
                 matches_source = (event.callback_message_id == entry.delivered_message_id
                                   or event.callback_message_id is None and in_menu)
-                if (entry.delivered_message_id is None or not (manual or matches_source)
-                        or not entry.context.same_access(context)):
+                screen_menu = entry.screen_bound and event.channel == "vk" and event.callback_message_id is None
+                # У ручного выбора простого сообщения канал не сообщает ID самой клавиатуры.
+                selected_by_text = entry.screen_bound and entry.selected and entry.delivered_message_id is None
+                valid_source = (entry.delivered_message_id is not None and (manual or matches_source)
+                                or screen_menu or selected_by_text)
+                if not valid_source or not entry.context.same_access(context):
                     return None
                 if entry.selected:
                     return CallbackOutcome.ALREADY_SELECTED
@@ -552,12 +559,14 @@ class ResponseActionStore:
             if entry.command.split(maxsplit=1)[0] == "/help" and entry.confirmation is None:
                 return entry
             selected_source = event.callback_message_id if context == entry.context else None
+            if manual and entry.view is not None:
+                selected_source = entry.delivered_message_id
             for key, other in tuple(self._entries.items()):
                 same_confirmation = (entry.confirmation is not None
                                      and other.origin == entry.origin
                                      and other.context.app_user_id == entry.context.app_user_id
                                      and other.confirmation == entry.confirmation)
-                if other.response_id == entry.response_id and selected_source is not None:
+                if other.response_id == entry.response_id and (selected_source is not None or entry.screen_bound):
                     self._entries[key] = replace(other, selected=True, delivered_message_id=selected_source)
                 elif other.response_id == entry.response_id or (same_confirmation and not other.selected):
                     del self._entries[key]

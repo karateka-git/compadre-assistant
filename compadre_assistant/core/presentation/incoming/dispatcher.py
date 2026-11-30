@@ -310,7 +310,7 @@ class IncomingMessageDispatcher:
                 if not private_chat:
                     if action.url is None and not self._group_action_allowed(action.command):
                         continue
-                    action = replace(action, scope=ActionScope.SCREEN)
+                    action = replace(action, scope=ActionScope.SCREEN, callback_in_menu=False)
                 if action.url is not None:
                     if (view_origin is not None and view_origin.app_user_id == context.app_user_id
                             and view_origin.access == context.access
@@ -321,7 +321,7 @@ class IncomingMessageDispatcher:
                                 for identifier, server, enabled, allowed in context.access))):
                         actions.append((action, None, None))
                     continue
-                if action.purpose == ActionPurpose.SELECTION and view is None:
+                if action.purpose == ActionPurpose.SELECTION and view is None and not response.manual_screen:
                     continue
                 parts = action.command.split()
                 # Адресное решение никогда не разрешается через общий ReplyAction.
@@ -334,6 +334,8 @@ class IncomingMessageDispatcher:
             prepared = None
             delivery = None
             if view is not None:
+                if response.manual_screen:
+                    view = replace(view, screen_actions_in_menu=True, allow_multiple_messages=True)
                 if generation is not None:
                     prepared = store.prepare_view(event, context, generation, view)
                 if prepared is None:
@@ -346,7 +348,14 @@ class IncomingMessageDispatcher:
                         options = (action, *options)
                     recovery = store.register(event, context, tuple((item, None, None) for item in options))
                     delivery = replace(delivery, unavailable_actions=recovery)
-            bound = store.register(event, context, tuple(actions), view=prepared)
+            if response.manual_screen:
+                # Одна цель может прийти от раздела и от карточки, в том числе «Помощь».
+                unique = {}
+                for item in actions:
+                    description = item[0]
+                    unique.setdefault((description.command, description.url, description.pick_number), item)
+                actions = list(unique.values())
+            bound = store.register(event, context, tuple(actions), view=prepared, screen_bound=response.manual_screen)
             receipt = response.after_delivery
             if generation is not None and not response.preserve_manual_screen:
                 receipt = store.screen_receipt(

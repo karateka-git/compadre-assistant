@@ -1380,6 +1380,112 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await self.press(channel, first_token, message_id, chat="1002"), [None])
                 self.assertIn("больше недоступна", self.last(channel)[0])
 
+    async def test_manual_screen_uses_the_same_list_for_text_help_and_channel_buttons(self):
+        """Страница, помощь и обе клавиатуры ведут к одной строке через публичный вход."""
+        class ManualOwner(NeutralScreenCapability):
+            def handle(self, context, event):
+                """Открывает обычную карточку или многочастный управляемый список."""
+                if event.text in ("/note", "/objects"):
+                    view = ResponseView("rows") if event.text == "/objects" else None
+                    body = ("Подробности. " * 700 if view else "") + "\n7. Хлеб\nСтраница 2 из 2"
+                    actions = (
+                        ReplyAction("7. Хлеб", "/pick id-7", purpose=ActionPurpose.SELECTION, pick_number=7),
+                        ReplyAction("Назад", "/menu", scope=ActionScope.SECTION),
+                        ReplyAction("Сайт", url="https://example.org/"),
+                        HELP_SECTION_ACTION, replace(HELP_SECTION_ACTION, scope=ActionScope.SCREEN),
+                    )
+                    return CapabilityResult(IncomingResponse(text_content(body), suggested_actions=actions,
+                                                             manual_screen=True, view=view))
+                return super().handle(context, event)
+
+        for channel in ("telegram", "vk"):
+            with self.subTest(channel=channel):
+                owner = ManualOwner()
+                self.open_channels({}, capabilities=(owner,))
+                await self.send(channel, "/screens")
+                for command in ("/note", "/objects"):
+                    await self.send(channel, command)
+                    text, inline, message_id = self.last(channel)
+                    self.assertIn("7. Хлеб", text)
+                    labels = ["7. Хлеб", "Назад", "Сайт", "Помощь"]
+                    if channel == "vk":
+                        self.assertFalse(inline)
+                        bottom = self.bottom()
+                        self.assertEqual(list(bottom), labels)
+                        self.assertEqual([entry["type"] for entry in bottom.values()],
+                                         ["callback", "callback", "open_link", "callback"])
+                        source = 0
+                        tokens = {label: json.loads(action["payload"])["token"]
+                                  for label, action in bottom.items() if "payload" in action}
+                    else:
+                        self.assertEqual([label for label, _ in inline], labels)
+                        source = message_id
+                        tokens = dict(inline)
+                    await self.press(channel, tokens["Помощь"], source)
+                    help_text = self.last(channel)[0]
+                    for name in ("/screen pick 7", "/screen action 1", "/screen action 2", "/help", *labels):
+                        self.assertIn(name, help_text)
+                    await self.send(channel, "/help")
+                    self.assertEqual(help_text, self.last(channel)[0])
+                    await self.send(channel, "/screen action 2")
+                    self.assertIn("https://example.org/", self.last(channel)[0])
+                    if command == "/note":
+                        await self.send(channel, "/screen action 1")
+                        self.assertIn("Раздел примеров", self.last(channel)[0])
+                    else:
+                        await self.send(channel, "/screen pick 7")
+                        self.assertEqual(owner.selected[-1][1], "id-7")
+                        await self.press(channel, tokens["7. Хлеб"], source)
+                        self.assertEqual(len(owner.selected), 1)
+
+    async def test_failed_manual_vk_page_keeps_the_previous_menu_and_command(self):
+        """Неотправленная клавиатура не переназначает команду с тем же номером."""
+        class Pages(NeutralScreenCapability):
+            def handle(self, context, event):
+                """Для двух команд возвращает одинаковый номер с различимыми целями."""
+                if event.text in ("/note", "/objects"):
+                    target = "id-1" if event.text == "/note" else "id-2"
+                    label = "1. " + target
+                    return CapabilityResult(IncomingResponse(text_content(label), manual_screen=True,
+                        suggested_actions=(ReplyAction(label, "/pick " + target, pick_number=1), HELP_SECTION_ACTION)))
+                return super().handle(context, event)
+
+        owner = Pages()
+        self.open_channels({}, capabilities=(owner,))
+        await self.send("vk", "/screens")
+        await self.send("vk", "/note")
+        old_menu = self.bottom()
+        self.vk.fail_menu = True
+        await self.send("vk", "/objects")
+        self.vk.fail_menu = False
+        self.assertEqual(self.bottom(), old_menu)
+        await self.send("vk", "/screen pick 1")
+        self.assertEqual(owner.selected[-1][1], "id-1")
+
+    async def test_manual_group_screen_stays_with_its_author_in_both_channels(self):
+        """Клавиатура группы остаётся у сообщения, а команды читают только экран автора."""
+        class GroupOwner(NeutralScreenCapability):
+            def handle(self, context, event):
+                """Привязывает публичную команду без аргументов к нумерованной строке."""
+                if event.text == "/note":
+                    return CapabilityResult(IncomingResponse(text_content("3. Раздел примеров"), manual_screen=True,
+                        suggested_actions=(ReplyAction("3. Раздел примеров", "/menu", pick_number=3),)))
+                return super().handle(context, event)
+
+        self.open_channels({}, capabilities=(GroupOwner(),))
+        for channel, chat in (("telegram", "-100321"), ("vk", "2000000321")):
+            with self.subTest(channel=channel):
+                for user in ("1001", "1002"):
+                    await self.send(channel, "/screens", chat=chat, author=user)
+                await self.send(channel, "/note", chat=chat, author="1001")
+                self.assertEqual([label for label, _ in self.last(channel)[1]], ["3. Раздел примеров"])
+                await self.send(channel, "/screen pick 3", chat=chat, author="1002")
+                self.assertIn("недоступен", self.last(channel)[0])
+                await self.send(channel, "/help", chat=chat, author="1001")
+                self.assertIn("/screen pick 3", self.last(channel)[0])
+                await self.send(channel, "/screen pick 3", chat=chat, author="1001")
+                self.assertIn("Раздел примеров", self.last(channel)[0])
+
     async def test_manual_number_without_buttons_uses_delivered_snapshot_and_rejects_shift(self):
         """Отключённые кнопки сохраняют ручной выбор; сдвиг номеров не меняет цель."""
         for channel in ("telegram", "vk"):
