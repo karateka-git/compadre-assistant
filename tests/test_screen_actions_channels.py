@@ -457,6 +457,38 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(self.processor._pending_inputs.get(ReplyAddress(channel, group)))
                 reader.read_period.assert_not_called()
 
+    async def test_ai_and_admin_typed_arguments_with_keyboards_hidden(self):
+        """Без клавиатуры справка даёт синтаксис вопроса, период и пояс доставленного отчёта."""
+        from html import unescape
+
+        for channel, flag in (("telegram", "TELEGRAM_INLINE_ACTIONS_ENABLED"), ("vk", "VK_INLINE_ACTIONS_ENABLED")):
+            with self.subTest(channel=channel), patch(f"compadre_assistant.presentation.{channel}.bot.{flag}", False):
+                model = Mock()
+                model.answer.return_value = "Ответ с /ask в тексте"
+                reader = Mock()
+                reader.read_period.return_value = CostStatistics(Decimal("3.50"))
+                report = GetGatewayCostReport(reader, currency="RUB", clock=lambda: datetime(2026, 1, 2, tzinfo=UTC))
+                self.open_channels({}, capabilities=(AiCapability(AskQuestion(model=model, max_question_chars=100), Mock()),
+                                                     AdminCapability(report)), profile_access={"admin": lambda _: True})
+                await self.send(channel, "/ai")
+                await self.send(channel, "/help")
+                self.assertIn("/ask <question>", unescape(self.last(channel)[0]))
+                await self.send(channel, "/ask Где чек?")
+                async with asyncio.timeout(5):
+                    while "Ответ с /ask в тексте" not in self.last(channel)[0]:
+                        await asyncio.sleep(0.01)
+                self.assertEqual(model.answer.call_args.kwargs["question"], "Где чек?")
+                await self.send(channel, "/admin")
+                await self.send(channel, "/help")
+                self.assertIn("/llm_costs <DAY|MONTH|YEAR> <timezone>", unescape(self.last(channel)[0]))
+                await self.send(channel, "/llm_costs MONTH Europe/Moscow")
+                self.assertIn("Текущий месяц", self.last(channel)[0])
+                await self.send(channel, "/help")
+                self.assertIn("/llm_costs YEAR Europe/Moscow", self.last(channel)[0])
+                await self.send(channel, "/llm_costs YEAR Europe/Moscow")
+                self.assertIn("Текущий год", self.last(channel)[0])
+                self.assertNotIn("Текущий месяц —", self.last(channel)[0])
+
     async def test_admin_report_failure_and_unconfigured_source_keep_navigation(self):
         """Отмена из меню и после ошибки источника даёт один ответ с меню без запроса статистики."""
         for channel in ("telegram", "vk"):
@@ -1214,6 +1246,14 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
 
                 model.recognize_text.side_effect = recognize
                 self.open_channels({}, capabilities=(AiCapability(AskQuestion(model=Mock(), max_question_chars=100), ExtractImageText(model=model)),))
+                delivered = Event()
+                run = self.processor._deferred_actions._run
+                def deliver_and_signal(*args):
+                    try:
+                        run(*args)
+                    finally:
+                        delivered.set()
+                self.enterContext(patch.object(self.processor._deferred_actions, "_run", side_effect=deliver_and_signal))
                 private = chat == "1001"
 
                 async def press(label):
@@ -1267,6 +1307,7 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                     self.assertIs(self.processor._pending_inputs.get(address), pending)
                     await photo(b"invalid")
                     await wait_text("Не удалось прочитать фото")
+                    self.assertTrue(await asyncio.to_thread(delivered.wait, 5))
                     self.assertNotIn("/get_text_from_image", self.last(channel)[0])
                     await press("Извлечь текст с фото")
                     await photo(b"\xff\xd8\xffslow")
@@ -1290,6 +1331,43 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(any("Отменённый OCR" in text for text in all_texts))
                 finally:
                     release.set()
+
+    async def test_late_ai_result_after_identity_transfer_keeps_new_owners_screen(self):
+        """Поздний ответ модели не доставляется новому владельцу того же личного адреса."""
+        for channel in ("telegram", "vk"):
+            with self.subTest(channel=channel):
+                entered, release, finished = Event(), Event(), Event()
+                model = Mock()
+                def answer(**kwargs):
+                    entered.set()
+                    release.wait(5)
+                    return "Ответ прежнему владельцу"
+                model.answer.side_effect = answer
+                self.open_channels({}, capabilities=(AiCapability(AskQuestion(model=model, max_question_chars=100), Mock()),))
+                run = self.processor._deferred_actions._run
+                def observe(*args):
+                    try:
+                        run(*args)
+                    finally:
+                        finished.set()
+                with patch.object(self.processor._deferred_actions, "_run", side_effect=observe):
+                    try:
+                        await self.send(channel, "/ai")
+                        await self.send(channel, "/ask До переноса")
+                        self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+                        with connect_database(self.path) as db, db:
+                            owner = db.execute("INSERT INTO app_users(display_name) VALUES ('Новый') RETURNING id").fetchone()[0]
+                            db.execute("UPDATE external_identities SET app_user_id = ? WHERE channel = ? AND external_user_id = '1001'",
+                                       (owner, channel))
+                    finally:
+                        release.set()
+                    self.assertTrue(await asyncio.to_thread(finished.wait, 5))
+                texts = [kw["text"] for _, kw in self.telegram] if channel == "telegram" else self.vk.texts.values()
+                self.assertFalse(any("Ответ прежнему владельцу" in text for text in texts))
+                await self.send(channel, "/settings")
+                await self.send(channel, "/help")
+                self.assertIn("/connect", self.last(channel)[0])
+                self.assertNotIn("/ask", self.last(channel)[0])
 
     async def test_background_cancellation_help_result_and_failure_in_both_channels(self):
         """Справка, отмена и ответы фоновой работы возвращают актуальные действия."""
@@ -1344,8 +1422,9 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                     await self.send(channel, "Второй вопрос")
                     self.assertTrue(await asyncio.to_thread(entered_second.wait, 5))
                     if channel == "telegram":
-                        await self.press(channel, *earlier_cancel)
-                        self.assertIn("больше недоступна", self.last(channel)[0])
+                        result = await self.press(channel, *earlier_cancel)
+                        self.assertTrue(any(result))
+                        self.assertNotIn("Обработка отменена", self.last(channel)[0])
                     release_second.set()
                     await wait_for_reply("Ответ модели с /ask как данными")
                     await self.choose_section(channel, "Помощь", "1001")

@@ -44,8 +44,7 @@ def format_contextual_help(
         parts.append(compose_content("\n", code_span(name), " — " + description))
 
     def entry(item: CapabilityCommand, *, one_shot: bool = False) -> None:
-        syntax = " ".join((item.name, *(parameter.syntax for parameter in item.parameters)))
-        command(syntax, item.description + ("; одноразовое действие без смены режима" if one_shot else ""))
+        command(item.usage, item.description + ("; одноразовое действие без смены режима" if one_shot else ""))
 
     registration = pending is not None and pending.owner_id == "core" and pending.input_kind == "register_name"
     if pending is not None and pending.owner_id == "core":

@@ -33,6 +33,11 @@ class CapabilityCommand:
     parameters: tuple[CommandParameter, ...]
     description: str
 
+    @property
+    def usage(self) -> str:
+        """Собирает синтаксис для ручного ввода из параметров, объявленных владельцем."""
+        return " ".join((self.name, *(parameter.syntax for parameter in self.parameters)))
+
 
 @dataclass(frozen=True, slots=True)
 class HelpSection:

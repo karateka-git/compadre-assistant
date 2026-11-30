@@ -660,6 +660,16 @@ class IncomingMessageDispatcher:
             for command in ChatCommand:
                 if command in PROFILE_COMMANDS and command.arguments_hint and command.value in direct:
                     lines.append(compose_content("\n", code_span(command.usage), " — ", command.description))
+            names = {action.public_command.split()[0] for action in actions if action.public_command}
+            if pending and pending.retry_command:
+                names.add(pending.retry_command)
+            for name in sorted(names):
+                owner = self._registry.mode_command_owner(name)
+                if owner:
+                    for section in owner.help.sections:
+                        for item in section.commands:
+                            if item.name == name and (item.parameters or name not in direct):
+                                lines.append(compose_content("\n", code_span(item.usage), " — ", item.description))
             return hint(compose_content(*lines))
         name = " ".join(("/screen", *parsed.arguments.split()))
         selected = commands.get(name)
@@ -995,7 +1005,7 @@ class IncomingMessageDispatcher:
         Returns:
             Ответ занятого чата с доступными обратимыми действиями.
         """
-        return IncomingResponse(text_content("Обработка уже идёт. Дождись результата."),
+        return IncomingResponse(text_content("Обработка уже идёт. Дождись результата."), manual_screen=can_cancel,
                                 suggested_actions=BUSY_COMMAND_MENU.section_actions if can_cancel else (HELP_SECTION_ACTION,))
 
     def may_finish_deferred(self, event: IncomingEvent, app_user_id: int,

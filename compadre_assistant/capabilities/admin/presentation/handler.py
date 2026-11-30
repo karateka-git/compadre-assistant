@@ -23,11 +23,11 @@ from compadre_assistant.core.presentation.message_content import TextSpan, TextS
 _ENTRY = "/admin"
 _COSTS = "/llm_costs"
 _TIMEZONE = "/llm_timezone"
-_COSTS_ACTION = ReplyAction("Показать расходы ИИ", _COSTS, scope=ActionScope.SECTION)
-_TIMEZONE_ACTION = ReplyAction("Часовой пояс", _TIMEZONE, scope=ActionScope.SECTION)
+_COSTS_ACTION = ReplyAction("Показать расходы ИИ", _COSTS, scope=ActionScope.SECTION, expose_command=True)
+_TIMEZONE_ACTION = ReplyAction("Часовой пояс", _TIMEZONE, scope=ActionScope.SECTION, expose_command=True)
 _ADMIN_ACTIONS = (
     _COSTS_ACTION, _TIMEZONE_ACTION, HELP_SECTION_ACTION,
-    ReplyAction("Выйти из режима", "/exit", scope=ActionScope.SECTION,
+    ReplyAction("Выйти из режима", "/exit", scope=ActionScope.SECTION, expose_command=True,
                 purpose=ActionPurpose.NAVIGATION, destination=ScreenDestination("main")),
 )
 _WAITING_ACTIONS = (CANCEL_SECTION_ACTION, HELP_SECTION_ACTION)
@@ -100,7 +100,7 @@ class AdminCapability(IncomingCapabilityPort, PendingConfirmationQueryPort, Sect
         self._reports.pop((context.app_user.id, event.reply_address), None)
         return CapabilityResult(IncomingResponse(text_content(
             "Режим администрирования включён. Выбери «Показать расходы ИИ» или часовой пояс отчёта."
-        ), suggested_actions=_ADMIN_ACTIONS))
+        ), manual_screen=True, suggested_actions=_ADMIN_ACTIONS))
 
     def section_actions(
         self, app_user: AppUser, address: ReplyAddress, mode_revision: int, pending: PendingInput | None,
@@ -145,9 +145,9 @@ class AdminCapability(IncomingCapabilityPort, PendingConfirmationQueryPort, Sect
                 return CapabilityResult(self._report(context, event, " ".join(parts[1:]), selection.period))
             if context.pending_inputs is None:
                 return CapabilityResult(IncomingResponse(text_content("Ввод часового пояса сейчас недоступен. Попробуй позже."),
-                                                         suggested_actions=actions))
+                                                         manual_screen=True, suggested_actions=actions))
             cancel_response = selection.shown_response or IncomingResponse(
-                text_content("Ввод отменён."), suggested_actions=actions,
+                text_content("Ввод отменён."), manual_screen=True, suggested_actions=actions,
             )
             context.pending_inputs.begin(
                 event.reply_address, "admin", "report_timezone", app_user_id=context.app_user.id,
@@ -157,10 +157,10 @@ class AdminCapability(IncomingCapabilityPort, PendingConfirmationQueryPort, Sect
             )
             return CapabilityResult(IncomingResponse(text_content(
                 "Введи часовой пояс IANA, например Europe/Moscow или Asia/Omsk. Ожидание действует 10 минут."
-            ), suggested_actions=_WAITING_ACTIONS))
+            ), manual_screen=True, suggested_actions=_WAITING_ACTIONS))
         if not parts or parts[0] != _COSTS:
             return CapabilityResult(IncomingResponse(text_content("Выбери «Показать расходы ИИ», чтобы получить отчёт."),
-                                                     suggested_actions=actions))
+                                                     manual_screen=True, suggested_actions=actions))
         arguments = parts[1:]
         period = ReportPeriod.__members__.get(arguments[0].upper()) if arguments else None
         if period is not None:
@@ -168,7 +168,7 @@ class AdminCapability(IncomingCapabilityPort, PendingConfirmationQueryPort, Sect
         if len(arguments) > 1 or (arguments and arguments[0].upper() in ReportPeriod.__members__):
             return CapabilityResult(IncomingResponse(text_content(
                 "Не удалось распознать параметры отчёта. Открой сводку и выбери период или часовой пояс кнопкой."
-            ), suggested_actions=actions))
+            ), manual_screen=True, suggested_actions=actions))
         return CapabilityResult(self._report(context, event, arguments[0] if arguments else None, period))
 
     def continue_input(self, context: HandlerContext, pending: PendingInput, event: IncomingEvent) -> PendingInputResult:
@@ -184,13 +184,13 @@ class AdminCapability(IncomingCapabilityPort, PendingConfirmationQueryPort, Sect
         """
         if pending.input_kind != "report_timezone":
             return PendingInputResult(IncomingResponse(text_content("Ожидание недоступно. Начни ввод часового пояса заново."),
-                                                       suggested_actions=_ADMIN_ACTIONS), PendingInputOutcome.COMPLETE)
+                                                       manual_screen=True, suggested_actions=_ADMIN_ACTIONS), PendingInputOutcome.COMPLETE)
         try:
             timezone = validate_report_timezone(event.text.strip())
         except InvalidReportTimezone:
             return PendingInputResult(IncomingResponse(text_content(
                 "Часовой пояс не найден. Введи название IANA, например Europe/Moscow. Ожидание продолжается."
-            ), suggested_actions=_WAITING_ACTIONS), PendingInputOutcome.RETRY)
+            ), manual_screen=True, suggested_actions=_WAITING_ACTIONS), PendingInputOutcome.RETRY)
         period = self._selection(context.app_user.id, event.reply_address, context.mode_revision).period
         return PendingInputResult(IncomingResponse(text_content("")), PendingInputOutcome.COMPLETE,
                                   lambda: self._report(context, event, timezone, period))
@@ -203,7 +203,7 @@ class AdminCapability(IncomingCapabilityPort, PendingConfirmationQueryPort, Sect
         except InvalidReportTimezone:
             current = self._selection(context.app_user.id, event.reply_address, context.mode_revision).timezone
             return IncomingResponse(text_content("Часовой пояс не найден. Выбери «Часовой пояс» и введи название IANA, например Europe/Moscow."),
-                                    suggested_actions=_admin_actions(current))
+                                    manual_screen=True, suggested_actions=_admin_actions(current))
         key = (context.app_user.id, event.reply_address)
         selection = _ReportSelection(context.mode_revision, report.timezone, period)
         self._reports[key] = selection
@@ -232,21 +232,21 @@ def _report_response(report: GatewayCostReport, period: ReportPeriod | None) -> 
     """Добавляет выбор периода с поясом именно этого отчёта."""
     if report.currency is None:
         return IncomingResponse(text_content(_STATUS_MESSAGES[CostReportStatus.SOURCE_UNCONFIGURED]),
-                                suggested_actions=_admin_actions(report.timezone))
+                                manual_screen=True, suggested_actions=_admin_actions(report.timezone))
     actions = tuple(
-        ReplyAction(label, f"{_COSTS} {option.value} {report.timezone}")
+        ReplyAction(label, f"{_COSTS} {option.value} {report.timezone}", expose_command=True)
         for option, label in _PERIOD_LABELS.items() if option is not period
     )
     summary_command = f"{_COSTS} {report.timezone}"
     if period is not None:
-        actions += (ReplyAction("Сводка", summary_command, purpose=ActionPurpose.NAVIGATION,
+        actions += (ReplyAction("Сводка", summary_command, expose_command=True, purpose=ActionPurpose.NAVIGATION,
                                 destination=ScreenDestination("admin_cost_summary")),)
     return IncomingResponse(compose_content(
         TextSpan("Расходы ИИ по статистике Timeweb", TextStyle.EMPHASIS),
         "\nЧасовой пояс ", code_span(report.timezone),
         "\nВалюта ", report.currency, ". Суммы до списания бонусов.\n\n",
         "\n".join(_report_line(row, report.currency) for row in report.rows),
-    ), suggested_actions=actions + _admin_actions(report.timezone))
+    ), manual_screen=True, suggested_actions=actions + _admin_actions(report.timezone))
 
 
 def _report_line(row: CostReportRow, currency: str) -> str:

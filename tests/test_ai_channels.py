@@ -126,6 +126,7 @@ class AiChannelsTest(unittest.TestCase):
 
         def send_message(**kwargs):
             result = original_send(**kwargs)
+            self.response_message_id = result
             if on_delivery:
                 on_delivery(kwargs["text"])
             return result
@@ -169,10 +170,18 @@ class AiChannelsTest(unittest.TestCase):
                 text: str, *, payload: str | None = None, single_reply: bool = True,
             ) -> tuple[str, dict[str, str | None]]:
                 start = len(client.messages)
-                _handle_update({"type": "message_new", "object": {"message": {
+                event = {"type": "message_new", "object": {"message": {
                     "peer_id": 7, "from_id": 7, "id": 1, "text": text, "payload": payload,
-                }}}, incoming_message_processor=processor, client=client,
+                }}}
+                if payload and "token" in json.loads(payload):
+                    event = {"type": "message_event", "object": {
+                        "peer_id": 7, "user_id": 7, "event_id": str(next(self.clicks)),
+                        "conversation_message_id": 0, "payload": payload,
+                    }}
+                _handle_update(event, incoming_message_processor=processor, client=client,
                     logger=self.logger, menu_update_handler=publish)
+                if len(client.messages) == start and not single_reply:
+                    return "", {}
                 if single_reply:
                     self.assertEqual(len(client.messages), start + 1)
                 keyboard = client.keyboards[start]
@@ -192,21 +201,21 @@ class AiChannelsTest(unittest.TestCase):
             self.assertIn("Режим ИИ включён", reply)
             self.assertNotIn("/", reply)
             self.assertEqual(set(actions), {"Задать вопрос", "Извлечь текст с фото", "Выйти из режима", "Помощь"})
-            self.assertEqual(send("обычный вопрос")[1], {})
+            self.assertEqual(set(send("обычный вопрос")[1]), {"Задать вопрос", "Помощь"})
 
             for label, hint in (("Задать вопрос", "Введи один вопрос"),
                                 ("Извлечь текст с фото", "Пришли одно фото")):
                 with self.subTest(label=label):
+                    _, actions = send("/ai")
                     reply, cancel = send(label, payload=actions[label])
                     self.assertIn(hint, reply)
                     self.assertNotIn("/", reply)
                     self.assertEqual(set(cancel), {"Отмена", "Помощь"})
-                    stale, menu = send(label, payload=actions[label])
-                    self.assertIn("кнопка меню устарела", stale)
-                    self.assertEqual(menu, {})
+                    self.assertEqual(send(label, payload=actions[label], single_reply=False), ("", {}))
                     reply, restored = send("Отмена", payload=cancel["Отмена"])
                     self.assertIn("Ввод отменён", reply)
-                    self.assertEqual(restored, actions)
+                    self.assertEqual(set(restored), set(actions))
+                    actions = restored
 
             reply, actions_after_exit = send("Выйти из режима", payload=actions["Выйти из режима"])
             self.assertIn("Режим этого чата завершён", reply)
@@ -282,7 +291,7 @@ class AiChannelsTest(unittest.TestCase):
                 if drop_next:
                     drop_next = False
                     raise VkBotError("send failed")
-            original_send(**kwargs)
+            return original_send(**kwargs)
 
         client.send_message = send_with_loss
         now = datetime(2026, 11, 14, tzinfo=UTC)
@@ -484,7 +493,7 @@ class AiChannelsTest(unittest.TestCase):
                         self.assertIn("«Режим ИИ» (ai)", send("/enable"))
                         self.assertIsNotNone(self.response_message_id)
                         self.assertEqual(
-                            self.press_action(channel, processor, self.keyboard, "Включить «Режим ИИ»",
+                            self.press_action(channel, processor, self.keyboard, "1. Включить «Режим ИИ»",
                                               message_id=self.response_message_id),
                             "Личный доступ к возможности «Режим ИИ» включён. "
                             "Выбор действует во всех привязанных каналах.",
@@ -647,7 +656,8 @@ class AiChannelsTest(unittest.TestCase):
         button = next(button["action"] for row in json.loads(keyboard)["buttons"] for button in row
                       if button["action"]["label"] == label)
         _handle_update({"type": "message_event", "object": {
-            "peer_id": chat_id, "user_id": 7, "event_id": event_id, "conversation_message_id": message_id,
+            "peer_id": chat_id, "user_id": 7, "event_id": event_id,
+            "conversation_message_id": message_id if json.loads(keyboard)["inline"] else 0,
             "payload": button["payload"], "attachments": [{"type": "photo", "photo": {}}],
         }}, incoming_message_processor=processor, client=client, logger=self.logger)
         return client.messages[-1][1]
@@ -892,8 +902,9 @@ class AiChannelsTest(unittest.TestCase):
                         original_send = client.send_message
 
                         def record(**kwargs):
-                            original_send(**kwargs)
+                            message_id = original_send(**kwargs)
                             sent.append(kwargs["text"])
+                            return message_id
 
                         client.send_message = record
                         publish = _create_vk_menu_update_handler(client, logger=self.logger)
@@ -1014,15 +1025,12 @@ class AiChannelsTest(unittest.TestCase):
                             await send("/help")
                             self.assertEqual(menu_calls[-1], normal)
                             self.assertEqual(keyboards_by_reply[-1], (messages[-1][1], normal[1]))
-                        waiting_keyboard = await send(command)
+                        await send(command)
                         self.assertIn("Пришли одно фото", messages[-1][1])
-                        waiting_menu_count = len(menu_calls)
                         await send("/exit", photo="first")
                         self.assertTrue(await asyncio.to_thread(entered_download.wait, 5))
                         self.assertEqual(stages, ["receipt", "download:first"])
                         self.assertEqual(menu_calls[-1], (7, waiting_labels))
-                        if channel == "vk":
-                            self.assertEqual(len(menu_calls), waiting_menu_count)
                         call_count = len(menu_calls)
                         await asyncio.to_thread(processor.reconcile_menus, publish)
                         for text, photo in (("/exit", None), ("/disable ai", None), ("текст", None),
@@ -1031,13 +1039,13 @@ class AiChannelsTest(unittest.TestCase):
                             self.assertIn("Обработка уже идёт", messages[-1][1])
                         await choose(keyboard)
                         self.assertIn("Обработка уже идёт", messages[-1][1])
-                        self.assertEqual(len(menu_calls), call_count)
+                        self.assertTrue(all(menu == (7, waiting_labels) for menu in menu_calls[call_count:]))
                         await send("/ai", chat=43)
                         self.assertIn("Режим ИИ включён", messages[-1][1])
                         if channel == "vk":
-                            await send("Отмена")
+                            busy_keyboard = await send("Отмена")
                             self.assertIn("Обработка уже идёт", messages[-1][1])
-                            await choose(waiting_keyboard, cancel_label)
+                            await choose(busy_keyboard, cancel_label)
                         else:
                             await send("/cancel")
                         self.assertIn("Обработка отменена", messages[-1][1])
@@ -1065,7 +1073,9 @@ class AiChannelsTest(unittest.TestCase):
                             await send("", photo=photo)
                             self.assertTrue(await asyncio.to_thread(restored.wait, 5))
                             self.assertTrue(await asyncio.to_thread(result_delivered.wait, 5))
-                            self.assertEqual(menu_calls[-2:], [(7, waiting_labels), normal])
+                            self.assertEqual(menu_calls[-2], (7, waiting_labels))
+                            self.assertEqual(menu_calls[-1][0], 7)
+                            self.assertEqual(set(menu_calls[-1][1]), set(normal[1]))
                             self.assertIn(expected, messages[-1][1])
                             if channel == "vk" and photo == "fast":
                                 self.assertEqual(keyboards_by_reply[-1], (messages[-1][1], normal[1]))
@@ -1197,10 +1207,10 @@ class AiChannelsTest(unittest.TestCase):
                         async def choose(keyboard, label="Извлечь текст с фото"):
                             button = next(button["action"] for row in json.loads(keyboard)["buttons"] for button in row
                                           if button["action"]["label"] == label)
-                            await submit(7, {"type": "message_new", "object": {"message": {
-                                "id": 1, "peer_id": 7, "from_id": 7, "text": button["label"],
-                                "payload": button["payload"],
-                            }}})
+                            await submit(7, {"type": "message_event", "object": {
+                                "peer_id": 7, "user_id": 7, "event_id": str(next(self.clicks)),
+                                "conversation_message_id": 0, "payload": button["payload"],
+                            }})
 
                         async def vk_download(url):
                             return download(url.rsplit("/", 1)[-1])

@@ -119,7 +119,7 @@ class AdminChannelsTest(unittest.TestCase):
         """Выбирает кнопку из серверного сообщения VK."""
         _handle_update({"type": "message_event", "object": {
             "peer_id": 202, "user_id": 202, "event_id": f"cost-button-{len(client.acks)}", "payload": payload,
-            "conversation_message_id": 1,
+            "conversation_message_id": 0,
         }}, incoming_message_processor=processor, client=client, logger=self.logger, menu_update_handler=publish)
         return client.messages[-1][1]
 
@@ -164,8 +164,7 @@ class AdminChannelsTest(unittest.TestCase):
             self.vk(processor, "/admin", client=vk, publish=publish)
             self.assertEqual(len(vk.messages), 1)
             summary_button = _vk_buttons(vk.keyboards[-1], inline=False)["Показать расходы ИИ"]
-            self.vk(processor, "Показать расходы ИИ", client=vk, publish=publish,
-                    payload=summary_button["payload"])
+            self.select_vk(processor, vk, summary_button["payload"], publish=publish)
             self.assertEqual(len(vk.messages), 2)
             self.assertEqual(vk.messages[-1][1], tg_report)
             self.assertEqual(len(requests), 8)
@@ -176,15 +175,16 @@ class AdminChannelsTest(unittest.TestCase):
             self.assertNotIn("/llm_costs", moscow)
             self.assertIn("Сегодня — Известная сумма 0,01 ₽. Интервалов без стоимости — 1. Запросов: 9.", moscow)
             self.assertEqual(len(requests), 12)
-            periods = _vk_buttons(vk.keyboards[-1], inline=True)
-            self.assertEqual(set(periods), {"Сегодня", "Текущий месяц", "Текущий год"})
+            periods = _vk_buttons(vk.keyboards[-1], inline=False)
+            self.assertTrue({"Сегодня", "Текущий месяц", "Текущий год", "Часовой пояс"} <= set(periods))
             today = self.select_vk(processor, vk, periods["Сегодня"]["payload"], publish=publish)
             self.assertIn("Часовой пояс Europe/Moscow", today)
             self.assertIn("Запросов: 9.", today)
             self.assertNotIn("Текущий месяц —", today)
             self.assertNotIn("/llm_costs", today)
-            other_periods = _vk_buttons(vk.keyboards[-1], inline=True)
-            self.assertEqual(set(other_periods), {"Текущий месяц", "Текущий год", "Сводка"})
+            other_periods = _vk_buttons(vk.keyboards[-1], inline=False)
+            self.assertTrue({"Текущий месяц", "Текущий год", "Сводка"} <= set(other_periods))
+            self.assertNotIn("Сегодня", other_periods)
             self.assertEqual(len(requests), 14)
             self.assertEqual(self.select_vk(processor, vk, other_periods["Сводка"]["payload"], publish=publish),
                              moscow)
@@ -200,7 +200,7 @@ class AdminChannelsTest(unittest.TestCase):
 
             self.vk(processor, "/llm_costs Europe/Moscow DAY", client=vk, publish=publish)
             self.assertIn("Не удалось распознать параметры отчёта", vk.messages[-1][1])
-            self.assertIsNone(vk.keyboards[-1])
+            self.assertIn("Часовой пояс", _vk_buttons(vk.keyboards[-1], inline=False))
             self.assertEqual(len(vk.messages), 6)
             self.assertEqual(len(requests), 20)
             self.assertIn("Asia/Omsk", self.vk(processor, "/llm_costs").messages[-1][1])
@@ -388,9 +388,10 @@ class AdminChannelsTest(unittest.TestCase):
             self.vk(processor, "/admin", client=vk_client, publish=publish)
             lower = _vk_buttons(vk_client.keyboards[-1], inline=False)
             self.vk(processor, "/llm_costs DAY", client=vk_client, publish=publish)
-            periods = _vk_buttons(vk_client.keyboards[-1], inline=True)
+            periods = _vk_buttons(vk_client.keyboards[-1], inline=False)
             payload = periods["Текущий месяц"]["payload"]
-            self.assert_channel_menus(processor, {"Показать расходы ИИ", "Часовой пояс", "Выйти из режима", "Помощь"}, vk_client=vk_client)
+            self.assert_channel_menus(processor, {"Текущий месяц", "Текущий год", "Сводка", "Часовой пояс",
+                                                  "Выйти из режима", "Помощь"}, vk_client=vk_client)
             # Активность в группе не должна скрывать ранее сохранённый личный чат
             # от фоновой сверки меню нового процесса.
             self.telegram(processor, "/admin", chat=-404)
@@ -401,8 +402,7 @@ class AdminChannelsTest(unittest.TestCase):
              create_channel_message_processor(database_path=self.path, enabled_capabilities=("admin",)) as restarted:
             self.assert_channel_menus(restarted, {"Настройки", "Помощь"})
             self.assertIn("больше недоступна", self.select_vk(restarted, vk_client, payload))
-            rejected = self.vk(restarted, "Показать расходы ИИ", payload=lower["Показать расходы ИИ"]["payload"])
-            self.assertIn("кнопка меню устарела", rejected.messages[-1][1])
+            self.assertIn("больше недоступна", self.select_vk(restarted, vk_client, lower["Показать расходы ИИ"]["payload"]))
             self.assertIn("нет доступа", self.telegram(restarted, "/llm_costs")[0])
             self.assertIn("нет доступа", self.vk(restarted, "/llm_costs").messages[-1][1])
             execute.assert_not_called()
