@@ -557,7 +557,8 @@ class VkApiClient:
         }
         if notice is not None:
             params["event_data"] = json.dumps({"type": "show_snackbar", "text": notice}, ensure_ascii=False)
-        self._api_call("messages.sendMessageEventAnswer", params)
+        if self._api_call("messages.sendMessageEventAnswer", params).get("response") != 1:
+            raise VkBotError("VK did not confirm callback acknowledgement")
 
     def clear_inline_keyboard(
         self, *, peer_id: int, conversation_message_id: int, managed: bool = False,
@@ -767,6 +768,7 @@ def _handle_message_event(
             or not isinstance(user_id, int) or isinstance(user_id, bool)
             or not isinstance(event_id, str) or not event_id):
         return
+    trace_id = blake2s(event_id.encode(), digest_size=8).hexdigest()
     acknowledged = False
     acknowledge_lock = Lock()
 
@@ -776,13 +778,18 @@ def _handle_message_event(
             if acknowledged:
                 return
             acknowledged = True
+            started = time.monotonic()
             try:
                 if notice is None:
                     client.answer_message_event(event_id=event_id, user_id=user_id, peer_id=peer_id)
                 else:
                     client.answer_message_event(event_id=event_id, user_id=user_id, peer_id=peer_id, notice=notice)
             except Exception as error:
-                logger.warning("VK message event ack failed: error_type=%s", type(error).__name__)
+                logger.warning("VK callback ack trace=%s result=failed duration_ms=%.1f error_type=%s",
+                               trace_id, (time.monotonic() - started) * 1000, type(error).__name__)
+            else:
+                logger.info("VK callback ack trace=%s result=success duration_ms=%.1f",
+                            trace_id, (time.monotonic() - started) * 1000)
 
     payload = data.get("payload")
     # VK Long Poll может уже разобрать JSON payload в объект, хотя схема
@@ -811,7 +818,8 @@ def _handle_message_event(
         action_layout=VK_ACTION_LAYOUT if VK_INLINE_ACTIONS_ENABLED else ActionLayoutLimits(),
     )
     deliver_menu = _response_menu_delivery(incoming_message_processor, menu_update_handler)
-    notify = _create_vk_completion_handler(client, logger=logger, origin=event, deliver_menu=deliver_menu)
+    notify = _create_vk_completion_handler(client, logger=logger, origin=event, deliver_menu=deliver_menu,
+                                           callback_trace=trace_id)
 
     def completion_handler(reply: BackgroundReply) -> None:
         if reply.address == event.reply_address:
@@ -837,7 +845,7 @@ def _handle_message_event(
         logger.error("VK action selection failed: %s", result.error)
     managed_target = result.view_delivery.target_message_id if result.view_delivery is not None else None
     delivered = _safe_send_vk_message(client, peer_id=peer_id, response=result, logger=logger,
-                                     deliver_menu=_menu_delivery_for_event(deliver_menu, event, result))
+                                     callback_trace=trace_id, deliver_menu=_menu_delivery_for_event(deliver_menu, event, result))
     if delivered and source_id is not None and not result.preserve_source_actions and source_id != managed_target:
         try:
             client.clear_inline_keyboard(peer_id=peer_id, conversation_message_id=int(source_id))
@@ -997,6 +1005,7 @@ def _safe_send_vk_message(
     limit: int = VK_SAFE_MESSAGE_LIMIT,
     include_bound_actions: bool | None = None,
     deliver_menu: Callable[[_SendWithMenu], bool] | None = None,
+    callback_trace: str | None = None,
 ) -> bool:
     """Доставляет VK-ответ и возвращает успех независимо от публикации меню."""
     delivered = False
@@ -1015,10 +1024,17 @@ def _safe_send_vk_message(
                 logger.warning("VK command menu omitted: invalid keyboard layout")
         deliver = (_send_vk_view if response.view_delivery is not None
                    else partial(_send_vk_message, on_confirmed_reply=confirm_replacement))
-        return deliver(
+        started = time.monotonic()
+        if callback_trace:
+            logger.info("VK callback reply trace=%s result=started", callback_trace)
+        outcome = deliver(
             client, peer_id=peer_id, response=response, logger=logger, sleeper=sleeper,
             limit=limit, include_bound_actions=include_bound_actions, menu_keyboard=keyboard,
         )
+        if callback_trace:
+            logger.info("VK callback reply trace=%s result=%s duration_ms=%.1f", callback_trace,
+                        "success" if outcome[0] else "failed", (time.monotonic() - started) * 1000)
+        return outcome
 
     try:
         has_screen_menu = response.view_delivery is not None and response.view_delivery.screen_actions_in_menu
@@ -1438,6 +1454,7 @@ def _create_vk_completion_handler(
     logger: logging.Logger,
     origin: IncomingEvent | None = None,
     deliver_menu: _DeliverMenu | None = None,
+    callback_trace: str | None = None,
 ) -> ChannelCompletionHandler:
     """Создаёт callback фонового результата в исходный VK peer."""
 
@@ -1451,6 +1468,7 @@ def _create_vk_completion_handler(
             peer_id=int(reply.address.chat_id),
             response=reply.response,
             logger=logger,
+            callback_trace=callback_trace if same_address else None,
             deliver_menu=_menu_delivery_for_event(deliver_menu, origin, reply.response) if same_address else None,
         )
 
