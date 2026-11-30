@@ -149,6 +149,10 @@ class ReplyAction:
 CANCEL_SECTION_ACTION = ReplyAction("Отмена", "/cancel", scope=ActionScope.SECTION, purpose=ActionPurpose.CANCEL)
 
 
+# Четыре пары решений оставляют место для переходов и справки на клавиатуре.
+CONFIRMATIONS_PER_PAGE = 4
+
+
 @dataclass(frozen=True, slots=True)
 class ConfirmationAction:
     """Описывает адресное действие; конкретный сценарий определяет его команду."""

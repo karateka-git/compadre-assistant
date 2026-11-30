@@ -773,6 +773,64 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(service.confirm.call_args.kwargs["proposal_id"], second.id)
                 self.assertEqual(service.confirm.call_args.kwargs["version"], second.version)
 
+    async def test_many_confirmations_keep_pages_and_exact_decisions_in_both_channels(self):
+        """Проходит длинный список командами и кнопками, проверяя выбранный объект."""
+        from compadre_assistant.capabilities.obsidian.domain.reviews.entities import ObsidianProposalAction
+
+        for channel in ("vk", "telegram"):
+            with self.subTest(channel=channel):
+                user = self.enable_obsidian(channel)
+                proposals = tuple(replace(_proposal(), id=n, article_id=n, app_user_id=user.id,
+                    action=ObsidianProposalAction.UPDATE, origin=PendingOrigin(channel, "1001"),
+                    target_path=f"Записи/Заметка-{n}.md", target_blob_sha="old", proposed_markdown="Обновление")
+                    for n in range(1, 31))
+                service = Mock()
+                service.list_pending.return_value = proposals
+                service.confirm.return_value = ObsidianConfirmationResult(ObsidianConfirmationStatus.APPLIED, proposals[-1])
+                handler = ObsidianMessageHandler(article_url_use_case=FakeArticleUrlUseCase(),
+                                                  vault_selection_manager=FakeVaultSelectionManager(),
+                                                  obsidian_confirmation_service=service)
+                self.open_channels({}, capabilities=(handler,))
+                await self.send(channel, "/obsidian")
+                await self.choose_section(channel, "Подтверждения", "1001")
+                seen = []
+                page = 1
+                while True:
+                    content, inline, _ = self.last(channel)
+                    labels = list(self.bottom()) if channel == "vk" else [label for label, _ in inline]
+                    self.assertIn(f"Страница {page} из ", content)
+                    numbers = [int(n) for n in re.findall(r"Заметка-(\d+)\.md", content)]
+                    self.assertTrue(numbers)
+                    self.assertIn("Помощь", labels)
+                    if page == 1:
+                        self.assertNotIn("Ранее", labels)
+                    await self.send(channel, "/help")
+                    help_text = self.last(channel)[0]
+                    for n in numbers:
+                        self.assertIn(f"{n}. Принять предложение", help_text)
+                        self.assertTrue(any(label.startswith(f"{n}. Принять предложение") for label in labels))
+                    seen.extend(numbers)
+                    if "Далее" not in labels:
+                        break
+                    if page % 2:
+                        await self.choose_section(channel, "Далее", "1001")
+                    else:
+                        self.assertIn(f"/confirm page {page + 1}", help_text)
+                        await self.send(channel, f"/confirm page {page + 1}")
+                    page += 1
+                    self.assertLessEqual(page, len(proposals))
+                self.assertEqual(seen, list(range(1, 31)))
+                self.assertIn("Ранее", labels)
+                await self.choose_section(channel, "Ранее", "1001")
+                self.assertIn(f"Страница {page - 1} из {page}", self.last(channel)[0])
+                await self.send(channel, f"/confirm page {page + 1}")
+                self.assertIn(f"Страница {page} из {page}", self.last(channel)[0])
+                await self.send(channel, "/help")
+                help_text = self.last(channel)[0]
+                choice = re.search(r"(/screen action \d+)(?:</code>)? — 30\. Принять предложение", help_text)[1]
+                await self.send(channel, choice)
+                self.assertEqual(service.confirm.call_args.kwargs["proposal_id"], proposals[-1].id)
+
     async def test_obsidian_saved_proposal_retry_checks_author_version_and_access(self):
         """Сохранённое решение переживает сбой, помощь и обновление версии в обоих каналах."""
         for channel, chat in (("telegram", "1001"), ("vk", "1001"),

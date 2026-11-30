@@ -19,7 +19,7 @@ from compadre_assistant.core.presentation.incoming.action_contracts import Actio
 from compadre_assistant.core.presentation.incoming.events import IncomingEvent, ReplyAddress
 from compadre_assistant.core.presentation.incoming.menu import HELP_SECTION_ACTION
 from compadre_assistant.core.presentation.incoming.ports import (
-    CANCEL_SECTION_ACTION, ConfirmationAction, CapabilityDescriptor, CapabilityResult, HandlerContext,
+    CANCEL_SECTION_ACTION, CONFIRMATIONS_PER_PAGE, ConfirmationAction, CapabilityDescriptor, CapabilityResult, HandlerContext,
     IncomingCapabilityPort, IncomingResponse, PendingInputContinuationPort,
     PendingInputResult, PendingInputOutcome, PendingInput,
     PendingConfirmation, ConfirmationQueryResult, PendingConfirmationQueryPort, ReplyAction, SectionActionsQueryPort,
@@ -282,18 +282,22 @@ class ObsidianMessageHandler(
         if not self._llm_configured:
             lines.append("Анализ статей сейчас недоступен: провайдер LLM не настроен на сервере.")
         actions = ()
-        for proposal in pending.proposals:
-            response = _present_result(ObsidianMessageResult(
-                type=ObsidianResultType.ARTICLE_REVIEW_CONFIRMATION_PENDING,
-                app_user=user,
-                obsidian_confirmation=ObsidianConfirmationResult(ObsidianConfirmationStatus.PENDING, proposal=proposal),
-            ))
-            lines.append(response.content)
-            actions += response.actions
-        if pending.operation is not None:
-            operation = pending.operation
-            lines.append(_vault_description(operation) + " Ожидание действует 10 минут с момента создания.")
-            actions += _vault_operation_actions(operation)
+        total = len(pending.proposals) + int(pending.operation is not None)
+        if total > CONFIRMATIONS_PER_PAGE:
+            lines.append(f"Ожидают решения: {total}. Открой «Подтверждения», чтобы выбрать запрос.")
+        else:
+            for proposal in pending.proposals:
+                response = _present_result(ObsidianMessageResult(
+                    type=ObsidianResultType.ARTICLE_REVIEW_CONFIRMATION_PENDING,
+                    app_user=user,
+                    obsidian_confirmation=ObsidianConfirmationResult(ObsidianConfirmationStatus.PENDING, proposal=proposal),
+                ))
+                lines.append(response.content)
+                actions += response.actions
+            if pending.operation is not None:
+                operation = pending.operation
+                lines.append(_vault_description(operation) + " Ожидание действует 10 минут с момента создания.")
+                actions += _vault_operation_actions(operation)
         if not pending.complete:
             lines.append("Не удалось прочитать все запросы. Открой «Подтверждения», чтобы попробовать снова.")
         links = ()

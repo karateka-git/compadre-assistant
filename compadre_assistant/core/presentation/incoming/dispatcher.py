@@ -5,6 +5,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from enum import StrEnum
 import logging
+import re
 
 from compadre_assistant.core.presentation.message_content import (
     MessageContent, code_span, compose_content, text_content,
@@ -18,7 +19,7 @@ from compadre_assistant.core.presentation.incoming.menu import (
     main_actions,
 )
 from compadre_assistant.core.presentation.incoming.ports import (
-    CANCEL_SECTION_ACTION, BoundReplyAction, CallbackOutcome, CancellableAction, ConfirmationAction, BackgroundReply,
+    CANCEL_SECTION_ACTION, CONFIRMATIONS_PER_PAGE, BoundReplyAction, CallbackOutcome, CancellableAction, ConfirmationAction, BackgroundReply,
     CapabilityDescriptor, CapabilityMode, ChannelCompletionHandler,
     HandlerContext, IncomingResponse, ReplyDeliveryPort, IncomingCapabilityPort, NotificationEntryPort,
     PendingInputContinuationPort, PendingInputOutcome, PendingInputResult,
@@ -55,6 +56,7 @@ _PROFILE_LINK_PRIVATE_HINT = "Для привязки профиля откро�
 _HELP_SCREEN_ACTION = replace(HELP_SECTION_ACTION, scope=ActionScope.SCREEN)
 _LINK_INPUT_SCREEN_ACTION = ReplyAction("Ввести код", "/link")
 _CONFIRM_SCREEN_ACTION = ReplyAction("Подтверждения", "/confirm")
+_CONFIRM_PAGE = re.compile(r"/confirm page ([1-9][0-9]{0,8})")  # Переход только читает страницу ожиданий.
 _BUSY_COMMANDS = frozenset((ChatCommand.CANCEL.value, ChatCommand.HELP.value))
 # Только успешная отмена требует пересчитать меню из проекции занятого чата.
 _DEFERRED_CANCELLED_REPLY = IncomingResponse(text_content("Обработка отменена. Активный режим этого чата не изменён."))
@@ -243,7 +245,7 @@ class IncomingMessageDispatcher:
     def _group_action_allowed(self, command: str) -> bool:
         """Проверяет групповые команды каталога и адресный выбор личной возможности."""
         parts = command.split()
-        if len(parts) == 2 and parts[0] in ("/enable", "/disable"):
+        if _CONFIRM_PAGE.fullmatch(command) or len(parts) == 2 and parts[0] in ("/enable", "/disable"):
             return True
         owner = self._registry.mode_command_owner(command)
         return (command in {"/register", "/cancel", "/help", "/exit", "/status", "/name", "/confirm",
@@ -331,7 +333,7 @@ class IncomingMessageDispatcher:
                 parts = action.command.split()
                 # Адресное решение никогда не разрешается через общий ReplyAction.
                 if (not parts or not parts[0].startswith("/")
-                        or (parts[0] == "/confirm" and len(parts) > 1)
+                        or (parts[0] == "/confirm" and len(parts) > 1 and not _CONFIRM_PAGE.fullmatch(action.command))
                         or action.command in confirmation_commands
                         or not self._suggestion_allowed(action.command, context)):
                     continue
@@ -1131,6 +1133,9 @@ class IncomingMessageDispatcher:
             parts = parsed.arguments.split() if parsed else []
             if not parts:
                 return self._confirmation_response(self.list_pending_confirmations(event))
+            page = _CONFIRM_PAGE.fullmatch(" ".join(("/confirm", *parts)))
+            if page:
+                return self._confirmation_response(self.list_pending_confirmations(event), page=int(page[1]))
             if parts and parts[0] == "core":
                 if not self._profile_link_allowed(event):
                     return IncomingResponse(text_content(_PROFILE_LINK_PRIVATE_HINT))
@@ -2099,31 +2104,44 @@ class IncomingMessageDispatcher:
         return ConfirmationQueryResult("complete" if complete else "unavailable", tuple(confirmations))
 
     @staticmethod
-    def _confirmation_response(result: ConfirmationQueryResult, *, for_help: bool = False) -> IncomingResponse:
-        """Показывает обе стороны каждого решения с явной оговоркой неполноты."""
+    def _confirmation_response(result: ConfirmationQueryResult, *, for_help: bool = False,
+                               page: int = 1) -> IncomingResponse:
+        """Показывает страницу адресных решений и переходы в пределах актуального списка."""
         if not result.confirmations:
             return IncomingResponse(text_content(
                 "В этом чате нет действий, которые нужно подтвердить."
                 if result.status == "complete" else
                 "Не удалось получить полный список действий для подтверждения. Попробуй позже."
-            ), suggested_actions=() if for_help else (
+            ), manual_screen=not for_help, suggested_actions=() if for_help else (
                 ((_CONFIRM_SCREEN_ACTION,) if result.status != "complete" else ()) + (_HELP_SCREEN_ACTION,)
             ))
         prefix = ("Список действий неполный: часть источников подтверждений недоступна.\n"
                   if result.status != "complete" else "")
+        total = len(result.confirmations)
+        pages = (total + CONFIRMATIONS_PER_PAGE - 1) // CONFIRMATIONS_PER_PAGE
+        if for_help and pages > 1:
+            return IncomingResponse(text_content(prefix + f"Ожидают решения: {total}. Открой список подтверждений."))
+        page = min(page, pages)
+        start = (page - 1) * CONFIRMATIONS_PER_PAGE
         actions = []
         lines = [prefix + "Доступные действия:"]
-        several = len(result.confirmations) > 1
-        for number, item in enumerate(result.confirmations, 1):
-            marker = f"{number}. " if several else ""
+        for number, item in enumerate(result.confirmations[start:start + CONFIRMATIONS_PER_PAGE], start + 1):
+            marker = f"{number}. " if total > 1 else ""
             if item.description:
                 lines.append(marker + item.description)
             for action in item.actions:
                 lines.append(marker + action.label)
-                actions.append(replace(action, label=(marker + action.label)[:40]) if several else action)
+                actions.append(replace(action, label=(marker + action.label)[:40]) if marker else action)
+        navigation = []
+        if pages > 1:
+            lines.append(f"Страница {page} из {pages}")
+            if page > 1:
+                navigation.append(ReplyAction("Ранее", f"/confirm page {page - 1}", expose_command=True))
+            if page < pages:
+                navigation.append(ReplyAction("Далее", f"/confirm page {page + 1}", expose_command=True))
         content = text_content("\n".join(lines))
-        return IncomingResponse(content, actions=tuple(actions),
-                                suggested_actions=() if for_help else (_HELP_SCREEN_ACTION,))
+        return IncomingResponse(content, actions=tuple(actions), manual_screen=not for_help,
+                                suggested_actions=() if for_help else (*navigation, _HELP_SCREEN_ACTION))
 
     def _save_name(
         self,
