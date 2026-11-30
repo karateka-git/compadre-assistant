@@ -98,13 +98,14 @@ class ExpenseBrowser:
         heading = f"{_MONTH_TITLES[self.month.month - 1]} {self.month.year}"
         actions: list[ReplyAction] = []
 
-        def button(label: str, target: ReportScreen, row: int, *, suffix: str = "") -> None:
+        def button(label: str, target: ReportScreen, row: int, *, suffix: str = "",
+                   pick_number: int | None = None) -> None:
             index = len(self.targets)
             self.targets.append(target)
             cmd = f"/family_expenses browse {token} {self.revision} {index}"
             if in_menu and len(label + suffix) > 40:
                 label = label[:39 - len(suffix)].rstrip() + "…"
-            actions.append(ReplyAction((label + suffix)[:40], cmd, row=row))
+            actions.append(ReplyAction((label + suffix)[:40], cmd, row=row, pick_number=pick_number))
 
         def pages(last: int, row: int) -> str:
             previous, following = ("Ранее", "Далее") if in_menu else ("← Ранее", "Далее →")
@@ -301,8 +302,10 @@ class ExpenseBrowser:
                     target = ReportScreen("card", purchase=item.id)
                 prefix = f"{item.purchase_date:%d.%m} " if item.purchase_date else ""
                 day = f"{day_label(item.purchase_date)} · " if item.purchase_date else ""
-                lines.append(f"{start + index + 1}. {day}{name} — {money(item.amount)}")
-                button(f"{start + index + 1}. {prefix}{name}", target, index, suffix=f" · {money(item.amount)}")
+                number = start + index + 1
+                lines.append(f"{number}. {day}{name} — {money(item.amount)}")
+                button(f"{number}. {prefix}{name}", target, index, suffix=f" · {money(item.amount)}",
+                       pick_number=number)
             if not results.count:
                 empty = ("Товаров с таким названием за этот месяц нет."
                          if screen.kind == "search" else "За этот месяц покупок нет.")

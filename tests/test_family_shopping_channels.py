@@ -17,6 +17,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -88,6 +89,26 @@ def _seed_long_bought(database: Path, channel: str, user_id: str) -> tuple[str, 
         shopping.add(user.id, family.id, "\n".join((*pending, *names)), actor_joined_at=actor.joined_at)
         shopping.buy(user.id, family.id, tuple(range(12, 12 + len(names))), actor_joined_at=actor.joined_at)
     return names
+
+
+def _seed_receipt_pages(database: Path) -> None:
+    """Готовит три страницы чеков одной семьи с одинаковыми магазинами и итогом."""
+    with connect_database(database) as db:
+        member = db.execute("SELECT * FROM family_members").fetchone()
+        access = ExpenseAccess(member["family_id"], member["app_user_id"], datetime.fromisoformat(member["joined_at"]))
+        repo = SQLiteExpenseRepository(db)
+        month = datetime.now(ZoneInfo(repo.timezone(access))).date()
+        for day in range(1, 13):
+            repo.save(access, f"receipt-{day}", 1, ExpensePurchase(
+                month.replace(day=day), ExpenseSource.MANUAL,
+                (ExpenseItem("Продукты", f"Товар дня {day}", 10000),), "Магнит",
+            ))
+
+
+def _help_command(text: str, label: str) -> str:
+    """Читает команду по подписи действия в доставленном тексте помощи."""
+    lines = unescape(text.replace("<code>", "").replace("</code>", "")).splitlines()
+    return next(line.split(" — ")[0] for line in lines if line.endswith(" — " + label))
 
 
 class ShoppingPageTest(unittest.TestCase):
@@ -254,6 +275,48 @@ class TelegramFamilyShoppingTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse({"/add", "/buy", "/delete"} & self._menu())
         await self._send("/family_shopping")
         self.assertEqual(self._menu(), {"/help"})
+
+    async def test_receipt_history_by_text_and_button(self) -> None:
+        """В Telegram даты и номера из сообщения однозначно открывают одинаковые чеки."""
+        await self._open()
+        await self._send("/family_expenses")
+        await self._send("/help")
+        await self._send(_help_command(self.bot.send_message.await_args.kwargs["text"], "История покупок"))
+        self.assertIn("За этот месяц покупок нет.", self.bot.edit_message_text.await_args.kwargs["text"])
+        _seed_receipt_pages(self.database)
+        await self._send("/family_expenses")
+        card_id = self.last_sent
+        await self._send("/help")
+        await self._send(_help_command(self.bot.send_message.await_args.kwargs["text"], "История покупок"))
+        for page, number in enumerate((1, 6, 11), 1):
+            displayed = self.bot.edit_message_text.await_args
+            text = displayed.kwargs["text"]
+            day = 13 - number
+            self.assertIn("Семья «Дом»", text)
+            self.assertIn("Всего 1200 ₽", text)
+            for visible in range(number, min(number + 5, 13)):
+                row = next(line for line in text.splitlines() if line.startswith(f"{visible}. {13 - visible} "))
+                self.assertIn("Магнит — 100 ₽", row)
+            self.assertIn(f"Страница {page} из 3", text)
+            await self._send("/help")
+            help_text = self.bot.send_message.await_args.kwargs["text"]
+            self.assertIn(f"/screen pick {number}</code>", help_text)
+            self.assertEqual("Далее →" in help_text, page < 3)
+            await self._send(f"/screen pick {number}")
+            receipt = self.bot.edit_message_text.await_args
+            self.assertIn(f"Товар дня {day} — 100 ₽", receipt.kwargs["text"])
+            await self._send("/help")
+            await self._send(_help_command(self.bot.send_message.await_args.kwargs["text"], "Назад"))
+            restored = self.bot.edit_message_text.await_args
+            self.assertEqual(restored.kwargs["text"], text)
+            option = next(token for label, token in self._actions(restored).items() if label.startswith(f"{number}. "))
+            await self._press(option, card_id)
+            self.assertEqual(self.bot.edit_message_text.await_args.kwargs["text"], receipt.kwargs["text"])
+            await self._press(self._actions(self.bot.edit_message_text.await_args)["Назад"], card_id)
+            self.assertEqual(self.bot.edit_message_text.await_args.kwargs["text"], text)
+            if page < 3:
+                await self._send("/help")
+                await self._send(_help_command(self.bot.send_message.await_args.kwargs["text"], "Далее →"))
 
     async def test_expense_cancel_returns_to_the_original_review_page(self) -> None:
         """Возвращает из отменённого поля к редактированию чека и прежней странице."""
@@ -788,6 +851,47 @@ class VkFamilyShoppingTest(unittest.TestCase):
         menu = self._visible_menu()
         self.assertEqual(list(menu), ["По категориям", "Назад", "Помощь"])
         self.assertTrue(all(set(json.loads(payload)) == {"token"} for payload in menu.values()))
+
+    def test_receipt_history_by_text_and_menu(self) -> None:
+        """VK сохраняет в тексте итоги и номера трёх страниц при обоих способах выбора."""
+        self._send("/family")
+        self._send("/family_create")
+        self._send("Дом")
+        self._send("/family_expenses")
+        self._menu_press("История покупок")
+        self.assertIn("За этот месяц покупок нет.", self._latest_edit()["message"])
+        _seed_receipt_pages(self.database)
+        self._send("/family_expenses")
+
+        def by_help(label):
+            self._send("/help")
+            self._send(_help_command(self.sent_messages[self.last_cmid]["text"], label))
+
+        by_help("История покупок")
+        for page, number in enumerate((1, 5, 9), 1):
+            shown = self._latest_edit()["message"]
+            day = 13 - number
+            self.assertIn("Семья «Дом»", shown)
+            self.assertIn("Всего 1200 ₽", shown)
+            for visible in range(number, min(number + 4, 13)):
+                row = next(line for line in shown.splitlines() if line.startswith(f"{visible}. {13 - visible} "))
+                self.assertIn("Магнит — 100 ₽", row)
+            self.assertIn(f"Страница {page} из 3", shown)
+            self._send("/help")
+            help_text = self.sent_messages[self.last_cmid]["text"]
+            self.assertIn(f"/screen pick {number} — ", help_text)
+            self.assertEqual(" — Далее" in help_text, page < 3)
+            self._send(f"/screen pick {number}")
+            receipt = self._latest_edit()["message"]
+            self.assertIn(f"Товар дня {day} — 100 ₽", receipt)
+            by_help("Назад")
+            self.assertEqual(self._latest_edit()["message"], shown)
+            self._menu_press(next(label for label in self._visible_menu() if label.startswith(f"{number}. ")))
+            self.assertEqual(self._latest_edit()["message"], receipt)
+            self._menu_press("Назад")
+            self.assertEqual(self._latest_edit()["message"], shown)
+            if page < 3:
+                by_help("Далее")
 
     def test_expense_empty_chart_keeps_menu_and_skips_upload(self) -> None:
         """В пустом месяце меню диаграммы открывает категории и возвращает к сводке."""

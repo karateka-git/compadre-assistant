@@ -91,6 +91,7 @@ class _Session:
     mode: int | None
     token: str
     address: ReplyAddress
+    family_name: str
     review_page: int = 0
     draft_screen: _DraftScreen | None = None
     screen_revision: int = 0
@@ -153,14 +154,14 @@ class ExpenseEntry:
         # Поколение доступно, пока сеанс удерживает текущий экран или исполнитель.
         self._latest_entry: WeakValueDictionary[ReplyAddress, _Session] = WeakValueDictionary()
 
-    def _fresh(self, address: ReplyAddress, access: ExpenseAccess, mode: int | None) -> _Session:
+    def _fresh(self, address: ReplyAddress, access: ExpenseAccess, mode: int | None, family_name: str) -> _Session:
         for key, old in list(self._sessions.items()):
             if old.deadline <= self._clock() and not old.recognizing:
                 del self._sessions[key]
         for key, draft in list(self._drafts.items()):
             if draft.deadline <= self._clock():
                 del self._drafts[key]
-        session = _Session(access, mode, uuid4().hex, address, deadline=self._clock() + _TTL)
+        session = _Session(access, mode, uuid4().hex, address, family_name, deadline=self._clock() + _TTL)
         self._sessions[address] = session
         return session
 
@@ -181,10 +182,15 @@ class ExpenseEntry:
         response = session.browser.render(
             repo, session.access, session.token, can_resume=self._available_draft(session) is not None, in_menu=in_menu,
         )
+        kind = session.browser.stack[-1].kind
+        if kind == "history":
+            response = replace(response, content=compose_content(f"Семья «{session.family_name}»\n\n", response.content))
         if notice:
             response = replace(response, content=compose_content(text_content(notice), response.content))
-        if in_menu:
-            response = replace(response, suggested_actions=(*response.suggested_actions, _MENU_HELP))
+        manual_screen = kind in ("home", "history", "card")
+        if in_menu or manual_screen:
+            response = replace(response, manual_screen=manual_screen,
+                               suggested_actions=(*response.suggested_actions, _MENU_HELP))
         return session.screen(response, update=update, actions_in_menu=in_menu)
 
     def screen_help(
@@ -342,7 +348,7 @@ class ExpenseEntry:
         return f"{EXPENSES} report_return {session.token} {session.browser.revision}"
 
     def handle(self, context: HandlerContext, event: IncomingEvent, access: ExpenseAccess,
-               arguments: str, *, family_home: Callable[[], IncomingResponse]) -> IncomingResponse:
+               arguments: str, *, family_name: str, family_home: Callable[[], IncomingResponse]) -> IncomingResponse:
         """Открывает раздел или выполняет действие показанной редакции.
 
         Args:
@@ -350,6 +356,7 @@ class ExpenseEntry:
             event: Событие текущего личного чата.
             access: Доступ действующего участника семьи.
             arguments: Аргументы команды расходов.
+            family_name: Название текущей семьи для контекста истории покупок.
             family_home: Формирует семейное меню для возврата и завершения расхода.
 
         Returns:
@@ -358,7 +365,7 @@ class ExpenseEntry:
         with self._lock:
             args = arguments.split()
             if not args or args == ["open", str(access.family_id)]:
-                session = self._fresh(event.reply_address, access, context.mode_revision)
+                session = self._fresh(event.reply_address, access, context.mode_revision, family_name)
                 with self._repository() as repo:
                     session.browser = ExpenseBrowser.open(repo.timezone(access), event.reply_address.channel)
                     return self._report(session, repo)

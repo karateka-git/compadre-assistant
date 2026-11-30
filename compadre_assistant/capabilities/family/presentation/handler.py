@@ -217,7 +217,7 @@ class FamilyCapability(
                 try:
                     access = self._expense_access(families, family, app_user_id)
                     return CapabilityResult(self._expense_entry.handle(
-                        context, event, access, arguments, family_home=lambda: self._home(family),
+                        context, event, access, arguments, family_name=family.name, family_home=lambda: self._home(family),
                     ))
                 except FamilyAccessEnded:
                     return CapabilityResult(self._expense_access_ended(event))
