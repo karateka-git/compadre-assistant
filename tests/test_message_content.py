@@ -17,7 +17,7 @@ class MessageContentTest(unittest.TestCase):
         """Каждый вариант содержит исходную адресную команду без сокращений и тегов."""
         for choice in ("yes", "no"):
             with self.subTest(choice=choice):
-                command = f"/confirm obsidian disconnect 42 3 {choice}"
+                command = f"/confirm {choice}"
                 action = ConfirmationAction(choice, "Выбрать", command)
 
                 paragraph = confirmation_action_paragraph(action)

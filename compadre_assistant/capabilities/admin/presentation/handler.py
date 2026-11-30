@@ -23,11 +23,11 @@ from compadre_assistant.core.presentation.message_content import TextSpan, TextS
 _ENTRY = "/admin"
 _COSTS = "/llm_costs"
 _TIMEZONE = "/llm_timezone"
-_COSTS_ACTION = ReplyAction("Показать расходы ИИ", _COSTS, scope=ActionScope.SECTION, expose_command=True)
-_TIMEZONE_ACTION = ReplyAction("Часовой пояс", _TIMEZONE, scope=ActionScope.SECTION, expose_command=True)
+_COSTS_ACTION = ReplyAction("Показать расходы ИИ", _COSTS, scope=ActionScope.SECTION)
+_TIMEZONE_ACTION = ReplyAction("Часовой пояс", _TIMEZONE, scope=ActionScope.SECTION)
 _ADMIN_ACTIONS = (
     _COSTS_ACTION, _TIMEZONE_ACTION, HELP_SECTION_ACTION,
-    ReplyAction("Выйти из режима", "/exit", scope=ActionScope.SECTION, expose_command=True,
+    ReplyAction("Выйти из режима", "/exit", scope=ActionScope.SECTION,
                 purpose=ActionPurpose.NAVIGATION, destination=ScreenDestination("main")),
 )
 _WAITING_ACTIONS = (CANCEL_SECTION_ACTION, HELP_SECTION_ACTION)
@@ -234,12 +234,12 @@ def _report_response(report: GatewayCostReport, period: ReportPeriod | None) -> 
         return IncomingResponse(text_content(_STATUS_MESSAGES[CostReportStatus.SOURCE_UNCONFIGURED]),
                                 manual_screen=True, suggested_actions=_admin_actions(report.timezone))
     actions = tuple(
-        ReplyAction(label, f"{_COSTS} {option.value} {report.timezone}", expose_command=True)
+        ReplyAction(label, f"{_COSTS} {option.value} {report.timezone}")
         for option, label in _PERIOD_LABELS.items() if option is not period
     )
     summary_command = f"{_COSTS} {report.timezone}"
     if period is not None:
-        actions += (ReplyAction("Сводка", summary_command, expose_command=True, purpose=ActionPurpose.NAVIGATION,
+        actions += (ReplyAction("Сводка", summary_command, purpose=ActionPurpose.NAVIGATION,
                                 destination=ScreenDestination("admin_cost_summary")),)
     return IncomingResponse(compose_content(
         TextSpan("Расходы ИИ по статистике Timeweb", TextStyle.EMPHASIS),

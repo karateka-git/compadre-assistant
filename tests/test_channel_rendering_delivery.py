@@ -231,7 +231,7 @@ class ChannelRenderingDeliveryTest(unittest.TestCase):
             for labels in (("я" * (max_label + 1),), ("Выбор",) * (max_buttons + 1)):
                 with self.subTest(channel=channel, count=len(labels)):
                     actions = tuple(ConfirmationAction(str(index), label,
-                        f"/confirm core identity {index + 1} 1 no")
+                        "/confirm no")
                         for index, label in enumerate(labels))
                     response = IncomingResponse(self.response.content, actions=actions,
                         bound_actions=tuple(BoundReplyAction(label, str(index).zfill(32), "response")

@@ -187,7 +187,7 @@ class CommandMenuTest(unittest.TestCase):
         self.assertNotIn("/confirm", self.commands())
         response = fixture.dispatcher.execute(_event("/help"))
         self.assertEqual(tuple(action.command for action in response.actions), (
-            "/confirm core identity 4 1 yes", "/confirm core identity 4 1 no"))
+            "/confirm yes", "/confirm no"))
         self.assertEqual(response.suggested_actions, ())
         fixture.obsidian.query.side_effect = RuntimeError("source unavailable")
         with self.assertLogs("compadre_assistant.core.presentation.incoming.dispatcher", level="ERROR"):
@@ -288,7 +288,7 @@ class ContextualCommandProjectionTest(unittest.TestCase):
         with self.assertLogs("compadre_assistant.core.presentation.incoming.dispatcher", level="ERROR"):
             self.assert_catalog("101", ("/help", "/exit", "/confirm"))
         response = fixture.dispatcher.execute(_event("/confirm"))
-        self.assertIn("/confirm core identity 4 1 yes", [action.command for action in response.actions])
+        self.assertIn("/confirm yes", [action.command for action in response.actions])
 
 
 class CommandMenuUpdateTest(unittest.TestCase):

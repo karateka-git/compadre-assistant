@@ -106,8 +106,8 @@ class CorePendingInputTest(unittest.TestCase):
         self.identity.link.side_effect = IdentityAlreadyBoundError()
         response = self.dispatcher.execute(_event("code"))
         self.assertIsNone(self.pending())
-        self.assertEqual(response.actions[0].command, "/confirm core identity 4 2 yes")
-        self.assertEqual(response.actions[1].command, "/confirm core identity 4 2 no")
+        self.assertEqual(response.actions[0].command, "/confirm yes")
+        self.assertEqual(response.actions[1].command, "/confirm no")
 
     def test_changed_identity_never_receives_old_value(self):
         """Смена профиля между запросом и ответом отменяет старое действие."""

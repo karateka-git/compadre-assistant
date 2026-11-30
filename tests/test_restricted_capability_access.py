@@ -160,8 +160,9 @@ class RestrictedCapabilityAccessTest(unittest.TestCase):
         """Код и перенос профиля не выдаются в группу или по адресу без автора."""
         for event in (replace(self.owner, chat_id="-5005"), replace(self.owner, external_user_id=None)):
             self.send("/settings", event)
-            for command in ("/connect vk", "/link", "/link abc", "/confirm core identity 1 1 yes"):
+            for command in ("/connect vk", "/link", "/link abc"):
                 self.assertIn("открой личный чат", self.send(command, event))
+            self.assertIn("Подтверждение недоступно", self.send("/confirm yes", event))
             self.assertIsNone(self.processor._pending_inputs.get(event.reply_address))
         self.send("/settings")
         self.assertIn("уже привязан", self.send("/connect vk"))

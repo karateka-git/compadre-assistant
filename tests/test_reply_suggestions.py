@@ -59,7 +59,7 @@ class ReplySuggestionsTest(unittest.TestCase):
         response = ask.handle(HandlerContext(AppUser(23, "Имя"), pending_inputs=Mock()),
                               _event("/ask вопрос")).response
         self.assertEqual(response.suggested_actions,
-                         (ReplyAction("Задать вопрос", "/ask", scope=ActionScope.SECTION, expose_command=True), HELP_SECTION_ACTION))
+                         (ReplyAction("Задать вопрос", "/ask", scope=ActionScope.SECTION), HELP_SECTION_ACTION))
         self.assertIn("начни ввод заново", content_text(response.content))
         self.assertNotIn("/ask", "".join(part.text for part in render_telegram_content(response.content)))
         self.assertNotIn("/ask", "".join(part.text for part in render_vk_content(response.content)))
@@ -131,12 +131,11 @@ class ReplySuggestionsTest(unittest.TestCase):
         response = fixture.dispatcher.execute(_event("/confirm"))
         self.assertEqual(tuple(action.command for action in response.suggested_actions), ("/help",))
         self.assertEqual(len(response.actions), 2)
-        self.assertTrue(all(action.command.startswith("/confirm core identity ")
-                            for action in response.actions))
+        self.assertEqual({action.command for action in response.actions}, {"/confirm yes", "/confirm no"})
         help_response = fixture.dispatcher.execute(_event("/help"))
         for action in response.actions:
             self.assertNotIn(action.command, content_text(response.content))
-            self.assertNotIn(action.command, content_text(help_response.content))
+            self._assert_command_visible_in_channels(help_response, action.command)
             self._assert_command_visible_in_channels(help_response, action.label)
 
     def _assert_command_visible_in_channels(self, response, command: str) -> None:

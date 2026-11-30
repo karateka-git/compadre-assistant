@@ -32,7 +32,7 @@ def shopping_reference(family_id: int, recipient_id: int, joined_at: datetime, a
 def _open_shopping(batch: ShoppingBatch, address: ReplyAddress) -> BoundReplyAction:
     reference = shopping_reference(batch.family_id, batch.recipient_id, batch.joined_at, address)
     return BoundReplyAction("Открыть покупки", f"notice.family.{reference}", str(batch.id),
-                            public_command="/family shopping")
+                            command="/family shopping")
 
 
 def shopping_notification(

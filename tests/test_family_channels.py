@@ -623,12 +623,12 @@ class FamilyChannelsTest(unittest.TestCase):
                     second = self._choose(processor, who, history, next_label)
                     source = second.view_delivery.target_message_id
                     self._deliver(second, source)
-                    row = next(item for item in second.bound_actions if item.public_command.startswith("/family_expenses receipt "))
+                    row = next(item for item in second.bound_actions if item.command.startswith("/family_expenses receipt "))
                     number, day = re.match(r"(\d+)\. (\d+)\.", row.label).groups()
-                    self.assertEqual(row.public_command, f"/family_expenses receipt {number}")
+                    self.assertEqual(row.command, f"/family_expenses receipt {number}")
                     save(20 + index)
                     if who.channel == "telegram":
-                        card = self._send(processor, who, row.public_command)
+                        card = self._send(processor, who, row.command)
                     else:
                         card = processor.select_action(replace(self._event(who, "callback"), callback_message_id=source), row.token)
                     self.assertIn(f"Товар дня {int(day)} — 1 ₽", response_text(card))
@@ -957,6 +957,8 @@ class FamilyChannelsTest(unittest.TestCase):
         self._send(processor, self.guest, code[1])
 
     def _decision(self, response: IncomingResponse, choice: str = "yes") -> str:
+        if response.after_delivery:
+            response.after_delivery(True)
         return next(action.command for action in response.actions if action.command.endswith(f" {choice}"))
 
     def _member_command(
@@ -1042,8 +1044,8 @@ class FamilyChannelsTest(unittest.TestCase):
             self.assertEqual(calls[0][0], calls[1][0])
             self.assertEqual(calls[0][1].content, calls[1][1].content)
             self.assertEqual(
-                [a for a in calls[0][1].bound_actions if a.public_command == "/family shopping"],
-                [a for a in calls[1][1].bound_actions if a.public_command == "/family shopping"],
+                [a for a in calls[0][1].bound_actions if a.command == "/family shopping"],
+                [a for a in calls[1][1].bound_actions if a.command == "/family shopping"],
             )
             self.assertIn("/connect", response_text(self._send(first, self.owner_vk, "/help")))
 
@@ -1579,7 +1581,7 @@ class FamilyChannelsTest(unittest.TestCase):
             self.assertIn("Нумерация изменилась", response_text(shifted))
             self._deliver(shifted, "100")
             self.assertIn("уже обработано", response_text(processor(message)))
-            row = next(item for item in shifted.bound_actions if item.public_command == "/buy 7")
+            row = next(item for item in shifted.bound_actions if item.command == "/buy 7")
             self.assertEqual(row.label, "7. Товар 8")
             self._deliver(self._send(processor, self.guest, "1"), "101")
             event = replace(self._event(self.owner_tg, "callback"), callback_message_id="100")
@@ -1588,7 +1590,7 @@ class FamilyChannelsTest(unittest.TestCase):
             self._deliver(shifted, "100")
             self.assertEqual(processor.select_action(event, row.token).callback_outcome, CallbackOutcome.ALREADY_SELECTED)
             self.assertEqual(received, [("/buy 7", 7), ("/buy 7", 8)])
-            row = next(item for item in shifted.bound_actions if item.public_command == "/buy 7")
+            row = next(item for item in shifted.bound_actions if item.command == "/buy 7")
             with patch.object(processor._pending_inputs, "expired", return_value=True):
                 stale = processor.select_action(event, row.token)
                 self.assertEqual(stale.callback_outcome, CallbackOutcome.STALE_MENU)
@@ -1871,11 +1873,11 @@ class FamilyChannelsTest(unittest.TestCase):
             self.assertEqual(sum(action.purpose == ActionPurpose.SELECTION for action in second_vk.bound_actions), 4)
             source = second_vk.view_delivery.target_message_id
             self._deliver(second_vk, source)
-            first_choice = next(a for a in first_vk.bound_actions if a.public_command == "/family_members 2")
+            first_choice = next(a for a in first_vk.bound_actions if a.command == "/family_members 2")
             stale = processor.select_action(replace(self._event(self.owner_vk, "callback"), callback_message_id=source),
                                             first_choice.token)
             self.assertIn(stale.callback_outcome, (CallbackOutcome.STALE_MENU, CallbackOutcome.ALREADY_SELECTED))
-            second_choice = next(a for a in second_vk.bound_actions if a.public_command == "/family_members 5")
+            second_choice = next(a for a in second_vk.bound_actions if a.command == "/family_members 5")
             name = second_choice.label.split(". ", 1)[1]
             card = self._send(processor, self.owner_vk, "/family_members 5")
             self.assertIn(name + "\nУчастник семьи", response_text(card))
@@ -1900,15 +1902,15 @@ class FamilyChannelsTest(unittest.TestCase):
                     self.assertIn("кнопка больше недоступна", response_text(self._choose(
                         processor, identity, pending, "Исключить",
                     )))
-            for invalid in (approve.replace(" remove ", " transfer "), approve.replace(" 1 yes", " 2 yes")):
+            for invalid in ("/confirm maybe", "/confirm yes 13"):
                 self.assertIn("Подтверждение недоступно", response_text(self._send(processor, self.owner_tg, invalid)))
 
             listed = self._send(processor, self.owner_tg, "/confirm")
             self.assertNotIn(approve, response_text(listed))
             self.assertIn(approve, [action.command for action in listed.actions])
+            listed.after_delivery(True)
             help_text = response_text(self._send(processor, self.owner_tg, "/help"))
-            self.assertIn("/screen action 1 — Исключить", help_text)
-            self.assertNotIn(approve, help_text)
+            self.assertIn("/confirm yes — Исключить", help_text)
             self.assertIn("Илья", response_text(self._send(processor, self.owner_tg, "/family_members")))
             self.assertIn("Действие отменено", response_text(self._send(
                 processor, self.owner_tg, self._decision(pending, "no"),
@@ -1922,9 +1924,8 @@ class FamilyChannelsTest(unittest.TestCase):
             pending = self._send(processor, self.owner_tg, self._member_command(
                 processor, self.owner_tg, "Илья", "remove",
             ))
-            self.assertIn("Подтверждение недоступно", response_text(self._send(
-                processor, self.owner_tg, self._decision(replaced),
-            )))
+            stale = processor.select_action(self._event(self.owner_tg, "callback"), replaced.bound_actions[0].token)
+            self.assertNotIn("Участник исключён", response_text(stale))
             member_roster = self._send(processor, self.guest, "/family_members")
             self.assertIn("Участник исключён", response_text(self._choose(
                 processor, self.owner_tg, pending, "Исключить",
@@ -1954,7 +1955,7 @@ class FamilyChannelsTest(unittest.TestCase):
                 processor, self.owner_vk, self._decision(transfer),
             )))
             self.assertNotIn(self._decision(stale_remove), response_text(self._send(processor, self.owner_tg, "/confirm")))
-            self.assertIn("только владельцу", response_text(self._send(
+            self.assertNotIn("Участник исключён", response_text(self._send(
                 processor, self.owner_tg, self._decision(stale_remove),
             )))
             self.assertIn("Илья (владелец", response_text(self._send(processor, self.owner_vk, "/family_members")))
@@ -1980,8 +1981,9 @@ class FamilyChannelsTest(unittest.TestCase):
             self.assertIn(self._decision(pending), [action.command for action in listed.actions])
             help_text = response_text(self._send(processor, self.guest, "/help"))
             self.assertIn("Выйти из семьи", help_text)
-            self.assertNotIn(self._decision(pending), help_text)
+            self.assertIn(self._decision(pending), help_text)
             now += 1
+            self.assertNotIn(self._decision(pending), response_text(self._send(processor, self.guest, "/help")))
             self.assertNotIn(self._decision(pending), response_text(self._send(processor, self.guest, "/confirm")))
             self.assertIn("Подтверждение недоступно", response_text(self._send(
                 processor, self.guest, self._decision(pending),
@@ -2011,7 +2013,7 @@ class FamilyChannelsTest(unittest.TestCase):
             self._send(processor, self.guest, "/family_join")
             self.assertIn("Ты вступил в семью", response_text(self._send(processor, self.guest, code[1])))
             self.assertNotIn(self._decision(remove), response_text(self._send(processor, self.owner_tg, "/confirm")))
-            self.assertIn("Выбери другого действующего участника", response_text(self._send(
+            self.assertIn("недоступн", response_text(self._send(
                 processor, self.owner_tg, self._decision(remove),
             )))
             self.assertIn("Илья", response_text(self._send(processor, self.owner_tg, "/family_members")))
@@ -2032,7 +2034,7 @@ class FamilyChannelsTest(unittest.TestCase):
                 if guest == self.guest:
                     self._send(processor, guest, code[1])
 
-            self.assertIn("единственный участник", response_text(self._send(
+            self.assertIn("недоступн", response_text(self._send(
                 processor, self.owner_tg, self._decision(close),
             )))
             leave = self._send(processor, self.guest, "/family_leave")

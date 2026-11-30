@@ -11,7 +11,7 @@ from compadre_assistant.core.presentation.incoming.registry import PersonalCapab
 
 
 HELP_SECTION_ACTION = ReplyAction("Помощь", ChatCommand.HELP.value, scope=ActionScope.SECTION)
-HOME_SECTION_ACTION = ReplyAction("На главную", ChatCommand.EXIT.value, scope=ActionScope.SECTION, expose_command=True)
+HOME_SECTION_ACTION = ReplyAction("На главную", ChatCommand.EXIT.value, scope=ActionScope.SECTION)
 
 
 # Справка объясняет состояние чата. Только отмена может изменить его.
@@ -24,7 +24,7 @@ BUSY_COMMAND_MENU = CommandMenu(
 def capability_entry_action(descriptor: CapabilityDescriptor) -> ReplyAction:
     """Создаёт кнопку входа с публичным названием возможности."""
     return ReplyAction(descriptor.display_name or descriptor.entry.description,
-                       descriptor.entry.name, scope=ActionScope.SECTION, expose_command=True)
+                       descriptor.entry.name, scope=ActionScope.SECTION)
 
 
 def main_actions(
@@ -43,8 +43,8 @@ def main_actions(
     if pending is not None:
         return CANCEL_SECTION_ACTION, HELP_SECTION_ACTION
     if personal is None:
-        create = ReplyAction("Создать профиль", "/register", scope=ActionScope.SECTION, expose_command=True)
-        link = (ReplyAction("У меня есть код", "/link", scope=ActionScope.SECTION, expose_command=True),) if allow_link else ()
+        create = ReplyAction("Создать профиль", "/register", scope=ActionScope.SECTION)
+        link = (ReplyAction("У меня есть код", "/link", scope=ActionScope.SECTION),) if allow_link else ()
         return create, *link, HELP_SECTION_ACTION
     entries = (access.descriptor for access in personal.access if access.effective)
     return (*(

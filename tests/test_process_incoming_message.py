@@ -1289,7 +1289,7 @@ class IncomingMessageDispatcherTest(unittest.TestCase):
 
         self.assertIn("Перенести аккаунт?", response_text(result))
         self.assertNotIn("/confirm", response_text(result))
-        self.assertIn("/confirm core identity 1 1 yes", result.actions[0].command)
+        self.assertEqual("/confirm yes", result.actions[0].command)
         self.assertTrue(identity_service.rebind_requested)
 
     def test_addressed_yes_confirms_pending_rebind(self) -> None:
@@ -1301,7 +1301,10 @@ class IncomingMessageDispatcherTest(unittest.TestCase):
             user_identity_service=identity_service,
         )
 
-        result = use_case.execute(_private_event("/confirm core identity 1 1 yes"))
+        event = _private_event("/confirm yes")
+        from compadre_assistant.core.presentation.incoming.ports import PendingConfirmation
+        target = PendingConfirmation("core", "identity", 1, 1, event.reply_address, ())
+        result = use_case.execute(replace(event, action_target=target))
 
         self.assertEqual(result.type, IncomingMessageResultType.LINK_REBOUND)
         self.assertEqual(result.app_user.id, 99)
@@ -1316,7 +1319,10 @@ class IncomingMessageDispatcherTest(unittest.TestCase):
             user_identity_service=identity_service,
         )
 
-        result = use_case.execute(_private_event("/confirm core identity 1 1 no"))
+        event = _private_event("/confirm no")
+        from compadre_assistant.core.presentation.incoming.ports import PendingConfirmation
+        target = PendingConfirmation("core", "identity", 1, 1, event.reply_address, ())
+        result = use_case.execute(replace(event, action_target=target))
 
         self.assertEqual(result.type, IncomingMessageResultType.LINK_REBIND_CANCELLED)
         self.assertTrue(identity_service.rebind_cancelled)

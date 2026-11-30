@@ -37,7 +37,7 @@ from compadre_assistant.core.presentation.incoming.pending_input import PendingI
 from compadre_assistant.core.presentation.incoming.menu import HELP_SECTION_ACTION
 from compadre_assistant.core.presentation.incoming.ports import (
     CANCEL_SECTION_ACTION, CapabilityCommand, CapabilityDescriptor, CapabilityHelp, CapabilityMode, CapabilityResult,
-    CommandParameter, ConfirmationQueryResult,
+    CommandParameter, ConfirmationQueryResult, PendingConfirmation,
     ContextualCommandQueryPort, HandlerContext, HelpSection,
     IncomingCapabilityPort, IncomingResponse, NotificationEntryPort, PendingConfirmationQueryPort, PendingInputContinuationPort,
     PendingInputOutcome, PendingInputResult, ReplyAction, ReplyActionRecoveryPort, ResponseView, SectionActionsQueryPort,
@@ -268,9 +268,9 @@ class FamilyCapability(
                     context, event.reply_address, families, family, command, arguments, event.action_target,
                 )
                 return CapabilityResult(replace(response, close_managed_views=True))
-            if command == "/confirm" and arguments and arguments.split(maxsplit=1)[0] == "family":
+            if command == "/confirm" and isinstance(event.action_target, PendingConfirmation):
                 return CapabilityResult(replace(self._confirm_member_action(
-                    context, event.reply_address, families, family, " ".join(event.text.split()),
+                    context, event.reply_address, families, family, event.action_target, arguments.split()[0] == "yes",
                 ), close_managed_views=True))
             return CapabilityResult(self._home(family))
 
@@ -438,12 +438,11 @@ class FamilyCapability(
 
     def _confirm_member_action(
         self, context: HandlerContext, address: ReplyAddress, families: ManageFamily,
-        family: Family | None, command: str,
+        family: Family | None, target: PendingConfirmation, approved: bool,
     ) -> IncomingResponse:
-        taken = self._confirmations.take(context, address, command)
-        if taken is None:
+        pending = self._confirmations.take(context, address, target)
+        if pending is None:
             return self._confirmation_unavailable()
-        pending, approved = taken
         if family is None or family.id != pending.family_id:
             return self._family_access_ended()
         if not approved:

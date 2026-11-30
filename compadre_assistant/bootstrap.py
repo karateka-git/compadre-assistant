@@ -850,7 +850,7 @@ class ChannelMessageProcessor:
                 text = " ".join(incoming_message.text.split())
                 if " " in text and self._registry.by_command(text.split()[0]) is not None:
                     notices = dispatcher.notification_actions_for(incoming_message)
-                    token = next((action.token for action in notices if action.public_command == text), None)
+                    token = next((action.token for action in notices if action.command == text), None)
             if token is None:
                 response = dispatcher.execute(incoming_message, completion, menu_handler)
             elif menu_choice is not None and menu_choice[0] == original_context:

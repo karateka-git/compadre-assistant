@@ -253,6 +253,24 @@ class ResponseActionStore:
 
         return finish
 
+    def has_manual_target(self, event: IncomingEvent, command: str) -> bool:
+        """Проверяет наличие команды в сохранённом снимке до чтения допуска из БД.
+
+        Результат служит для выбора маршрута. Допуск и состояние доставки
+        проверяются отдельно в screen_actions и при приёме действия.
+        """
+        with self._lock:
+            slot = self._screens.get((event.reply_address, event.external_user_id or ""))
+            return bool(slot and any(action.needs_target and action.command == command for action in slot.actions))
+
+    def current_confirmation_tokens(self, actions: tuple[BoundReplyAction, ...],
+                                    pending: tuple[PendingConfirmation, ...]) -> set[str]:
+        """Находит решения доставленного экрана, чьи ожидания всё ещё доступны."""
+        with self._lock:
+            return {action.token for action in actions
+                    if (entry := self._entries.get(action.token)) is not None
+                    and entry.confirmation in pending and entry.action in entry.confirmation.actions}
+
     def screen_actions(self, event: IncomingEvent, context: ActionContext) -> tuple[BoundReplyAction, ...]:
         """Возвращает снимок подтверждённой страницы только её текущему владельцу."""
         with self._lock:
@@ -507,10 +525,8 @@ class ResponseActionStore:
                 result.append(BoundReplyAction(
                     description.label, token, response_id, description.row,
                     description.scope, description.purpose, description.destination, description.url,
-                    description.pick_number,
-                    description.command if description.action_target is not None or description.expose_command or description.command in ("/help", "/cancel")
-                    else None, description.url_revision, confirmation.description if confirmation else "",
-                    description.action_target is not None,
+                    description.command, description.url_revision, confirmation.description if confirmation else "",
+                    description.action_target is not None or description.url is not None,
                 ))
             return tuple(result)
 

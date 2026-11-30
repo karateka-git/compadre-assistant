@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock
 
+from compadre_assistant.core.presentation.incoming.ports import CallbackOutcome
 from compadre_assistant.bootstrap import ChannelMessageProcessor
 from compadre_assistant.capabilities.obsidian.domain.reviews.confirmation import ObsidianProposalConfirmationService
 from compadre_assistant.capabilities.obsidian.data.sqlite.obsidian_proposal_repository import SQLiteObsidianProposalRepository
@@ -275,13 +276,17 @@ class TextCommandSequencesTest(unittest.TestCase):
         self.say("/obsidian", channel="vk")
         self.obsidian._obsidian_confirmation_service = None
         partial = self.send("/confirm", channel="vk")
+        partial.after_delivery(True)
         self.assertIn("Список действий неполный", response_text(partial))
         self.assertEqual([a.command for a in partial.actions], [a.command for a in created.actions])
-        self.assertIsNotNone(self.send(selected).error)
+        self.assertIn("Подтверждение недоступно", self.say(selected))
+        self.assertIn("Подтверждение недоступно", self.say(selected, channel="vk"))
+        self.obsidian._obsidian_confirmation_service = self.confirmations
+        self.send("/confirm", channel="vk").after_delivery(True)
         self.assertIn("перепривязал", self.say(selected, channel="vk"))
         self.say("/settings", channel="vk")
         self.assertIn("Первый", self.say("/status", channel="vk"))
-        self.assertIn("устарел", self.say(selected, channel="vk"))
+        self.assertIn("Подтверждение недоступно", self.say(selected, channel="vk"))
         self.assertEqual(self.say("/confirm", channel="vk"),
             "В этом чате нет действий, которые нужно подтвердить.")
 
@@ -305,6 +310,7 @@ class TextCommandSequencesTest(unittest.TestCase):
         self.say(command)
         self.assertTrue(self.manager.disconnect_pending)
         self.say("/obsidian")
+        self.send("/confirm").after_delivery(True)
         self.say(command)
         self.assertFalse(self.manager.disconnect_pending)
         self.assertIsNone(self.manager.selected)
@@ -371,7 +377,7 @@ class TextCommandSequencesTest(unittest.TestCase):
         self.assertIsNotNone(self.manager.selected)
         event = IncomingEvent("telegram", "1001", "old-click", "выбор", "1001", callback_message_id="15")
         selected = self.processor.select_action(event, old_button.token)
-        self.assertIn("больше недоступна", response_text(selected))
+        self.assertEqual(selected.callback_outcome, CallbackOutcome.ALREADY_SELECTED)
         self.assertFalse(self.manager.disconnect_pending)
         self.assertIsNotNone(self.manager.selected)
 

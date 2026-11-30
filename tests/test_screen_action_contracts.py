@@ -55,16 +55,16 @@ class ScreenActionContractsTest(unittest.TestCase):
         self.assertEqual(response.suggested_actions, ())
         self.assertIs(response.command_menu_delivery, SectionMenuDelivery.RECONCILE)
 
-    def test_link_target_is_not_an_executable_command(self):
-        """Ссылка открывает диалог, не конкурируя с командной целью."""
-        action = ReplyAction("Открыть бота", url="https://example.com/bot")
-        self.assertEqual(action.command, "")
+    def test_link_requires_a_command_and_valid_web_address(self):
+        """URL-кнопка и её ручная команда указывают на один проверенный адрес."""
+        action = ReplyAction("Открыть бота", "/open_bot", url="https://example.com/bot")
+        self.assertEqual(action.command, "/open_bot")
         self.assertEqual(action.url, "https://example.com/bot")
         for url in ("javascript:alert(1)", "/relative", "https://"):
             with self.subTest(url=url), self.assertRaises(ValueError):
-                ReplyAction("Открыть", url=url)
+                ReplyAction("Открыть", "/open_bot", url=url)
         with self.assertRaises(ValueError):
-            ReplyAction("Открыть", "/execute", url="https://example.com")
+            ReplyAction("Открыть", url="https://example.com")
         with self.assertRaises(ValueError):
             ReplyAction("Открыть")
 

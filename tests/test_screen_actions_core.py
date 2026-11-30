@@ -86,7 +86,7 @@ class ScreenActionsCoreTest(unittest.TestCase):
         now = [10.0]
         store = ResponseActionStore(clock=lambda: now[0])
         context = ActionContext(None, None, 0, (), None)
-        rows = (ReplyAction("Седьмая строка", "/register", pick_number=7),)
+        rows = (ReplyAction("Седьмая строка", "/register", action_target="row-7"),)
         older, current = (store.register(self.event, context, ((row, None, None),)) for row in rows * 2)
         notified = []
         first = store.screen_receipt(self.event, context, 1, older, None, notified.append)
@@ -97,7 +97,7 @@ class ScreenActionsCoreTest(unittest.TestCase):
         first(False)
         self.assertEqual(notified, [True])
         self.assertEqual(store.screen_actions(self.event, context), current)
-        self.assertEqual(current[0].pick_number, 7)
+        self.assertEqual(current[0].command, "/register")
         for foreign in (replace(self.event, chat_id="42"), replace(self.event, external_user_id="42")):
             self.assertFalse(store.screen_actions(foreign, context))
         self.assertFalse(store.screen_actions(self.event, replace(context, app_user_id=1)))
@@ -110,7 +110,7 @@ class ScreenActionsCoreTest(unittest.TestCase):
         """Публикация текста сохраняет номер из сообщения даже без клавиатуры."""
         event = replace(self.event, action_layout=ActionLayoutLimits())
         response = self.issue(IncomingResponse(text_content("7. Чек"),
-            suggested_actions=(ReplyAction("Чек", "/choose first", pick_number=7),),
+            suggested_actions=(ReplyAction("Чек", "/choose first", action_target="row-7"),),
             manual_screen=True), event=event)
         with connect_database(self.path) as connection:
             # Получаем реальный допуск тестового профиля в активном разделе.
@@ -126,9 +126,9 @@ class ScreenActionsCoreTest(unittest.TestCase):
     def test_manual_help_choice_url_and_bad_number_use_the_same_delivered_screen(self):
         """Подсказки и ссылка сохраняют экран; команда один раз выполняет показанный выбор."""
         self.owner.available = (
-            ReplyAction("7. Хлеб", "/choose buy-id", pick_number=7),
-            ReplyAction("Следующая страница", "/choose page-2"),
-            ReplyAction("Открыть бота", url="https://example.org/bot"),
+            ReplyAction("7. Хлеб", "/choose buy 7", action_target="buy-id"),
+            ReplyAction("Следующая страница", "/choose page 2"),
+            ReplyAction("Открыть бота", "/choose bot", url="https://example.org/bot"),
             HELP_SECTION_ACTION,
         )
         response = self.issue(IncomingResponse(text_content("7. Хлеб"), manual_screen=True,
@@ -138,22 +138,20 @@ class ScreenActionsCoreTest(unittest.TestCase):
             return self.processor(replace(self.event, text=text))
 
         for request, expected in (
-            ("/help", "/screen pick 7 — 7. Хлеб"),
-            ("/screen action 2", "https://example.org/bot"),
-            ("/screen pick 1", "нет"),
-            ("/screen action -1", "нет"),
-            ("/screen action 99999999999999999999999999", "нет"),
-            ("/help", "/screen action 1 — Следующая страница"),
+            ("/help", "/choose buy 7 — 7. Хлеб"),
+            ("/choose bot", "https://example.org/bot"),
+            ("/help", "/choose page 2 — Следующая страница"),
         ):
             result = send(request)
             self.assertIn(expected, response_text(result))
             self.assertNotIn("buy-id", response_text(result))
             self.assertTrue(result.preserve_manual_screen)
         calls = len(self.owner.calls)
-        send("/screen pick 7")
+        send("/choose buy 7")
         self.assertEqual(len(self.owner.calls), calls + 1)
-        self.assertEqual(self.owner.calls[-1][1].text, "/choose buy-id")
-        self.assertIn("недоступен", response_text(send("/screen pick 7")))
+        self.assertEqual(self.owner.calls[-1][1].text, "/choose buy 7")
+        self.assertEqual(self.owner.calls[-1][1].action_target, "buy-id")
+        self.processor.select_action(self.event, response.bound_actions[0].token)
         self.assertEqual(len(self.owner.calls), calls + 1)
 
     def test_manual_choice_for_managed_page_requires_delivery_and_live_generation(self):
@@ -161,7 +159,7 @@ class ScreenActionsCoreTest(unittest.TestCase):
         def page(label):
             return self.issue(IncomingResponse(text_content(label), manual_screen=True,
                 view=ResponseView("manual"), suggested_actions=(
-                    ReplyAction(label, "/choose " + label, purpose=ActionPurpose.SELECTION, pick_number=4),)))
+                    ReplyAction(label, "/choose 4", purpose=ActionPurpose.SELECTION, action_target=label),)))
 
         old = page("старая")
         self.assertTrue(old.view_delivery.start())
@@ -176,8 +174,8 @@ class ScreenActionsCoreTest(unittest.TestCase):
         self.assertTrue(new.view_delivery.start())
         new.view_delivery.finish("11")
         new.after_delivery(True)
-        self.processor(replace(self.event, text="/screen pick 4"))
-        self.assertEqual(self.owner.calls[-1][1].text, "/choose новая")
+        self.processor(replace(self.event, text="/choose 4"))
+        self.assertEqual(self.owner.calls[-1][1].action_target, "новая")
         count = len(self.owner.calls)
         self.processor.select_action(replace(self.event, callback_message_id="11"), new.bound_actions[0].token)
         self.assertEqual(len(self.owner.calls), count)
@@ -193,7 +191,7 @@ class ScreenActionsCoreTest(unittest.TestCase):
         help_reply = self.processor.select_action(event, screen.bound_actions[1].token)
         self.assertIn("/cancel", response_text(help_reply))
         self.assertEqual(response_text(help_reply), response_text(self.processor(replace(event, text="/help"))))
-        self.assertIn("нет", response_text(self.processor(replace(event, text="/screen pick 2"))))
+        self.assertIn("недоступно", response_text(self.processor(replace(event, text="/confirm yes -1"))))
         self.processor(replace(event, text="Света"))
         with connect_database(self.path) as connection:
             user, _ = create_user_identity_service(connection).find_known_private_chat("telegram", "2002")
@@ -204,14 +202,14 @@ class ScreenActionsCoreTest(unittest.TestCase):
         group = replace(self.event, chat_id="-2400")
         self.processor(group)
         screen = self.issue(IncomingResponse(text_content("4. Выбрать"), manual_screen=True,
-            suggested_actions=(ReplyAction("Выбрать", "/choose", pick_number=4),)), event=group)
+            suggested_actions=(ReplyAction("Выбрать", "/choose 4", action_target="row-4"),)), event=group)
         screen.after_delivery(True)
-        request = replace(group, text="/screen pick 4")
+        request = replace(group, text="/choose 4")
         count = len(self.owner.calls)
-        self.assertIn("недоступен", response_text(self.processor(replace(request, external_user_id="3003"))))
+        self.assertNotIn("Выбрать", response_text(self.processor(replace(request, external_user_id="3003"))))
         self.assertEqual(len(self.owner.calls), count)
         self.processor(replace(group, text="/exit"))
-        self.assertIn("недоступен", response_text(self.processor(request)))
+        self.assertIn("Открой раздел", response_text(self.processor(request)))
         self.assertEqual(len(self.owner.calls), count)
 
     def test_query_is_read_only_and_uses_the_same_description_in_both_channels(self):
@@ -325,7 +323,7 @@ class ScreenActionsCoreTest(unittest.TestCase):
     def test_url_is_only_exposed_as_validated_bound_action(self):
         """Ссылка не регистрирует команду и отсутствует при отказе привязки."""
         response = IncomingResponse(text_content("Открой диалог."), suggested_actions=(
-            ReplyAction("Бот", url="https://example.com/bot"),
+            ReplyAction("Бот", "/choose bot", url="https://example.com/bot"),
         ))
         bound = self.issue(response)
         self.assertEqual(bound.bound_actions[0].url, "https://example.com/bot")
@@ -347,7 +345,7 @@ class ScreenActionsCoreTest(unittest.TestCase):
         self.processor(replace(self.event, text="/choose"), delivered.append)
         delivery = self.owner.delivery
         response = IncomingResponse(text_content("Диалог."), suggested_actions=(
-            ReplyAction("Бот", url="https://example.com/bot"),
+            ReplyAction("Бот", "/choose bot", url="https://example.com/bot"),
         ))
         delivery.send(self.event.reply_address, response)
         self.assertEqual(delivered[-1].response.bound_actions[0].url, "https://example.com/bot")
@@ -429,7 +427,7 @@ class ScreenActionsCoreTest(unittest.TestCase):
             return context if reads == 1 else replace(context, mode_revision=context.mode_revision + 1)
 
         response = IncomingResponse(text_content("Диалог."), suggested_actions=(
-            ReplyAction("Бот", url="https://example.com/bot"),
+            ReplyAction("Бот", "/choose bot", url="https://example.com/bot"),
         ))
         with patch.object(IncomingMessageDispatcher, "action_context", changed):
             rejected = self.issue(response)

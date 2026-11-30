@@ -5,7 +5,7 @@ from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from compadre_assistant.bootstrap import create_incoming_message_dispatcher, create_user_identity_service, create_channel_message_processor
 from channel_helpers import process_channel_incoming_message
@@ -248,7 +248,7 @@ class ProfileObsidianTest(unittest.TestCase):
         """Команда и решение выполняются отдельными сообщениями в активном режиме."""
         self.register()
         manager = FakeVaultSelectionManager(selected=_test_vault(1))
-        runtime = ObsidianProcessRuntime(None, object())
+        runtime = ObsidianProcessRuntime(None, Mock(spec=["inspect_vault_target", "commit_vault_markdown"]))
         with patch("compadre_assistant.capabilities.obsidian.bootstrap.create_vault_selection_manager", return_value=manager):
             reply = self.process("/obsidian /vault_disconnect", runtime=runtime)
             self.assertIn("Сначала открой раздел Obsidian", response_text(reply))
@@ -269,7 +269,13 @@ class ProfileObsidianTest(unittest.TestCase):
             self.process(confirmation, runtime=runtime)
             self.assertTrue(manager.disconnect_pending)
             self.process("/obsidian", runtime=runtime)
-            self.process(confirmation, runtime=runtime)
+            with create_channel_message_processor(database_path=self.database_path, runtime=runtime,
+                                                  obsidian_config=ObsidianConfig()) as processor:
+                report = processor(self.event("/confirm"))
+                self.assertIn(confirmation, {action.command for action in report.bound_actions}, response_text(report))
+                report.after_delivery(True)
+                decision = processor(replace(self.event(confirmation), message_id="decision"))
+                self.assertIn("отключ", response_text(decision).lower())
             self.assertFalse(manager.disconnect_pending)
             self.assertIsNone(manager.selected)
 

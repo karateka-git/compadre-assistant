@@ -53,9 +53,9 @@ class LinkedChatMenusTest(unittest.TestCase):
         identity = identity or self.tg
         return IncomingEvent(identity.channel, identity.external_chat_id, "1", text, identity.external_user_id)
 
-    def send(self, text, identity=None, handler=None):
+    def send(self, text, identity=None, handler=None, *, target=None):
         """Исполняет команду через общий вход и собирает меню по адресам."""
-        return self.dispatcher.execute(self.event(text, identity), menu_update_handler=handler or self.updates.append)
+        return self.dispatcher.execute(replace(self.event(text, identity), action_target=target), menu_update_handler=handler or self.updates.append)
 
     def menus(self):
         """Возвращает команды последнего обновления каждого чата."""
@@ -100,7 +100,8 @@ class LinkedChatMenusTest(unittest.TestCase):
         confirmation = self.service.request_rebind_confirmation(
             code=self.service.create_link_code(self.other.id, target_channel="vk").code, identity=self.vk)
         self.updates.clear()
-        self.send(f"/confirm core identity {confirmation.id} {confirmation.version} yes", self.vk)
+        target, = self.dispatcher.list_pending_confirmations(self.event("/confirm", self.vk)).confirmations
+        self.send("/confirm yes", self.vk, target=target)
         menus = self.menus()
         self.assertEqual(set(menus), {"101", "202", "404", "303"})
         self.assertIn("/ai", menus["101"])
@@ -139,9 +140,10 @@ class LinkedChatMenusTest(unittest.TestCase):
         pending = self.service.request_rebind_confirmation(
             code=self.previous_code(self.user.id), identity=self.foreign,
         )
-        approve = f"/confirm core identity {pending.id} {pending.version} yes"
+        approve = "/confirm yes"
+        target, = self.dispatcher.list_pending_confirmations(self.event("/confirm", self.foreign)).confirmations
 
-        response = self.send(approve, self.foreign)
+        response = self.send(approve, self.foreign, target=target)
 
         self.assertIsNone(response.error)
         self.assertEqual(

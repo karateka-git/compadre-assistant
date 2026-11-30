@@ -263,7 +263,7 @@ class ResponseActionSelectionTest(unittest.TestCase):
 
     def confirmation(self):
         """Создаёт публичный снимок адресного ожидания."""
-        action = ConfirmationAction("core:identity:1:1:yes", "Перенести", "/confirm core identity 1 1 yes")
+        action = ConfirmationAction("core:identity:1:1:yes", "Перенести", "/confirm yes")
         pending = PendingConfirmation("core", "identity", 1, 1, self.event.reply_address, (action,))
         return action, pending
 
@@ -313,7 +313,7 @@ class ResponseActionSelectionTest(unittest.TestCase):
         with patch.object(IncomingMessageDispatcher, "_action_confirmations",
                           return_value=ConfirmationQueryResult("complete", (pending,))):
             for changed in (replace(action, action_id="other"),
-                            replace(action, command="/confirm core identity 2 1 yes")):
+                            replace(action, command="/confirm no")):
                 self.assertFalse(self.issue(response=IncomingResponse(
                     text_content("Выбор"), actions=(changed,))).bound_actions)
             response = self.issue(response=IncomingResponse(text_content("Выбор"),

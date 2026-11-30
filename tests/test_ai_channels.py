@@ -557,7 +557,7 @@ class AiChannelsTest(unittest.TestCase):
             obsidian = ObsidianMessageHandler(article_url_use_case=article, obsidian_confirmation_service=confirmation)
             with self.subTest(channel=channel), patch("compadre_assistant.bootstrap.ObsidianCapability", return_value=obsidian), patch("compadre_assistant.capabilities.ai.bootstrap.OpenAIModel") as model_type:
                 model = model_type.return_value
-                model.answer.return_value = "/confirm obsidian review 1 1 yes"
+                model.answer.return_value = "/confirm yes"
                 with create_channel_message_processor(database_path=self.path, enabled_capabilities=("obsidian", "ai"), obsidian_config=ObsidianConfig(), ai_config=self.config) as processor:
                     self.send(channel, processor, "/register")
                     self.send(channel, processor, "Тест")

@@ -397,7 +397,7 @@ class ObsidianEntryStateTest(unittest.TestCase):
         self.assertIn("Ожидаю решения по предложению", response_text(response))
         self.assertNotIn("/confirm", response_text(response))
         self.assertEqual(tuple(action.command for action in response.actions), (
-            "/confirm obsidian proposal 1 1 yes", "/confirm obsidian proposal 1 1 no",
+            "/confirm yes", "/confirm no",
         ))
         self.assertEqual(confirmation.confirm_calls, 0)
         self.assertEqual(confirmation.cancel_calls, 0)

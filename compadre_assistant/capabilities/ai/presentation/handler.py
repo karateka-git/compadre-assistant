@@ -23,11 +23,11 @@ from compadre_assistant.core.presentation.incoming.ports import (
 
 _OCR_COMMAND = "/get_text_from_image"
 _OCR_INPUT_KIND = "ocr_image"
-_ASK_ACTION = ReplyAction("Задать вопрос", "/ask", scope=ActionScope.SECTION, expose_command=True)
-_OCR_ACTION = ReplyAction("Извлечь текст с фото", _OCR_COMMAND, scope=ActionScope.SECTION, expose_command=True)
+_ASK_ACTION = ReplyAction("Задать вопрос", "/ask", scope=ActionScope.SECTION)
+_OCR_ACTION = ReplyAction("Извлечь текст с фото", _OCR_COMMAND, scope=ActionScope.SECTION)
 _AI_ACTIONS = (
     _ASK_ACTION, _OCR_ACTION,
-    ReplyAction("Выйти из режима", "/exit", scope=ActionScope.SECTION, expose_command=True,
+    ReplyAction("Выйти из режима", "/exit", scope=ActionScope.SECTION,
                 purpose=ActionPurpose.NAVIGATION, destination=ScreenDestination("main")),
     HELP_SECTION_ACTION,
 )

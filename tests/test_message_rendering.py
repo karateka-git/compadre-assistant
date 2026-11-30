@@ -43,7 +43,7 @@ class MessageRenderingTest(unittest.TestCase):
 
     def test_blocks_and_actions_keep_order_and_exact_commands(self) -> None:
         """Списки, подписи и полные адресные команды не теряются и не меняются."""
-        command = "/confirm obsidian disconnect 42 3 yes"
+        command = "/confirm yes"
         url = "https://example.org/путь?q=<tag>&id=42"
         content = MessageContent((
             Paragraph((TextSpan("Заголовок", TextStyle.EMPHASIS),)),

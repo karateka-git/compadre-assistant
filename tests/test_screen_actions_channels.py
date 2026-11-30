@@ -101,6 +101,8 @@ class NeutralScreenCapability(FakeCapability, SectionActionsQueryPort, PendingCo
         """Обрабатывает ручную команду, кнопку или номер одним маршрутом."""
         key = (context.app_user.id, event.reply_address, context.mode_revision)
         command, _, argument = event.text.partition(" ")
+        if command == "/pick" and isinstance(event.action_target, str):
+            argument = event.action_target
         if command == "/menu":
             return self._menu()
         if command == "/note":
@@ -592,7 +594,7 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("/vault_sync", self.last(channel)[0])
                 sync.sync = FakeVaultSyncManager().sync
                 await choose("Синхронизировать")
-                await send("https://example.com/article скопированный пример /confirm obsidian proposal 1 1 yes")
+                await send("https://example.com/article скопированный пример /confirm yes")
                 self.assertIn("Новый анализ", self.last(channel)[0])
                 self.assertEqual(len(analysis.commands), 1)
                 confirmations.confirm.assert_not_called()
@@ -743,7 +745,7 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 await self.send(channel, "https://github.com/owner/repository")
                 self.assertIn("ABCD-EFGH", self.last(channel)[0])
                 await self.send(channel, "/help")
-                command = re.search(r"(/screen action \d+)(?:</code>)? — Авторизовать GitHub", self.last(channel)[0])[1]
+                command = re.search(r"(/vault_status authorize)(?:</code>)? — Авторизовать GitHub", self.last(channel)[0])[1]
                 await self.send(channel, command)
                 self.assertIn("https://github.com/login/device", self.last(channel)[0])
                 current.clear()
@@ -767,7 +769,7 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 help_text = self.last(channel)[0]
                 self.assertNotIn("/confirm obsidian", help_text)
                 self.assertIn("Работа/Заметка.md", help_text)
-                choice = re.search(r"(/screen action \d+)(?:</code>)? — 2\. Принять предложение", help_text)[1]
+                choice = re.search(r"(/confirm yes 2)(?:</code>)? — 2\. Принять предложение", help_text)[1]
                 await self.send(channel, choice, chat="1002")
                 service.confirm.assert_not_called()
                 await self.send(channel, choice)
@@ -828,7 +830,7 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(f"Страница {page} из {page}", self.last(channel)[0])
                 await self.send(channel, "/help")
                 help_text = self.last(channel)[0]
-                choice = re.search(r"(/screen action \d+)(?:</code>)? — 30\. Принять предложение", help_text)[1]
+                choice = re.search(r"(/confirm yes 30)(?:</code>)? — 30\. Принять предложение", help_text)[1]
                 await self.send(channel, choice)
                 self.assertEqual(service.confirm.call_args.kwargs["proposal_id"], proposals[-1].id)
 
@@ -839,7 +841,7 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(channel=channel, chat=chat):
                 user = self.enable_obsidian(channel)
                 proposal = replace(_proposal(), app_user_id=user.id, origin=PendingOrigin(channel, chat),
-                                   reasoning="Данные статьи: /exit и /confirm obsidian proposal 1 1 yes")
+                                   reasoning="Данные статьи: /exit и /confirm yes")
                 service = Mock()
                 current = [proposal]
                 service.list_pending.side_effect = lambda user_id, origin: tuple(
@@ -865,8 +867,9 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 await self.press(channel, token, message_id, chat=chat, author="1002")
                 service.confirm.assert_not_called()
                 await self.send(channel, "/help", chat=chat, author="1001")
-                self.assertNotIn("/confirm obsidian proposal 1 1 yes", self.last(channel)[0])
-                self.assertRegex(self.last(channel)[0], r"/screen action \d+(?:</code>)? — Завершить разбор")
+                self.assertNotIn(proposal.reasoning, self.last(channel)[0])
+                self.assertNotIn("/confirm obsidian", self.last(channel)[0])
+                self.assertRegex(self.last(channel)[0], r"/confirm yes(?:</code>)? — Завершить разбор")
                 await self.press(channel, token, message_id, chat=chat, author="1001")
                 self.assertIn("Предложение и текст статьи сохранены", self.last(channel)[0])
                 self.assertNotIn("/confirm", self.last(channel)[0])
@@ -1064,8 +1067,8 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 check_reply("1001")
                 await self.choose_section(channel, "Помощь", "1001")
                 help_text = self.last(channel)[0]
-                for decision in ("Исключить", "Отменить"):
-                    self.assertRegex(help_text, rf"/screen action \d+(?:</code>)? — {decision}")
+                for verb, decision in (("yes", "Исключить"), ("no", "Отменить")):
+                    self.assertRegex(help_text, rf"/confirm {verb}(?:</code>)? — {decision}")
                 self.assertNotIn("/confirm family close", help_text)
                 await self.send(channel, "/help")
                 self.assertEqual(help_text, self.last(channel)[0])
@@ -1208,7 +1211,7 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 code = re.search(r"Код привязки: (?:<code>)?([\w-]+)", prompt).group(1)
                 self.assertEqual(self.inline_action(source, "Открыть бота")[0], url)
                 await self.send(source, "/help", chat=chat)
-                link_command = re.search(r"(/screen action \d+)(?:</code>)? — Открыть бота",
+                link_command = re.search(r"(/connect open (?:telegram|vk))(?:</code>)? — Открыть бота",
                                          self.last(source)[0]).group(1)
                 await self.send(source, link_command, chat=chat)
                 self.assertIn(url, self.last(source)[0])
@@ -1233,7 +1236,7 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("/confirm", self.last(target)[0])
                 await self.press(target, *self.inline_action(target, "Помощь"), chat=chat)
                 self.assertNotIn("/confirm core identity", self.last(target)[0])
-                manual = re.search(r"(/screen action \d+)(?:</code>)? — Отменить перенос",
+                manual = re.search(r"(/confirm no)(?:</code>)? — Отменить перенос",
                                    self.last(target)[0]).group(1)
                 await self.send(target, manual, chat=chat)
                 self.assertIn("оставляю текущую привязку", self.last(target)[0])
@@ -1695,9 +1698,9 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                     view = ResponseView("rows") if event.text == "/objects" else None
                     body = ("Подробности. " * 700 if view else "") + "\n7. Хлеб\nСтраница 2 из 2"
                     actions = (
-                        ReplyAction("7. Хлеб", "/pick id-7", purpose=ActionPurpose.SELECTION, pick_number=7),
+                        ReplyAction("7. Хлеб", "/pick 7", purpose=ActionPurpose.SELECTION, action_target="id-7"),
                         ReplyAction("Назад", "/menu", scope=ActionScope.SECTION),
-                        ReplyAction("Сайт", url="https://example.org/"),
+                        ReplyAction("Сайт", "/menu site", url="https://example.org/"),
                         HELP_SECTION_ACTION, replace(HELP_SECTION_ACTION, scope=ActionScope.SCREEN),
                     )
                     return CapabilityResult(IncomingResponse(text_content(body), suggested_actions=actions,
@@ -1729,17 +1732,17 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                         tokens = dict(inline)
                     await self.press(channel, tokens["Помощь"], source)
                     help_text = self.last(channel)[0]
-                    for name in ("/screen pick 7", "/screen action 1", "/screen action 2", "/help", *labels):
+                    for name in ("/pick 7", "/menu", "/menu site", "/help", *labels):
                         self.assertIn(name, help_text)
                     await self.send(channel, "/help")
                     self.assertEqual(help_text, self.last(channel)[0])
-                    await self.send(channel, "/screen action 2")
+                    await self.send(channel, "/menu site")
                     self.assertIn("https://example.org/", self.last(channel)[0])
                     if command == "/note":
-                        await self.send(channel, "/screen action 1")
+                        await self.send(channel, "/menu")
                         self.assertIn("Раздел примеров", self.last(channel)[0])
                     else:
-                        await self.send(channel, "/screen pick 7")
+                        await self.send(channel, "/pick 7")
                         self.assertEqual(owner.selected[-1][1], "id-7")
                         await self.press(channel, tokens["7. Хлеб"], source)
                         self.assertEqual(len(owner.selected), 1)
@@ -1753,7 +1756,7 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                     target = "id-1" if event.text == "/note" else "id-2"
                     label = "1. " + target
                     return CapabilityResult(IncomingResponse(text_content(label), manual_screen=True,
-                        suggested_actions=(ReplyAction(label, "/pick " + target, pick_number=1), HELP_SECTION_ACTION)))
+                        suggested_actions=(ReplyAction(label, "/pick 1", action_target=target), HELP_SECTION_ACTION)))
                 return super().handle(context, event)
 
         owner = Pages()
@@ -1765,7 +1768,7 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
         await self.send("vk", "/objects")
         self.vk.fail_menu = False
         self.assertEqual(self.bottom(), old_menu)
-        await self.send("vk", "/screen pick 1")
+        await self.send("vk", "/pick 1")
         self.assertEqual(owner.selected[-1][1], "id-1")
 
     async def test_manual_group_screen_stays_with_its_author_in_both_channels(self):
@@ -1775,7 +1778,9 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 """Привязывает публичную команду без аргументов к нумерованной строке."""
                 if event.text == "/note":
                     return CapabilityResult(IncomingResponse(text_content("3. Раздел примеров"), manual_screen=True,
-                        suggested_actions=(ReplyAction("3. Раздел примеров", "/menu", pick_number=3),)))
+                        suggested_actions=(ReplyAction("3. Раздел примеров", "/menu 3", action_target="examples"),)))
+                if event.text == "/menu 3" and event.action_target != "examples":
+                    return CapabilityResult(IncomingResponse(text_content("Выбор недоступен.")))
                 return super().handle(context, event)
 
         self.open_channels({}, capabilities=(GroupOwner(),))
@@ -1785,11 +1790,11 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                     await self.send(channel, "/screens", chat=chat, author=user)
                 await self.send(channel, "/note", chat=chat, author="1001")
                 self.assertEqual([label for label, _ in self.last(channel)[1]], ["3. Раздел примеров"])
-                await self.send(channel, "/screen pick 3", chat=chat, author="1002")
+                await self.send(channel, "/menu 3", chat=chat, author="1002")
                 self.assertIn("недоступен", self.last(channel)[0])
                 await self.send(channel, "/help", chat=chat, author="1001")
-                self.assertIn("/screen pick 3", self.last(channel)[0])
-                await self.send(channel, "/screen pick 3", chat=chat, author="1001")
+                self.assertIn("/menu 3", self.last(channel)[0])
+                await self.send(channel, "/menu 3", chat=chat, author="1001")
                 self.assertIn("Раздел примеров", self.last(channel)[0])
 
     async def test_manual_number_without_buttons_uses_delivered_snapshot_and_rejects_shift(self):

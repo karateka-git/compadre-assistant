@@ -61,7 +61,7 @@ class MemberConfirmations:
         confirmation_id = randbits(62) + 1
         actions = tuple(ConfirmationAction(
             f"family:{operation}:{confirmation_id}:{_VERSION}:{decision}", button,
-            f"/confirm family {operation} {confirmation_id} {_VERSION} {decision}",
+            f"/confirm {decision}",
         ) for decision, button in (("yes", label), ("no", "Отменить")))
         confirmation = PendingConfirmation("family", operation, confirmation_id, _VERSION, address, actions, description)
         with self._lock:
@@ -78,27 +78,24 @@ class MemberConfirmations:
             return self._current(context, address)
 
     def take(
-        self, context: HandlerContext, address: ReplyAddress, command: str,
-    ) -> tuple[MemberConfirmation, bool] | None:
+        self, context: HandlerContext, address: ReplyAddress, target: PendingConfirmation,
+    ) -> MemberConfirmation | None:
         """Одноразово принимает точную команду из исходного чата.
 
         Args:
             context: Допущенный профиль и текущая ревизия режима.
             address: Чат входящего события.
-            command: Полная адресная команда, включая решение.
+            target: Серверный снимок запроса, выбранного пользователем.
 
         Returns:
-            Исходный запрос и признак согласия либо None без совпадения.
+            Исходный запрос либо None для заменённого или просроченного запроса.
         """
         with self._lock:
             pending = self._current(context, address)
-            if pending is None:
-                return None
-            approve, cancel = pending.confirmation.actions
-            if command not in (approve.command, cancel.command):
+            if pending is None or pending.confirmation != target:
                 return None
             del self._pending[context.app_user.id, address]
-            return pending, command == approve.command
+            return pending
 
     def _current(self, context: HandlerContext, address: ReplyAddress) -> MemberConfirmation | None:
         pending = self._pending.get((context.app_user.id, address))
