@@ -143,7 +143,7 @@ class FamilyChannelsTest(unittest.TestCase):
             returned = choose(vk, cancelled, "Вернуться")
             self.assertIn("Зоотовары", response_text(returned))
             fallback = open_category(tg, catalog(tg), "Прочее")
-            self.assertEqual([a.label for a in fallback.suggested_actions], ["Назад"])
+            self.assertEqual([a.label for a in fallback.suggested_actions], ["Назад", "Помощь"])
             self._send(processor, self.other, "/family")
             self._send(processor, self.other, "/family_create")
             self._send(processor, self.other, "Другая семья")
@@ -425,7 +425,7 @@ class FamilyChannelsTest(unittest.TestCase):
                     self.assertIsNone(chart.view_delivery.target_message_id)
                     keyboard = _serialize_telegram_inline_keyboard(chart, aiogram)
                     self.assertEqual([button.text for row in keyboard.inline_keyboard for button in row],
-                                     ["По категориям", "Назад"])
+                                     ["По категориям", "Назад", "Помощь"])
                 else:
                     self.assertTrue(chart.view_delivery.screen_actions_in_menu)
                     self.assertIsNotNone(chart.view_delivery.target_message_id)

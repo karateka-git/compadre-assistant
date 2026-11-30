@@ -39,7 +39,8 @@ _MANUAL_NAME_PROMPT = "Введи название покупки или усл�
 
 
 def _reply(text: str, *actions: ReplyAction, close_screen: bool = False) -> IncomingResponse:
-    return IncomingResponse(text_content(text), suggested_actions=actions, close_managed_views=close_screen)
+    return IncomingResponse(text_content(text), suggested_actions=actions, close_managed_views=close_screen,
+                            manual_screen=True)
 
 
 def expenses_action(family_id: int) -> ReplyAction:
@@ -106,30 +107,23 @@ class _Session:
     manual_name: str | None = None
     browser: ExpenseBrowser | None = None
     picker: _CategoryPicker | None = None
-    displayed: IncomingResponse | None = None
-    help_return: str | None = None
 
     @property
     def purchase(self) -> ExpensePurchase | None:
         """Возвращает покупку открытой редакции на экране проверки."""
         return self.draft.purchase if self.draft else None
 
-    def screen(self, response: IncomingResponse, *, update: bool = False, actions_in_menu: bool = False,
-               help_overlay: bool = False) -> IncomingResponse:
+    def screen(self, response: IncomingResponse, *, update: bool = False, actions_in_menu: bool = False) -> IncomingResponse:
         """Привязывает текст и кнопки к сообщению этой сессии расходов.
 
         Args:
             response: Содержимое и действия текущего шага.
             update: Обновить доставленное сообщение этой сессии.
             actions_in_menu: Показать адресные кнопки этого экрана в нижнем меню.
-            help_overlay: Оставить исходный экран для возврата из справки.
 
         Returns:
             Ответ с параметрами публикации или обновления карточки.
         """
-        if actions_in_menu and not help_overlay:
-            self.displayed = response
-            self.help_return = None
         return replace(response, view=ResponseView(
             f"family-expenses:{self.token}", update=update, cleanup_previous=True,
             action_scope=ActionScope.SCREEN, allow_multiple_messages=True,
@@ -187,79 +181,8 @@ class ExpenseEntry:
             response = replace(response, content=compose_content(f"Семья «{session.family_name}»\n\n", response.content))
         if notice:
             response = replace(response, content=compose_content(text_content(notice), response.content))
-        manual_screen = kind in ("home", "history", "card")
-        if in_menu or manual_screen:
-            response = replace(response, manual_screen=manual_screen,
-                               suggested_actions=(*response.suggested_actions, _MENU_HELP))
+        response = replace(response, manual_screen=True, suggested_actions=(*response.suggested_actions, _MENU_HELP))
         return session.screen(response, update=update, actions_in_menu=in_menu)
-
-    def screen_help(
-        self, address: ReplyAddress, access: ExpenseAccess, mode: int,
-        pending: PendingInput | None, arguments: str,
-    ) -> IncomingResponse | None:
-        """Показывает подсказку шага VK и возвращает его исходную карточку.
-
-        Args:
-            address: Исходный чат.
-            access: Проверенное членство владельца.
-            mode: Редакция семейного режима.
-            pending: Ожидание, действующее в ядре.
-            arguments: Одноразовый адрес возврата или пустая строка.
-
-        Returns:
-            Справка, сохранённый экран либо None вне текущего шага расходов.
-        """
-        with self._lock:
-            session = self._sessions.get(address)
-            if (session is None or session.mode != mode or session.access != access
-                    or self._clock() >= session.deadline or session.displayed is None
-                    or session.request != pending):
-                return None
-            if arguments:
-                if arguments != session.help_return:
-                    return None
-                return session.screen(session.displayed, update=True, actions_in_menu=True)
-            if pending and pending.input_kind == "expense:recognize":
-                hint = "Пришли фото чека или опиши покупку. Для ручного ввода выбери «Ввести пошагово»."
-            elif pending:
-                hint = pending.value_label
-            elif session.picker:
-                hint = "Выбери категорию позиции или создай новую."
-            elif session.draft_screen:
-                hint = {
-                    "view": "Проверь позиции и итог. Расход появится в отчёте после сохранения.",
-                    "edit": "Выбери, что исправить в чеке.",
-                    "positions": "Выбери позицию для исправления или добавь новую.",
-                    "row": "Выбери, что изменить в этой позиции.",
-                    "last_position": "В расходе должна остаться хотя бы одна позиция.",
-                }[session.draft_screen.kind]
-            elif session.browser:
-                hint = {
-                    "home": "Добавь расход или выбери отчёт за нужный месяц.",
-                    "chart": "На диаграмме видны доли категорий за выбранный месяц.",
-                    "period": "Выбери месяц для отчёта.",
-                    "zone": "Пояс семьи определяет дату новой покупки.",
-                    "catalog": "Выбери категорию для настройки или создай новую.",
-                    "hidden_catalog": "Выбери скрытую категорию, чтобы вернуть её в список.",
-                    "category_settings": "Здесь видны доступные действия для выбранной категории.",
-                    "groups": "Здесь видны расходы за месяц по категориям.",
-                    "products": "Здесь видны товары выбранной категории.",
-                    "search": "Здесь видны товары, подходящие под запрос за выбранный месяц.",
-                    "history": "Выбери покупку из списка, чтобы посмотреть чек.",
-                    "card": "В сохранённом чеке можно проверить позиции и итог покупки.",
-                    "saved_positions": "Выбери позицию, у которой нужно изменить категорию.",
-                    "saved_categories": "Выбери новую категорию для этой позиции.",
-                }[session.browser.stack[-1].kind]
-            else:
-                hint = "Продолжи пошаговый ввод или снова открой расходы."
-            commands = "\n\n/family_expenses — открыть расходы семьи"
-            if pending:
-                commands += "\n/cancel — отменить ввод"
-            session.help_return = "back " + uuid4().hex
-            back = ReplyAction("Назад", "/help " + session.help_return, scope=ActionScope.SCREEN)
-            # Справка заменяет видимую карточку, но адресует прежний ввод и его срок.
-            return session.screen(_reply("Расходы\n\n" + hint + commands, back),
-                                  update=True, actions_in_menu=True, help_overlay=True)
 
     def section_menu(self, address: ReplyAddress, mode: int, access: ExpenseAccess) -> tuple[ReplyAction, ...]:
         """Возвращает действия VK для актуальной сессии вне активного ожидания.
@@ -326,7 +249,7 @@ class ExpenseEntry:
     def _input_prompt(session: _Session, prompt: str, *actions: ReplyAction, update: bool = False,
                       close_screen: bool = False) -> IncomingResponse:
         if session.address.channel != "vk":
-            return _reply(prompt, *actions, CANCEL_SECTION_ACTION, close_screen=close_screen)
+            return _reply(prompt, *actions, CANCEL_SECTION_ACTION, _MENU_HELP, close_screen=close_screen)
         screen_actions = tuple(replace(action, scope=ActionScope.SCREEN) for action in actions)
         return session.screen(
             _reply(prompt, *screen_actions, _MENU_CANCEL, _MENU_HELP), update=update, actions_in_menu=True,
@@ -335,13 +258,10 @@ class ExpenseEntry:
     def _retry(self, session: _Session, prompt: str, *actions: ReplyAction) -> PendingInputResult:
         return PendingInputResult(self._input_prompt(session, prompt, *actions), PendingInputOutcome.RETRY)
 
-    def _ask_report(self, context, event, session, kind, prompt, *, restore_screen=False):
-        in_menu = session.address.channel == "vk"
-        return_command = EXPENSES
-        if in_menu or restore_screen:
-            session.browser.targets.clear()
-            return_command = self._report_return_command(session)
-        return self._ask(context, event, session, kind, prompt, return_command=return_command, update=in_menu)
+    def _ask_report(self, context, event, session, kind, prompt):
+        session.browser.targets.clear()
+        return self._ask(context, event, session, kind, prompt, return_command=self._report_return_command(session),
+                         update=session.address.channel == "vk")
 
     @staticmethod
     def _report_return_command(session: _Session) -> str:
@@ -407,7 +327,7 @@ class ExpenseEntry:
                 if target.kind in ("create_category", "rename_category"):
                     prompt = ("Введи название новой категории." if target.kind == "create_category"
                               else f"{target.selected_category.label}\n\nВведи новое название. Оно появится и в прошлых чеках.")
-                    return self._ask_report(context, event, session, target.kind, prompt, restore_screen=True)
+                    return self._ask_report(context, event, session, target.kind, prompt)
                 if target.kind == "search_input":
                     return self._ask_report(context, event, session, target.kind,
                                             "Введи название товара или его часть, например «молоко».")
@@ -517,7 +437,8 @@ class ExpenseEntry:
         self._sessions.pop(session.address)
         if session.draft is not None:
             self._drafts.pop(session.address)
-        return replace(family_home(), content=text_content(message))
+        home = family_home()
+        return replace(home, content=compose_content(message, "\n\n", home.content))
 
     @staticmethod
     def _button(session, label, verb, argument=""):
@@ -544,10 +465,9 @@ class ExpenseEntry:
         actions = response.suggested_actions
         session.draft_commands = frozenset(action.command for action in actions)
         in_menu = session.address.channel == "vk"
-        if in_menu:
-            rows = [action.row for action in actions if action.row is not None]
-            help_action = replace(_MENU_HELP, row=max(rows) + 1) if rows else _MENU_HELP
-            response = replace(response, suggested_actions=(*actions, help_action))
+        rows = [action.row for action in actions if action.row is not None]
+        help_action = replace(_MENU_HELP, row=max(rows) + 1) if rows else _MENU_HELP
+        response = replace(response, suggested_actions=(*actions, help_action))
         return session.screen(response, update=update, actions_in_menu=in_menu)
 
     def _edit_menu(self, session: _Session) -> IncomingResponse:
@@ -557,7 +477,7 @@ class ExpenseEntry:
         ))
         header = receipt_header(purchase.description or "Расход", purchase.purchase_date,
                                 sum(item.amount for item in purchase.items), purchase.receipt_total, "К оплате")
-        return _reply("\n".join((*header, "", "Что исправить?")), *options,
+        return _reply("\n".join((*header, "", "Что исправить? Позиции, дату, магазин или итог чека.")), *options,
                       self._button(session, "Назад", "view", str(session.review_page)))
 
     def _row(self, session: _Session, index: int) -> IncomingResponse:
@@ -586,7 +506,7 @@ class ExpenseEntry:
         actions = [self._button(session, f"{i + 1}. {(item.product or 'Без детализации')[:24]}", "row", str(i))
                    for i, item in enumerate(items, page * _PAGE)]
         # В VK зарезервированы ряды для раздела навигации и возврата.
-        actions = [replace(action, row=i) for i, action in enumerate(actions)]
+        actions = [replace(action, row=i, pick_number=page * _PAGE + i + 1) for i, action in enumerate(actions)]
         actions.extend(replace(action, row=len(items)) for action in nav)
         actions.append(replace(self._button(session, "Добавить позицию", "insert"), row=len(items)+bool(nav)))
         actions.append(replace(self._button(session, "Назад", "edit"), row=len(items)+bool(nav)))
@@ -657,10 +577,10 @@ class ExpenseEntry:
         buttons.extend((("Создать категорию", "new", nav),
                         ("Назад" if session.purchase else "Отменить", "back", nav)))
         picker.allowed = tuple(action for _, action, _ in buttons)
-        actions = tuple(ReplyAction(label, f"{EXPENSES} pick {session.token} {picker.revision} {action}", row=row)
+        actions = tuple(ReplyAction(label, f"{EXPENSES} pick {session.token} {picker.revision} {action}", row=row,
+                                    pick_number=first + row + 1 if action.isdecimal() else None)
                         for label, action, row in buttons)
-        if in_menu:
-            actions = (*actions, replace(_MENU_HELP, row=nav + 1))
+        actions = (*actions, replace(_MENU_HELP, row=nav + 1))
         return session.screen(_reply("\n".join(lines), *actions), update=update, actions_in_menu=in_menu)
 
     @staticmethod

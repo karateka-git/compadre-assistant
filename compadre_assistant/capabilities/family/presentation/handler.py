@@ -38,7 +38,7 @@ from compadre_assistant.core.presentation.incoming.menu import HELP_SECTION_ACTI
 from compadre_assistant.core.presentation.incoming.ports import (
     CANCEL_SECTION_ACTION, CapabilityCommand, CapabilityDescriptor, CapabilityHelp, CapabilityMode, CapabilityResult,
     CommandParameter, ConfirmationQueryResult,
-    ContextualCommandQueryPort, HandlerContext, HelpSection, ScreenHelpPort,
+    ContextualCommandQueryPort, HandlerContext, HelpSection,
     IncomingCapabilityPort, IncomingResponse, NotificationEntryPort, PendingConfirmationQueryPort, PendingInputContinuationPort,
     PendingInputOutcome, PendingInputResult, ReplyAction, ReplyActionRecoveryPort, ResponseView, SectionActionsQueryPort,
 )
@@ -81,7 +81,7 @@ def _family_actions(family: Family | None, *, membership_revision: str | None = 
 
 
 class FamilyCapability(
-    IncomingCapabilityPort, NotificationEntryPort, ContextualCommandQueryPort, ScreenHelpPort, SectionActionsQueryPort,
+    IncomingCapabilityPort, NotificationEntryPort, ContextualCommandQueryPort, SectionActionsQueryPort,
     PendingInputContinuationPort, PendingConfirmationQueryPort, ReplyActionRecoveryPort,
 ):
     """Открывает семейный режим и обрабатывает команды зарегистрированного профиля."""
@@ -259,20 +259,6 @@ class FamilyCapability(
                     context, event.reply_address, families, family, " ".join(event.text.split()),
                 ), close_managed_views=True))
             return CapabilityResult(self._home(family))
-
-    def screen_help(
-        self, app_user: AppUser, address: ReplyAddress, mode_revision: int,
-        pending: PendingInput | None, arguments: str,
-    ) -> IncomingResponse | None:
-        """Открывает справку текущих расходов после повторной проверки членства."""
-        if address.channel != "vk":
-            return None
-        with self._open_scenarios() as (families, _, _):
-            try:
-                access = self._expense_access(families, families.find_for_member(app_user.id), app_user.id)
-            except FamilyAccessEnded:
-                return None
-        return self._expense_entry.screen_help(address, access, mode_revision, pending, arguments)
 
     def visible_mode_commands(
         self, app_user: AppUser, address: ReplyAddress, mode_revision: int,

@@ -150,8 +150,7 @@ class ExpenseBrowser:
             button("Найти товар", ReportScreen("search_input"), 3)
             button("Диаграмма", ReportScreen("chart"), 3)
             button("Настроить категории", ReportScreen("catalog"), 4)
-            if in_menu:
-                button("Назад", ReportScreen("family"), 5)
+            button("Назад", ReportScreen("family"), 5)
             return IncomingResponse(text_content("\n".join(lines)), suggested_actions=tuple(actions))
 
         if screen.kind in ("catalog", "hidden_catalog"):
@@ -167,7 +166,8 @@ class ExpenseBrowser:
             for index, category in enumerate(catalog[start:start + self.size], start + 1):
                 label = f"{index}. {category.label}"
                 lines.append(label)
-                button(label, ReportScreen("category_settings", selected_category=category), index - start - 1)
+                button(label, ReportScreen("category_settings", selected_category=category), index - start - 1,
+                       pick_number=index)
             row = len(actions)
             if last > 1:
                 lines.extend(("", pages(last, row)))
@@ -190,6 +190,7 @@ class ExpenseBrowser:
             button("Назад", ReportScreen("back"), 2 if actions else 0)
         elif screen.kind == "period":
             lines = ["Период отчёта", f"Сейчас выбран {heading}."]
+            lines.append("Выбери текущий, предыдущий или другой месяц.")
             for row, (text, kind) in enumerate((("Текущий месяц", "current"), ("Предыдущий месяц", "previous"),
                                                 ("Другой месяц", "month_input"))):
                 button(text, ReportScreen(kind), row)
@@ -207,7 +208,8 @@ class ExpenseBrowser:
                 for row, item in enumerate(items[start:start + self.size]):
                     label = f"{item.saved_line.position}. {item.product or 'Без детализации'}"
                     lines.append(f"{label} — {money(item.amount)} · {category_label(item.category)}")
-                    button(label, ReportScreen("saved_categories", line=item.saved_line, title=label), row)
+                    button(label, ReportScreen("saved_categories", line=item.saved_line, title=label), row,
+                           pick_number=item.saved_line.position)
                 count = len(items)
             else:
                 categories = repo.categories(access)
@@ -215,7 +217,8 @@ class ExpenseBrowser:
                 for row, category in enumerate(categories[start:start + self.size]):
                     label = f"{start + row + 1}. {category.label}"
                     lines.append(label)
-                    button(label, ReportScreen("apply_saved_category", line=screen.line, selected_category=category), row)
+                    button(label, ReportScreen("apply_saved_category", line=screen.line, selected_category=category), row,
+                           pick_number=start + row + 1)
                 count = len(categories)
             last = max(1, (count + self.size - 1) // self.size)
             if screen.page >= last:

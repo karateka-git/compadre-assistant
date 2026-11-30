@@ -1128,22 +1128,19 @@ class VkFamilyShoppingTest(unittest.TestCase):
         cmid = self.last_cmid
         self._expense_menu_edit("Настроить категории", cmid, "Категории семьи")
         page = self._expense_menu_edit("Далее", cmid, "Страница 2 из")
-        old_next = self._visible_menu()["Далее"]
-        self._expense_menu_edit("Помощь", cmid, "/family_expenses")
-        self.assertEqual(list(self._visible_menu()), ["Назад"])
-        restored = self._expense_menu_edit("Назад", cmid, "Страница 2 из")
-        self.assertEqual(restored["message"], page["message"])
-        self.assertNotEqual(self._visible_menu()["Далее"], old_next)
-        self._notice(json.loads(old_next)["token"], "Это меню уже устарело")
+        menu = self._visible_menu()
+        help_reply = self._single_reply(lambda: self._menu_press("Помощь"), "/screen pick 5")
+        self.assertIn("5. ", page["message"])
+        self.assertIn("Создать категорию", help_reply["message"])
+        self.assertEqual(self._visible_menu(), menu)
         self._expense_menu_edit("Создать категорию", cmid, "Введи название новой категории")
         address = ReplyAddress("vk", "201")
         pending = self.processor._pending_inputs.get(address)
         now += timedelta(minutes=8)
-        self._single_reply(lambda: self._send("/help"), "Введи название новой категории", labels=["Назад"])
-        self._expense_menu_edit("Назад", self.last_cmid, "Введи название новой категории")
+        self._single_reply(lambda: self._send("/help"), "Введи название новой категории")
         self.assertEqual(self.processor._pending_inputs.get(address), pending)
         self._menu_press("Помощь")
-        self._single_reply(lambda: self._send("/help"), "/cancel", labels=["Назад"])
+        self._single_reply(lambda: self._send("/help"), "/cancel")
         self._single_reply(lambda: self._send("Без детализации"), "используется для разницы чека",
                            labels=["Отмена", "Помощь"])
         self.assertEqual(self.processor._pending_inputs.get(address), pending)
@@ -1163,7 +1160,7 @@ class VkFamilyShoppingTest(unittest.TestCase):
         self._menu_press("Расходы")
         self._menu_press("Добавить расход")
         self._menu_press("Помощь")
-        self.assertEqual(list(self._visible_menu()), ["Назад"])
+        self.assertEqual(list(self._visible_menu()), ["Ввести пошагово", "Отмена", "Помощь"])
         now += timedelta(minutes=11)
         attempts = []
 
@@ -1521,12 +1518,15 @@ class VkFamilyShoppingTest(unittest.TestCase):
                 self.assertEqual(self._visible_menu(), menu)
                 self.assertFalse(self.calls[before:])
                 if scenario == "late":
+                    hint = self._single_reply(lambda: self._send("/help"), "/cancel")
+                    self.assertNotIn("Сохранить", hint["message"])
                     self._send("Овсянка")
                     self.assertTrue(any("Овсянка" in str(call) for call in self.calls[before:]))
                     now += 599
                 self._send("/family_expenses")
                 self.assertEqual("Продолжить черновик" in self._visible_menu(), scenario == "late")
-        self._expense_menu_edit("Продолжить черновик", self.last_cmid, "Хлеб")
+        hint = self._single_reply(lambda: self._send("/help"), "Продолжить черновик")
+        self._send(_help_command(hint["message"], "Продолжить черновик"))
         self.assertIn("Сохранить", self._visible_menu())
         now += 1
         self._send("/family_expenses")

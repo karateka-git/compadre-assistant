@@ -400,29 +400,6 @@ class SectionActionsQueryPort(Protocol):
 
 
 @runtime_checkable
-class ScreenHelpPort(Protocol):
-    """Предоставляет справку и возврат к текущему экрану активной возможности."""
-
-    def screen_help(
-        self, app_user: AppUser, address: ReplyAddress, mode_revision: int,
-        pending: PendingInput | None, arguments: str,
-    ) -> IncomingResponse | None:
-        """Возвращает справку экрана либо None для обычной справки ядра.
-
-        Args:
-            app_user: Допущенный профиль.
-            address: Личный чат.
-            mode_revision: Активная редакция режима.
-            pending: Действующее ожидание ввода, если есть.
-            arguments: Аргументы /help для адресного возврата со справки.
-
-        Returns:
-            Ответ без изменений ожидаемого значения или его срока.
-        """
-        ...
-
-
-@runtime_checkable
 class ContextualCommandQueryPort(Protocol):
     """Отбирает объявленные команды активной возможности для справки и меню."""
 

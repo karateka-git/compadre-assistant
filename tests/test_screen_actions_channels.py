@@ -769,6 +769,49 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                     await self.press(recipient, token, 0, chat=chat)
                 self.assertIn("10. Продукт 10", self.last(recipient)[0])
 
+    async def test_expense_manual_draft_and_catalog_without_buttons(self):
+        """Проводит расход от ввода до сохранения и поиска одними командами доставленного экрана."""
+        self.open_channels({}, capabilities=(create_family_capability(self.path, lambda _: {}),))
+        for channel, flag in (("telegram", "TELEGRAM_INLINE_ACTIONS_ENABLED"), ("vk", "VK_INLINE_ACTIONS_ENABLED")):
+            with self.subTest(channel=channel), patch(f"compadre_assistant.presentation.{channel}.bot.{flag}", False):
+                async def action(label):
+                    await self.send(channel, "/help")
+                    help_text = self.last(channel)[0]
+                    matched = re.search(r"(/screen action \d+)(?:</code>)? — " + re.escape(label) + r"(?=\n|$)", help_text)
+                    self.assertIsNotNone(matched, help_text)
+                    await self.send(channel, matched[1])
+
+                for text in ("/family", "/family_create", "Дом", "/family_expenses"):
+                    await self.send(channel, text)
+                await action("Настроить категории")
+                self.assertRegex(self.last(channel)[0], r"1\. [^\n]+")
+                await self.send(channel, "/screen pick 1")
+                await action("Назад")
+                await action("Назад")
+                await action("Добавить расход")
+                await action("Ввести пошагово")
+                await self.send(channel, "Такси")
+                await self.send(channel, "не число")
+                self.assertIn("сумму", self.last(channel)[0])
+                await self.send(channel, "450,50")
+                self.assertRegex(self.last(channel)[0], r"1\. [^\n]+")
+                await self.send(channel, "/screen pick 1")
+                self.assertIn("Такси — 450,50 ₽", self.last(channel)[0])
+                await action("Исправить")
+                await action("Позиции")
+                self.assertIn("1. Такси — 450,50 ₽", self.last(channel)[0])
+                await self.send(channel, "/screen pick 1")
+                await action("Сумма")
+                await self.send(channel, "480")
+                await action("Сохранить")
+                self.assertIn("Расход сохранён", self.last(channel)[0])
+                await self.send(channel, "/family_expenses")
+                await action("Найти товар")
+                await self.send(channel, "Такси")
+                self.assertIn("480 ₽", self.last(channel)[0])
+                await self.send(channel, "/screen pick 1")
+                self.assertIn("Такси — 480 ₽", self.last(channel)[0])
+
     async def test_family_buttons_help_and_membership_decisions_in_both_channels(self):
         """Проходит семью без команд, сохраняя исходные кнопки при открытии справки."""
         self.open_channels({}, capabilities=(create_family_capability(self.path, lambda ids: {
