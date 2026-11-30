@@ -18,7 +18,7 @@ from compadre_assistant.core.presentation.incoming.menu import (
     main_actions,
 )
 from compadre_assistant.core.presentation.incoming.ports import (
-    CANCEL_SECTION_ACTION, CallbackOutcome, CancellableAction, ConfirmationAction, BackgroundReply,
+    CANCEL_SECTION_ACTION, BoundReplyAction, CallbackOutcome, CancellableAction, ConfirmationAction, BackgroundReply,
     CapabilityDescriptor, CapabilityMode, ChannelCompletionHandler,
     HandlerContext, IncomingResponse, ReplyDeliveryPort, IncomingCapabilityPort, NotificationEntryPort,
     PendingInputContinuationPort, PendingInputOutcome, PendingInputResult,
@@ -153,6 +153,7 @@ class IncomingMessageDispatcher:
         deferred_actions: DeferredActions | None = None,
         deferred_access: Callable[[IncomingEvent, int, str, str | None], bool] | None = None,
         deferred_menu_refresh: Callable[[ReplyAddress], None] | None = None,
+        response_actions: ResponseActionStore | None = None,
     ) -> None:
         """Внедряет общий реестр и repositories независимого профиля."""
         self._pending_inputs = pending_inputs or PendingInputStore()
@@ -160,6 +161,7 @@ class IncomingMessageDispatcher:
         self._deferred_access = deferred_access
         self._deferred_menu_refresh = deferred_menu_refresh
         self._registry = registry
+        self._response_actions = response_actions
         self._user_identity_service = user_identity_service
         self._chat_mode_repository = chat_mode_repository
         self._capability_preference_repository = capability_preference_repository
@@ -346,7 +348,7 @@ class IncomingMessageDispatcher:
                     delivery = replace(delivery, unavailable_actions=recovery)
             bound = store.register(event, context, tuple(actions), view=prepared)
             receipt = response.after_delivery
-            if generation is not None:
+            if generation is not None and not response.preserve_manual_screen:
                 receipt = store.screen_receipt(
                     event, context, generation, bound if response.manual_screen else (), prepared, receipt,
                 )
@@ -403,7 +405,7 @@ class IncomingMessageDispatcher:
 
     def select_action(self, event: IncomingEvent, token: str, store: ResponseActionStore,
                       completion_handler: ChannelCompletionHandler | None = None,
-                      menu_update_handler: CommandMenuUpdateHandler | None = None) -> IncomingResponse:
+                      menu_update_handler: CommandMenuUpdateHandler | None = None, *, manual: bool = False) -> IncomingResponse:
         """Принимает одноразовый выбор и повторяет проверки перед обычным входом.
 
         Args:
@@ -412,12 +414,14 @@ class IncomingMessageDispatcher:
             store: Общий процессный реестр; после перезапуска старые ID не действуют.
             completion_handler: Обычная доставка последующего ответа.
             menu_update_handler: Обычная доставка изменений меню.
+            manual: Токен выбран из справки доставленного экрана.
 
         Returns:
             Обычный ответ, результат для подсказки владельцу или безопасный отказ.
         """
         def rejected() -> IncomingResponse:
-            return self._rejected_action(event, store.managed_action_owner(event, token))
+            reply = self._rejected_action(event, store.managed_action_owner(event, token))
+            return replace(reply, preserve_manual_screen=True) if manual else reply
 
         managed_source = store.protects_keyboard(event, token)
         with self._pending_inputs.lock(event.reply_address):
@@ -427,7 +431,8 @@ class IncomingMessageDispatcher:
             except Exception:
                 pass  # Непроверенный автор не узнаёт историю нажатого токена.
             busy = self._busy_response(event, allow_cancel=False)
-            entry = store.claim(event, token, context=context, allowed_commands=_BUSY_COMMANDS if busy else None)
+            entry = store.claim(event, token, context=context, allowed_commands=_BUSY_COMMANDS if busy else None,
+                                manual=manual)
             if isinstance(entry, CallbackOutcome):
                 return IncomingResponse.for_callback(entry)
             if entry is not None and entry.command == "/cancel" and entry.confirmation is None:
@@ -498,6 +503,8 @@ class IncomingMessageDispatcher:
     def _suggestion_allowed(self, text: str, context: ActionContext) -> bool:
         """Не выдаёт неизвестную или недоступную предметную команду другому режиму."""
         command, *arguments = text.split()
+        if command == ChatCommand.SCREEN:
+            return False  # Кнопка всегда указывает на конечную цель, исключая рекурсивный выбор.
         if command == "/cancel":
             return context.pending_request_id is not None or context.deferred_request_id is not None
         if context.app_user_id is None:
@@ -575,6 +582,56 @@ class IncomingMessageDispatcher:
         lines.append("Выбор действует во всех привязанных каналах.")
         return "\n".join(lines)
 
+    def _manual_screen_response(
+        self, event: IncomingEvent, parsed: ParsedChatCommand,
+        completion: ChannelCompletionHandler | None, menu_handler: CommandMenuUpdateHandler | None,
+    ) -> IncomingResponse | None:
+        """Разрешает ручной выбор и помощь по одному подтверждённому набору."""
+        store = self._response_actions
+        actions = ()
+        if store is not None:
+            try:
+                actions = store.screen_actions(event, self.action_context(event))
+            except Exception:
+                LOGGER.warning("Could not verify manual screen context", exc_info=True)
+
+        def hint(content: MessageContent) -> IncomingResponse:
+            return IncomingResponse(content, preserve_source_actions=True, preserve_manual_screen=True,
+                                    command_menu_delivery=SectionMenuDelivery.PRESERVE)
+
+        if not actions:
+            if parsed.command == ChatCommand.HELP:
+                return None
+            return hint(text_content("Экран для выбора недоступен. Введи /help и открой нужный раздел."))
+        commands: dict[str, BoundReplyAction] = {}
+        action_number = 0
+        for action in actions:
+            if action.pick_number is not None:
+                name = f"/screen pick {action.pick_number}"
+            elif action.public_command:
+                name = action.public_command
+            else:
+                action_number += 1
+                name = f"/screen action {action_number}"
+            if name in commands:
+                return hint(text_content("На экране неоднозначные варианты. Открой раздел заново."))
+            commands[name] = action
+        if parsed.command == ChatCommand.HELP:
+            lines = [text_content("Доступные команды этого экрана")]
+            for name, action in commands.items():
+                lines.append(compose_content("\n", code_span(name), " — ", action.label))
+            return hint(compose_content(*lines))
+        name = " ".join(("/screen", *parsed.arguments.split()))
+        selected = commands.get(name)
+        if selected is None:
+            return hint(text_content("Такого выбора на этой странице нет. Введи /help для доступных команд."))
+        if selected.url is not None:
+            return hint(text_content(f"{selected.label}\n{selected.url}"))
+        response = self.select_action(event, selected.token, store, completion, menu_handler, manual=True)
+        if response.callback_outcome is not None:
+            return hint(text_content("Выбор устарел. Введи /help и открой нужный раздел."))
+        return response
+
     def execute(
         self,
         event: IncomingEvent,
@@ -592,6 +649,12 @@ class IncomingMessageDispatcher:
             Готовое содержимое ответа и необязательные адресные действия.
         """
         from compadre_assistant.core.presentation.responses import format_incoming_message_result
+
+        parsed = ParsedChatCommand.parse(event.text)
+        if parsed is not None and parsed.command in (ChatCommand.HELP, ChatCommand.SCREEN):
+            screen = self._manual_screen_response(event, parsed, completion_handler, menu_update_handler)
+            if screen is not None:
+                return screen
 
         # Пока операция активна, не вызываем даже чтение меню с обновлением identity.
         if self._deferred_actions is not None:

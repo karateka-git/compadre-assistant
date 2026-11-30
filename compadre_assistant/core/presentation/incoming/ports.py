@@ -110,6 +110,7 @@ class ReplyAction:
     menu_revision: str | None = None  # Привязка нижней кнопки к показанной редакции данных.
     callback_in_menu: bool = False
     pick_number: int | None = None  # Номер выбираемой строки, напечатанный владельцем в тексте.
+    expose_command: bool = False  # Команда этой кнопки пригодна для дословного ручного ввода.
 
     def __post_init__(self) -> None:
         """Проверяет единственность цели и явный контекст нового перехода.
@@ -187,6 +188,7 @@ class BoundReplyAction:
     destination: ScreenDestination | None = None
     url: str | None = None
     pick_number: int | None = None  # Сохраняет соответствие номеру строки при привязке.
+    public_command: str | None = None  # Проверенная пользовательская команда для справки.
 
 
 @dataclass(frozen=True, slots=True)
@@ -313,6 +315,7 @@ class IncomingResponse:
     png_image: bytes | None = field(default=None, repr=False)
     callback_outcome: CallbackOutcome | None = None
     manual_screen: bool = False  # Владелец перечислил полный набор действий этого экрана.
+    preserve_manual_screen: bool = False  # Подсказка или ссылка оставляет исходный экран действующим.
 
     @classmethod
     def for_callback(cls, outcome: CallbackOutcome) -> IncomingResponse:

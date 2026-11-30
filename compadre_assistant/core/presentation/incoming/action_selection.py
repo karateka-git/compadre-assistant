@@ -102,6 +102,7 @@ class _DeliveredScreen:
     actions_expire_at: float = 0
     context: ActionContext | None = None
     actions: tuple[BoundReplyAction, ...] = ()
+    view: PreparedResponseView | None = None
 
 
 @dataclass(slots=True)
@@ -235,6 +236,7 @@ class ResponseActionStore:
                     slot.generation = generation
                     slot.context = context
                     slot.actions = actions
+                    slot.view = view
             if previous is not None:
                 previous(delivered)
 
@@ -246,6 +248,15 @@ class ResponseActionStore:
             self._prune()
             slot = self._screens.get((event.reply_address, event.external_user_id or ""))
             if slot is None or slot.context != context or slot.actions_expire_at <= self._clock():
+                return ()
+            if slot.view is not None:
+                view = self._views.get(slot.view.scope)
+                if (view is None or view.retired or view.sending
+                        or view.delivered_generation != slot.view.generation):
+                    return ()
+            # Успешный выбор уже мог погасить действие, пока следующий экран ещё в пути.
+            if any(action.token and (not (entry := self._entries.get(action.token)) or entry.selected)
+                   for action in slot.actions):
                 return ()
             return slot.actions
 
@@ -484,12 +495,14 @@ class ResponseActionStore:
                     description.label, token, response_id, description.row,
                     description.scope, description.purpose, description.destination, description.url,
                     description.pick_number,
+                    description.command if description.expose_command or description.command in ("/help", "/cancel")
+                    else None,
                 ))
             return tuple(result)
 
     def claim(
         self, event: IncomingEvent, token: str, *, context: ActionContext | None = None,
-        allowed_commands: frozenset[str] | None = None,
+        allowed_commands: frozenset[str] | None = None, manual: bool = False,
     ) -> RegisteredAction | CallbackOutcome | None:
         """Атомарно принимает один выбор, обезвреживая соседние кнопки.
 
@@ -502,6 +515,7 @@ class ResponseActionStore:
             token: Непрозрачный токен действия.
             context: Проверенный текущий контекст автора кнопки.
             allowed_commands: Команды, которые чат может принять в текущем состоянии.
+            manual: Проверить принадлежность токена текущему доставленному экрану.
 
         Returns:
             Действие после допуска, подсказка владельцу известного экрана либо None.
@@ -513,11 +527,15 @@ class ResponseActionStore:
             entry = self._entries.get(token)
             if entry is None or entry.origin != event.reply_address or entry.external_user_id != event.external_user_id:
                 return None
+            if manual and (context is None or not any(
+                    item.token == token for item in self.screen_actions(event, context))):
+                return None
             if entry.selected or entry.view is not None:
                 in_menu = entry.view is not None and entry.view.delivery.screen_actions_in_menu
                 matches_source = (event.callback_message_id == entry.delivered_message_id
                                   or event.callback_message_id is None and in_menu)
-                if entry.delivered_message_id is None or not matches_source or not entry.context.same_access(context):
+                if (entry.delivered_message_id is None or not (manual or matches_source)
+                        or not entry.context.same_access(context)):
                     return None
                 if entry.selected:
                     return CallbackOutcome.ALREADY_SELECTED
@@ -526,12 +544,12 @@ class ResponseActionStore:
                 if (context != entry.context or slot is None or slot.retired
                         or slot.delivered_generation != entry.view.generation):
                     return CallbackOutcome.STALE_MENU
-                if slot.sending or event.callback_message_id != slot.delivered_message_id:
+                if slot.sending or (not manual and event.callback_message_id != slot.delivered_message_id):
                     return None
             if allowed_commands is not None and entry.command not in allowed_commands:
                 return None
             # Справка читает текущий контекст. Она оставляет кнопки шага действующими.
-            if entry.command == "/help" and entry.confirmation is None:
+            if entry.command.split(maxsplit=1)[0] == "/help" and entry.confirmation is None:
                 return entry
             selected_source = event.callback_message_id if context == entry.context else None
             for key, other in tuple(self._entries.items()):

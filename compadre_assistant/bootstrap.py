@@ -767,6 +767,7 @@ class ChannelMessageProcessor:
                 deferred_actions=self._deferred_actions,
                 deferred_access=self._deferred_access,
                 deferred_menu_refresh=refresh_deferred_menu if menu_update_handler is not None else None,
+                response_actions=action_store,
                 user_identity_service=create_user_identity_service(connection),
                 chat_mode_repository=SQLiteChatModeRepository(connection),
                 capability_preference_repository=SQLiteUserCapabilityPreferenceRepository(connection),
