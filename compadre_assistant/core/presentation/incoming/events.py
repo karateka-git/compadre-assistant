@@ -77,6 +77,8 @@ class IncomingEvent:
             Ядро проверяет подпись по актуальному меню перед исполнением.
         action_layout: Ограничения адаптера для формирования страницы владельцем.
         menu_revision: Редакция, с которой канал показал кнопку нижнего меню.
+        action_target: Данные цели из серверной записи доставленного действия. Адаптеры
+            создают входящие события без этого поля. Владелец проверяет актуальность цели.
 
     Raises:
         ValueError: Если обязательное поле пусто.
@@ -94,6 +96,7 @@ class IncomingEvent:
     menu_choice: bool = False
     action_layout: ActionLayoutLimits = ActionLayoutLimits()
     menu_revision: str | None = None
+    action_target: object | None = None  # Серверная цель доставленного действия владельца.
 
     @property
     def reply_address(self) -> ReplyAddress:

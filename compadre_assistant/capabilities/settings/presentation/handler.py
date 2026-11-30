@@ -141,7 +141,7 @@ class SettingsCapability(IncomingCapabilityPort, PendingConfirmationQueryPort, S
                 actions.append(ReplyAction(f"Привязать {_MESSENGER_NAMES[channel]}", f"/connect {channel}",
                                            scope=ActionScope.SECTION))
             elif url:
-                actions.append(ReplyAction("Открыть бота", url=url, scope=ActionScope.SECTION))
+                actions.append(ReplyAction("Открыть бота", f"/connect open {channel}", url=url, scope=ActionScope.SECTION))
         if current in self._dialogs:
             actions.append(ReplyAction(f"Привязать {_MESSENGER_NAMES[current]} к другому профилю",
                                        "/link", scope=ActionScope.SECTION))
@@ -178,7 +178,7 @@ class SettingsCapability(IncomingCapabilityPort, PendingConfirmationQueryPort, S
         return replace(response, content=compose_content(
             response.content, f"\nДиалог {_MESSENGER_NAMES[target]}: {url}" if url
             else f"\nАдрес бота не указан. Открой знакомый диалог в {_MESSENGER_NAMES[target]}.",
-        ), suggested_actions=(ReplyAction("Открыть бота", url=url), *actions) if url else actions)
+        ), suggested_actions=(ReplyAction("Открыть бота", f"/connect open {target}", url=url), *actions) if url else actions)
 
     def _screen(self, context: HandlerContext, event: IncomingEvent, response: IncomingResponse) -> CapabilityResult:
         pending = context.pending_inputs.get(event.reply_address) if context.pending_inputs is not None else None

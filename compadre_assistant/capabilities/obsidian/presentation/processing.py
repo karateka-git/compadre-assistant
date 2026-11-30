@@ -127,12 +127,12 @@ _APPROVAL_REPLIES = frozenset({"да", "yes", "y"})
 _REJECTION_REPLIES = frozenset({"нет", "no", "n"})
 
 
-_STATUS_ACTION = ReplyAction("Проверить состояние", ObsidianCommand.GITHUB_STATUS.value, scope=ActionScope.SECTION, expose_command=True)
-_SYNC_ACTION = ReplyAction("Синхронизировать", ObsidianCommand.GITHUB_SYNC.value, scope=ActionScope.SECTION, expose_command=True)
-_DISCONNECT_ACTION = ReplyAction("Отключить хранилище", ObsidianCommand.GITHUB_DISCONNECT.value, scope=ActionScope.SECTION, expose_command=True)
-_REANALYZE_ACTION = ReplyAction("Повторить анализ", ObsidianCommand.REANALYZE.value, scope=ActionScope.SECTION, expose_command=True)
-_CONFIRM_ACTION = ReplyAction("Подтверждения", "/confirm", scope=ActionScope.SECTION, expose_command=True)
-_EXIT_ACTION = ReplyAction("Выйти из режима", "/exit", scope=ActionScope.SECTION, expose_command=True,
+_STATUS_ACTION = ReplyAction("Проверить состояние", ObsidianCommand.GITHUB_STATUS.value, scope=ActionScope.SECTION)
+_SYNC_ACTION = ReplyAction("Синхронизировать", ObsidianCommand.GITHUB_SYNC.value, scope=ActionScope.SECTION)
+_DISCONNECT_ACTION = ReplyAction("Отключить хранилище", ObsidianCommand.GITHUB_DISCONNECT.value, scope=ActionScope.SECTION)
+_REANALYZE_ACTION = ReplyAction("Повторить анализ", ObsidianCommand.REANALYZE.value, scope=ActionScope.SECTION)
+_CONFIRM_ACTION = ReplyAction("Подтверждения", "/confirm", scope=ActionScope.SECTION)
+_EXIT_ACTION = ReplyAction("Выйти из режима", "/exit", scope=ActionScope.SECTION,
                            purpose=ActionPurpose.NAVIGATION, destination=ScreenDestination("main"))
 
 _WAITING_ACTIONS = (CANCEL_SECTION_ACTION, HELP_SECTION_ACTION)
@@ -537,7 +537,7 @@ class ObsidianMessageHandler(
         parsed = ParsedObsidianCommand.parse(text)
         command = parsed.command if parsed is not None else None
         origin = PendingOrigin(event.channel, event.chat_id)
-        decision = self._decision(text, app_user, origin)
+        decision = self._decision(text, app_user, origin, event.action_target)
         if decision is not None:
             return decision
         if text.startswith("/") and parsed is None:
@@ -545,6 +545,8 @@ class ObsidianMessageHandler(
                 "Не знаю такого действия Obsidian. Открой «Помощь», чтобы посмотреть доступные действия.", app_user
             )
         if command is ObsidianCommand.GITHUB_STATUS:
+            if parsed.arguments in ("authorize", "installation"):
+                return _operation_message("Ссылка больше недоступна. Открой подключение GitHub заново.", app_user)
             if self._vault_sync_manager is None:
                 return ObsidianMessageResult(
                     type=ObsidianResultType.GITHUB_CONNECT_UNAVAILABLE,
@@ -647,7 +649,7 @@ class ObsidianMessageHandler(
         return _PendingDecisions(proposals, operation, complete)
 
     def _decision(
-        self, text: str, app_user: AppUser, origin: PendingOrigin
+        self, text: str, app_user: AppUser, origin: PendingOrigin, target: object | None
     ) -> ObsidianMessageResult | None:
         """Разрешает локальный ответ либо проверяет адресную текстовую команду."""
         normalized = text.lower()
@@ -678,20 +680,12 @@ class ObsidianMessageHandler(
             operation_id, version = item.confirmation_id, item.version
             approve = normalized in _APPROVAL_REPLIES
         else:
-            if (
-                len(parts) != 6
-                or parts[1] != "obsidian"
-                or parts[2] not in {"proposal", "replace", "disconnect"}
-                or any(not value.isascii() or not value.isdecimal() or len(value) > 19
-                       or not 0 < int(value) <= 2**63 - 1 for value in parts[3:5])
-                or parts[5].lower() not in {"yes", "no"}
-            ):
-                return _operation_message(
-                    "Не удалось распознать решение. Открой «Подтверждения» и выбери нужное действие.",
-                    app_user,
-                )
-            operation, operation_id, version = parts[2], int(parts[3]), int(parts[4])
-            approve = parts[5].lower() == "yes"
+            if (not isinstance(target, PendingConfirmation) or target.owner_id != "obsidian"
+                    or target.origin != ReplyAddress(origin.channel, origin.chat_id)
+                    or target.operation not in {"proposal", "replace", "disconnect"} or parts[1:2] not in (["yes"], ["no"])):
+                return _operation_message("Подтверждение недоступно. Открой актуальный список подтверждений.", app_user)
+            operation, operation_id, version = target.operation, target.confirmation_id, target.version
+            approve = parts[1] == "yes"
         if operation == "proposal":
             if self._obsidian_confirmation_service is None:
                 return _operation_message("Служба подтверждений Obsidian недоступна. Действие не обработано; открой «Подтверждения» после восстановления службы.", app_user)
@@ -1687,15 +1681,17 @@ def _github_link_actions(result: ObsidianMessageResult) -> tuple[ReplyAction, ..
     connection = result.github_connection
     if (result.type in (ObsidianResultType.GITHUB_CONNECT_STARTED, ObsidianResultType.GITHUB_CONNECT_ALREADY_PENDING)
             and connection is not None and connection.authorization is not None):
+        command = "/vault_status authorize"
         label, url = "Авторизовать GitHub", connection.authorization.verification_uri
         revision = "device:" + connection.authorization.user_code
     elif result.installation_url:
+        command = "/vault_status installation"
         label, url = "Открыть настройки GitHub App", result.installation_url
         revision = "installation"
     else:
         return ()
     try:
-        return (ReplyAction(label, url=url, url_revision=revision),)
+        return (ReplyAction(label, command, url=url, url_revision=revision),)
     except ValueError:
         return ()
 
@@ -1734,12 +1730,12 @@ def _vault_operation_actions(pending: VaultActionConfirmation) -> tuple[Confirma
 def _operation_actions(
     operation: str, operation_id: int, version: int, approve_label: str, reject_label: str,
 ) -> tuple[ConfirmationAction, ...]:
-    """Создаёт команды с неизменными ID операции и показанной пользователю версией."""
+    """Связывает команды решения с ID операции и версией ожидающего изменения."""
     return tuple(
         ConfirmationAction(
             f"obsidian:{operation}:{operation_id}:{version}:{decision}",
             label,
-            f"/confirm obsidian {operation} {operation_id} {version} {decision}",
+            f"/confirm {decision}",
         )
         for decision, label in (("yes", approve_label), ("no", reject_label))
     )

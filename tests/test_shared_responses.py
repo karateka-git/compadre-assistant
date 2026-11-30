@@ -82,7 +82,7 @@ class TelegramResponsesTest(unittest.TestCase):
         from compadre_assistant.presentation.vk.rendering import render_vk_content
         from tests.test_process_incoming_message import FakeAnalysisUseCase, _proposal
         from compadre_assistant.capabilities.obsidian.domain.articles.analyzing import AnalyzeArticleCommand
-        literal = "/confirm obsidian proposal 1 1 yes\n/reanalyze 42\n/help"
+        literal = "/confirm yes\n/reanalyze 42\n/help"
         proposal = replace(_proposal(), action=ObsidianProposalAction.UPDATE, target_path="Notes/example.md",
                            target_blob_sha="blob", proposed_markdown=literal, reasoning="Пример /exit")
         restored = format_obsidian_message_result(ObsidianMessageResult(

@@ -97,7 +97,7 @@ class ReplyAction:
     """Описывает один доступный шаг экрана или раздела для обоих каналов.
 
     command выполняется через обычный вход с повторной проверкой доступа.
-    url открывает внешнюю страницу и не исполняет команду. Владелец возвращает
+    При наличии url кнопка открывает внешнюю страницу, а команда выдаёт тот же адрес. Владелец возвращает
     только доступные действия; адаптер выбирает место показа по scope.
     Адресные подтверждения остаются ConfirmationAction с проверкой ожидания.
     purpose и destination описывают смысл, но не заменяют предметную проверку.
@@ -114,9 +114,9 @@ class ReplyAction:
     url: str | None = None
     menu_revision: str | None = None  # Привязка нижней кнопки к показанной редакции данных.
     callback_in_menu: bool = False
-    pick_number: int | None = None  # Номер выбираемой строки, напечатанный владельцем в тексте.
-    expose_command: bool = False  # Команда этой кнопки пригодна для дословного ручного ввода.
     url_revision: str | None = None  # Версия ограниченной по времени ссылки у владельца.
+
+    action_target: object | None = None  # Проверяемая владельцем цель, остаётся на сервере.
 
     def __post_init__(self) -> None:
         """Проверяет единственность цели и явный контекст нового перехода.
@@ -125,14 +125,14 @@ class ReplyAction:
             ValueError: Цель отсутствует, ссылка неоднозначна или не является HTTP(S), либо
                 контекст перехода противоречит назначению действия.
         """
-        if self.url is None and not self.command.strip():
-            raise ValueError("action must have a command or URL target")
+        if not self.command.strip():
+            raise ValueError("action must have a command")
         if self.url_revision is not None and (self.url is None or not self.url_revision.strip()):
             raise ValueError("link revision requires an HTTP(S) URL and a non-empty revision")
         if self.url is not None:
             parsed = urlsplit(self.url)
-            if self.command or parsed.scheme not in {"http", "https"} or not parsed.hostname:
-                raise ValueError("link action must have an HTTP(S) URL and no command")
+            if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+                raise ValueError("link action must have an HTTP(S) URL")
         if self.purpose == ActionPurpose.NAVIGATION and self.destination is None:
             raise ValueError("navigation action must name its screen destination")
         if self.destination is not None and self.purpose != ActionPurpose.NAVIGATION:
@@ -141,8 +141,6 @@ class ReplyAction:
             raise ValueError("an addressed selection must belong to its screen")
         if self.callback_in_menu and (self.scope != ActionScope.SECTION or self.url is not None):
             raise ValueError("a menu callback must be a command action of its section")
-        if self.pick_number is not None and (type(self.pick_number) is not int or self.pick_number < 1):
-            raise ValueError("screen item number must be a positive integer")
 
 
 # Закрывает ожидание, когда доступна только отмена ввода.
@@ -200,10 +198,10 @@ class BoundReplyAction:
     purpose: ActionPurpose = ActionPurpose.ACTION
     destination: ScreenDestination | None = None
     url: str | None = None
-    pick_number: int | None = None  # Сохраняет соответствие номеру строки при привязке.
-    public_command: str | None = None  # Проверенная пользовательская команда для справки.
+    command: str = ""  # Команда того же действия для обычного сообщения.
     url_revision: str | None = None
     confirmation_description: str = ""
+    needs_target: bool = False  # Ручная команда требует привязки доставленного действия.
 
 
 @dataclass(frozen=True, slots=True)
@@ -393,7 +391,7 @@ class NotificationEntryPort(Protocol):
     """Разрешает адресную кнопку фонового уведомления в команду раздела."""
 
     def notification_destination(self, app_user_id: int, address: ReplyAddress, reference: str) -> str | None:
-        """Возвращает команду своего режима после проверки получателя и ссылки."""
+        """Возвращает команду входа со своими аргументами после проверки адресата и ссылки."""
         ...
 
 

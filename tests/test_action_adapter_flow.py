@@ -147,7 +147,7 @@ class ActionAdapterFlowTest(unittest.TestCase):
         event = IncomingEvent("vk", "2002", "3", "список", "2002")
         actions = tuple(ConfirmationAction(
             f"core:identity:{number}:1:yes", f"Выбрать {number}",
-            f"/confirm core identity {number} 1 yes",
+            "/confirm yes",
         ) for number in (1, 2))
         pending = tuple(PendingConfirmation("core", "identity", number, 1,
                                             event.reply_address, (action,))

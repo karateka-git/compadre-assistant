@@ -34,7 +34,7 @@ class VkActionProjectionTest(unittest.TestCase):
     def test_section_and_screen_have_separate_projections_with_url(self):
         """Оба типа ссылок открывают URL без исполняемого payload."""
         section = (ReplyAction("Команда", "/choose first", scope=ActionScope.SECTION),
-                   ReplyAction("Сайт раздела", url="https://example.com", scope=ActionScope.SECTION))
+                   ReplyAction("Сайт раздела", "/choose site", url="https://example.com", scope=ActionScope.SECTION))
         menu = CommandMenu((CommandSuggestion("/help", "Справка"),), section_actions=section)
         bottom = json.loads(_serialize_vk_command_menu(CommandMenuUpdate(ReplyAddress("vk", "1001"), menu)))
         buttons = [button for row in bottom["buttons"] for button in row]
@@ -63,7 +63,7 @@ class VkActionProjectionTest(unittest.TestCase):
     def test_bottom_labels_are_unique_including_links(self):
         """Совпадение подписи ссылки и команды не создаёт неоднозначное меню."""
         actions = (ReplyAction("Открыть", "/choose first", scope=ActionScope.SECTION),
-                   ReplyAction("Открыть", url="https://example.com", scope=ActionScope.SECTION))
+                   ReplyAction("Открыть", "/choose site", url="https://example.com", scope=ActionScope.SECTION))
         with self.assertRaisesRegex(ValueError, "unique"):
             _serialize_vk_command_menu(CommandMenuUpdate(ReplyAddress("vk", "1001"),
                                                         CommandMenu(section_actions=actions)))
@@ -188,7 +188,7 @@ class VkScreenDeliveryTest(unittest.TestCase):
             content = "Длинная страница. " * 15 + content
         return IncomingResponse(text_content(content), suggested_actions=(
             ReplyAction("1. Объект", "/choose first", purpose=ActionPurpose.SELECTION),
-            ReplyAction("Сайт", url="https://example.com"),
+            ReplyAction("Сайт", "/choose site", url="https://example.com"),
         ), view=ResponseView("choice", cleanup_previous=True, allow_multiple_messages=True),
             command_menu_delivery=SectionMenuDelivery.RECONCILE)
 
@@ -211,7 +211,7 @@ class VkScreenDeliveryTest(unittest.TestCase):
         self.send("Выбрать", payload='{"menu":true}')
         self.assertEqual(self.owner.calls[-1][1].text, "/choose first")
         self.owner.available = (*self.owner.available, ReplyAction(
-            "Выбрать", url="https://example.com", scope=ActionScope.SECTION,
+            "Выбрать", "/choose link", url="https://example.com", scope=ActionScope.SECTION,
         ))
         calls = len(self.owner.calls)
         with self.assertLogs(self.logger, level="WARNING"):

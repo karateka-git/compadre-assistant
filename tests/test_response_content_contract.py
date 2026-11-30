@@ -24,7 +24,7 @@ class ResponseContentContractTest(unittest.TestCase):
 
     def test_nested_content_preserves_styles_and_block_boundaries(self) -> None:
         """Объединение оставляет списки, команды и данные в исходном порядке."""
-        command = '/confirm obsidian proposal 42 7 yes'
+        command = '/confirm yes'
         body = MessageContent((
             Paragraph((TextSpan('<b>Данные</b> & `текст`'),)),
             BulletList((ListItem((code_span(command),)),)),
@@ -42,7 +42,7 @@ class ResponseContentContractTest(unittest.TestCase):
     def test_channel_renderers_preserve_content_and_addressed_actions(self) -> None:
         """Оба канала выводят адресные команды, явно включённые в содержание."""
         actions = tuple(
-            ConfirmationAction(choice, label, f'/confirm obsidian replace 17 3 {choice}')
+            ConfirmationAction(choice, label, f'/confirm {choice}')
             for choice, label in (('yes', 'Подтвердить'), ('no', 'Отменить'))
         )
         content = MessageContent((

@@ -177,7 +177,7 @@ class VkBotTest(unittest.TestCase):
 
     def test_vk_inline_keyboard_serializes_bound_actions_and_opaque_token(self) -> None:
         """Inline-клавиатура содержит только callback с token из контракта."""
-        response = IncomingResponse(text_content("Текст /confirm core identity 1 2 yes"), bound_actions=(
+        response = IncomingResponse(text_content("Текст /confirm yes"), bound_actions=(
             BoundReplyAction("Подтвердить", "opaque-1", "response-1"),
             BoundReplyAction("Отклонить", "opaque-2", "response-1"),
         ))
@@ -796,7 +796,7 @@ class VkBotTest(unittest.TestCase):
         """Кнопка подтверждения сохраняет токен, а текст отображается как задан."""
         client = FakeVkClient()
         update = CommandMenuUpdate(ReplyAddress("vk", "22"), CommandMenu())
-        command = "/confirm obsidian disconnect 7 2 yes"
+        command = "/confirm yes"
         _safe_send_vk_message(
             client, peer_id=22, logger=logging.getLogger("test.vk.menu.confirmation"),
             deliver_menu=lambda send: send(update)[0],

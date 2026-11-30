@@ -78,7 +78,7 @@ class TelegramActionProjectionTest(unittest.TestCase):
     def test_raw_url_and_empty_actions_never_create_a_keyboard(self):
         """URL из описания владельца требует успешной привязки ядром."""
         response = IncomingResponse(text_content("Текст"), suggested_actions=(
-            ReplyAction("Сайт", url="https://example.com"),
+            ReplyAction("Сайт", "/choose site", url="https://example.com"),
         ))
         self.assertIsNone(_serialize_telegram_inline_keyboard(response, aiogram))
         self.assertIsNone(_serialize_telegram_inline_keyboard(IncomingResponse(text_content("Текст")), aiogram))
@@ -150,7 +150,7 @@ class TelegramScreenDeliveryTest(unittest.IsolatedAsyncioTestCase):
         """Многочастный текст получает одну общую клавиатуру в конце."""
         response = self.issue(IncomingResponse(text_content("Длинный текст. " * 12 + "Команда: /choose first."), suggested_actions=(
             ReplyAction("Выбрать", "/choose first", scope=ActionScope.SECTION),
-            ReplyAction("Сайт", url="https://example.com"),
+            ReplyAction("Сайт", "/choose site", url="https://example.com"),
         )))
         self.assertTrue(await safe_send_telegram_reply(self.message(), response, logger=self.logger, limit=50))
         sent = self.bot.send_message.await_args_list
@@ -178,7 +178,7 @@ class TelegramScreenDeliveryTest(unittest.IsolatedAsyncioTestCase):
     async def test_managed_edit_keeps_url_and_removes_it_with_empty_action_set(self):
         """URL участвует в том же edit, что текст и callback-кнопки."""
         description = IncomingResponse(text_content("Открой /choose first."), suggested_actions=(
-            ReplyAction("Сайт", url="https://example.com"),
+            ReplyAction("Сайт", "/choose site", url="https://example.com"),
         ), view=ResponseView("screen"))
         self.assertTrue(await safe_send_telegram_reply(self.message(), self.issue(description), logger=self.logger))
         updated = replace(description, view=ResponseView("screen", update=True, unavailable=text_content("Повтори /choose.")))
@@ -194,7 +194,7 @@ class TelegramScreenDeliveryTest(unittest.IsolatedAsyncioTestCase):
         """Новая многочастная страница активируется после последней части."""
         response = IncomingResponse(text_content("Выбор /choose first."), suggested_actions=(
             ReplyAction("1. Объект", "/choose first", purpose=ActionPurpose.SELECTION),
-            ReplyAction("Сайт", url="https://example.com"),
+            ReplyAction("Сайт", "/choose site", url="https://example.com"),
         ), view=ResponseView("selection", cleanup_previous=True, allow_multiple_messages=True))
         self.assertTrue(await safe_send_telegram_reply(self.message(), self.issue(response), logger=self.logger))
         replacement = self.issue(replace(response, content=text_content("Новая страница. " * 12 + "/choose first."),
@@ -237,7 +237,7 @@ class TelegramScreenDeliveryTest(unittest.IsolatedAsyncioTestCase):
     async def test_stale_url_view_does_not_reach_bot_api(self):
         """Устаревший резерв доставки не публикует URL старого поколения."""
         description = IncomingResponse(text_content("Открой /choose."), suggested_actions=(
-            ReplyAction("Сайт", url="https://example.com"),
+            ReplyAction("Сайт", "/choose site", url="https://example.com"),
         ), view=ResponseView("url"))
         old = self.issue(description)
         current = self.issue(description)

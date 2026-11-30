@@ -101,6 +101,7 @@ class OperationScopesTest(unittest.TestCase):
     """Проверяет исходный чат, адресные решения, dedup и общие ресурсы."""
 
     def setUp(self) -> None:
+        self.confirmation_targets = {}
         self.directory = TemporaryDirectory(prefix="operation-scopes-")
         self.addCleanup(self.directory.cleanup)
         self.path = Path(self.directory.name) / "app.db"
@@ -175,11 +176,19 @@ class OperationScopesTest(unittest.TestCase):
         """Имитирует отдельное соединение worker для каждого события канала."""
         user = "101" if origin.channel == "telegram" else "202"
         with connect_database(self.path) as connection:
-            return self.dispatcher(connection).execute(
-                IncomingEvent(
-                    origin.channel, origin.chat_id, str(datetime.now(UTC).timestamp()), text, user
-                )
-            )
+            dispatcher = self.dispatcher(connection)
+            if isinstance(text, str):
+                command, target = text, None
+            else:
+                command, target = text.command, self.confirmation_targets[text.action_id]
+            event = IncomingEvent(origin.channel, origin.chat_id, str(datetime.now(UTC).timestamp()),
+                                  command, user, action_target=target)
+            response = dispatcher.execute(event)
+            if response.actions:
+                for pending in dispatcher.list_pending_confirmations(event).confirmations:
+                    for action in pending.actions:
+                        self.confirmation_targets[action.action_id] = pending
+            return response
 
     def pending(self, origin=TG):
         """Читает текущие ожидания через отдельное соединение."""
@@ -213,10 +222,10 @@ class OperationScopesTest(unittest.TestCase):
         ambiguous = self.process("да", TG)
         self.assertIn("неоднозначен", response_text(ambiguous))
         self.assertEqual(self.gateway.commits, 0)
-        cancelled = self.process(first.actions[1].command, TG)
+        cancelled = self.process(first.actions[1], TG)
         self.assertIn("отменено", response_text(cancelled))
         self.assertEqual(len(self.pending(TG)), 1)
-        self.process(remote.actions[1].command, VK)
+        self.process(remote.actions[1], VK)
         self.assertEqual(len(self.pending(VK)), 0)
         self.process("да", TG)
         self.assertEqual(self.gateway.commits, 1)
@@ -226,8 +235,8 @@ class OperationScopesTest(unittest.TestCase):
         response = self.prepare()
         for origin in (VK, PendingOrigin("telegram", "other")):
             self.process("/obsidian", origin)
-            denied = self.process(response.actions[0].command, origin)
-            self.assertIn("исходном чате", response_text(denied))
+            denied = self.process(response.actions[0], origin)
+            self.assertIn("Подтверждение недоступно", response_text(denied))
             self.assertNotIn("Notes/1.md", response_text(denied))
             self.assertNotIn("Новый материал", response_text(denied))
             self.assertEqual(denied.actions, ())
@@ -245,13 +254,13 @@ class OperationScopesTest(unittest.TestCase):
         """Выход сохраняет адресное ожидание и требует явного входа перед решением."""
         response = self.prepare()
         self.process("/exit")
-        self.assertIn("Открой раздел", response_text(self.process(response.actions[0].command)))
+        self.assertIn("Открой раздел", response_text(self.process(response.actions[0])))
         self.process("/settings")
         self.assertIn("Профиль", response_text(self.process("/status")))
         self.assertEqual(len(self.pending()), 1)
         reopened = self.process("/obsidian")
         self.assertEqual(reopened.actions, response.actions)
-        self.process(reopened.actions[1].command)
+        self.process(reopened.actions[1])
         self.assertEqual(len(self.pending()), 0)
 
     def test_duplicate_normalized_article_reuses_proposal_and_origin(self):
@@ -358,22 +367,22 @@ class OperationScopesTest(unittest.TestCase):
                 now=now,
                 expires_at=now + timedelta(minutes=5),
             )
-            busy = self.process(second.actions[0].command, VK)
+            busy = self.process(second.actions[0], VK)
             self.assertIn("занят", response_text(busy))
             self.assertEqual(len(self.pending(VK)), 1)
             self.assertEqual(len(self.pending(TG)), 1)
             leases.release(app_user_id=1, vault_id=1, owner="sync-worker")
-        self.process(first.actions[0].command)
+        self.process(first.actions[0])
         self.assertEqual(self.gateway.commits, 1)
-        conflict = self.process(second.actions[0].command, VK)
+        conflict = self.process(second.actions[0], VK)
         self.assertIn("Хранилище изменилось", response_text(conflict))
         self.assertEqual(self.gateway.commits, 1)
         self.assertFalse(self.pending(VK))
         refreshed = self.prepare("https://example.com/b", VK)
-        self.assertNotEqual(refreshed.actions[0].command, second.actions[0].command)
-        self.process(second.actions[0].command, VK)
+        self.assertNotEqual(refreshed.actions[0].action_id, second.actions[0].action_id)
+        self.process(second.actions[0], VK)
         self.assertEqual(self.gateway.commits, 1)
-        self.process(refreshed.actions[0].command, VK)
+        self.process(refreshed.actions[0], VK)
         self.assertEqual(self.gateway.commits, 2)
 
     def test_repeat_confirmation_and_atomic_claim_do_not_write_twice(self):
@@ -399,11 +408,11 @@ class OperationScopesTest(unittest.TestCase):
                 )
             )
             restored = SQLiteObsidianProposalRepository(first).release_claim(claimed)
-        stale = self.process(response.actions[0].command)
+        stale = self.process(response.actions[0])
         self.assertIn("устарело", response_text(stale))
         current = self.process("/obsidian")
-        self.process(current.actions[0].command)
-        self.process(current.actions[0].command)
+        self.process(current.actions[0])
+        self.process(current.actions[0])
         self.assertEqual(self.gateway.commits, 1)
         self.assertGreater(restored.version, pending.version)
 
@@ -414,7 +423,7 @@ class OperationScopesTest(unittest.TestCase):
         entered, release = Event(), Event()
         self.gateway.entered, self.gateway.release = entered, release
         with ThreadPoolExecutor(max_workers=1) as executor:
-            applying = executor.submit(self.process, first.actions[0].command, TG)
+            applying = executor.submit(self.process, first.actions[0], TG)
             self.assertTrue(entered.wait(2))
             try:
                 self.assertEqual(self.gateway.commits, 0)
@@ -422,7 +431,7 @@ class OperationScopesTest(unittest.TestCase):
                 release.set()
             self.assertIsNone(applying.result(timeout=3).error)
         self.assertEqual(self.gateway.commits, 1)
-        self.assertIn("Хранилище изменилось", response_text(self.process(second.actions[0].command, VK)))
+        self.assertIn("Хранилище изменилось", response_text(self.process(second.actions[0], VK)))
         self.assertEqual(self.gateway.commits, 1)
 
     def test_expired_lease_taken_during_preflight_blocks_remote_commit(self):
@@ -495,7 +504,7 @@ class OperationScopesTest(unittest.TestCase):
                 )
 
         with ThreadPoolExecutor(max_workers=2) as executor:
-            applying = executor.submit(self.process, first.actions[0].command, TG)
+            applying = executor.submit(self.process, first.actions[0], TG)
             self.assertTrue(entered.wait(2))
             competing = executor.submit(contender)
             self.assertTrue(attempted.wait(2))
@@ -587,8 +596,8 @@ class OperationScopesTest(unittest.TestCase):
                 repository.find_active(app_user_id=1, now=now).version, pending.version
             )
             leases.release(app_user_id=1, vault_id=1, owner="write")
-        self.process(response.actions[0].command)
-        self.process(response.actions[0].command)
+        self.process(response.actions[0])
+        self.process(response.actions[0])
         with connect_database(self.path) as connection:
             self.assertIsNone(SQLiteObsidianVaultRepository(connection).get_for_user(1))
 
@@ -621,14 +630,15 @@ class OperationScopesTest(unittest.TestCase):
                     confirmation_id=pending.id,
                     version=999,
                 )
-        response = self.process(f"/confirm core identity {pending.id} {pending.version} yes")
+        decision = self.process("/confirm").actions[0]
+        response = self.process(decision)
         self.assertIn("перепривязал", response_text(response))
         with connect_database(self.path) as connection:
             user = create_user_identity_service(connection).resolve(
                 IncomingIdentity("telegram", "101", TG.chat_id)
             )
             self.assertEqual(user.id, target.id)
-        repeated = self.process(f"/confirm core identity {pending.id} {pending.version} yes")
+        repeated = self.process(decision)
         self.assertIn("устарел или истёк", response_text(repeated))
 
     def test_superseded_identity_operation_never_confirms_new_request(self):

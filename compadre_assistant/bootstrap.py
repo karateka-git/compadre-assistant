@@ -512,9 +512,9 @@ class ChannelMessageProcessor:
         old_actions, actions = published.menu.section_actions, current.menu.section_actions
         if current.address.channel == "vk":
             # Новая редакция требует доставки даже при прежних подписях.
-            def projection(action: ReplyAction) -> tuple[str, str | None, str | None, str | None]:
+            def projection(action: ReplyAction) -> tuple[str, str | None, str | None, str | None, object | None]:
                 callback_command = action.command if action.callback_in_menu else None
-                return action.label, action.url, action.menu_revision, callback_command
+                return action.label, action.url, action.menu_revision, callback_command, action.action_target
 
             return tuple(map(projection, old_actions or ())) == tuple(map(projection, actions or ()))
         return published == current
@@ -533,7 +533,7 @@ class ChannelMessageProcessor:
                        for action in (snapshot.update.menu.section_actions or ()) if action.callback_in_menu)
         return replace(snapshot, update=replace(snapshot.update, callback_tokens=tokens))
 
-    def _claim_menu_callback(self, event: IncomingEvent, token: str) -> tuple[ActionContext, str] | None:
+    def _claim_menu_callback(self, event: IncomingEvent, token: str) -> tuple[ActionContext, ReplyAction] | None:
         if not is_private_chat_address(event.channel, event.external_user_id, event.chat_id):
             return None
         address = event.reply_address
@@ -547,7 +547,7 @@ class ChannelMessageProcessor:
             current = self._read_menu_snapshot(event, allow_unknown=False, read_only=True)
             if current is None or not self._same_menu_snapshot(published, current):
                 return None
-            matches = [item.command for item in (current.update.menu.section_actions or ())
+            matches = [item for item in (published.update.menu.section_actions or ())
                        if item.callback_in_menu and item.label == label]
             if len(matches) != 1:
                 return None
@@ -754,7 +754,7 @@ class ChannelMessageProcessor:
         Returns:
             Ответ выбора, подсказка для нажатия либо признак повторной доставки.
         """
-        if not self._response_actions.accept_callback_event(event):
+        if not self._response_actions.accept_action_event(event):
             return IncomingResponse.for_callback(CallbackOutcome.DUPLICATE_EVENT)
         return self.select_action(event, token, completion_handler, menu_update_handler,
                                   defer_origin_menu=defer_origin_menu)
@@ -850,25 +850,24 @@ class ChannelMessageProcessor:
                 text = " ".join(incoming_message.text.split())
                 if " " in text and self._registry.by_command(text.split()[0]) is not None:
                     notices = dispatcher.notification_actions_for(incoming_message)
-                    token = next((action.token for action in notices if action.public_command == text), None)
+                    token = next((action.token for action in notices if action.command == text), None)
             if token is None:
                 response = dispatcher.execute(incoming_message, completion, menu_handler)
             elif menu_choice is not None and menu_choice[0] == original_context:
-                command_event = replace(incoming_message, text=menu_choice[1], images=(),
+                command_event = replace(incoming_message, text=menu_choice[1].command, action_target=menu_choice[1].action_target, images=(),
                                         menu_choice=False, menu_revision=None)
                 response = dispatcher.execute(command_event, completion, menu_handler)
                 response = replace(response, preserve_source_actions=True)
             elif token.startswith("notice.") and original_context is not None and (
                     destination := dispatcher.notification_destination(incoming_message, token)) is not None:
-                capability_id, entry_command, section_command = destination
-                # Переход вызывает те же вход и команду раздела, что и ручная навигация.
-                response = dispatcher.execute(replace(incoming_message, text=entry_command), completion, menu_handler)
+                capability_id, command, reference = destination
+                response = dispatcher.execute(replace(incoming_message, text=command, action_target=reference),
+                                              completion, menu_handler)
                 entered = dispatcher.action_context(incoming_message)
                 if (response.error is None and entered.app_user_id == original_context.app_user_id
                         and entered.mode_id == capability_id
                         and entered.mode_revision == original_context.mode_revision + 1):
                     original_context = entered
-                    response = dispatcher.execute(replace(incoming_message, text=section_command), completion, menu_handler)
             else:
                 if section_callback and (outcome := action_store.menu_outcome(incoming_message, token, original_context)):
                     return IncomingResponse.for_callback(outcome)

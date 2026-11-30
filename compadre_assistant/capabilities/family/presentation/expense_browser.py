@@ -31,6 +31,17 @@ class ReportScreen:
     line: ExpenseLineRef | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class ExpenseTarget:
+    """Сохраняет сессию, версию и предметную цель показанного действия."""
+
+    session: str
+    revision: int | str | None = None
+    screen: ReportScreen | None = None
+    draft_revision: int | None = None
+    category_id: int | None = None
+
+
 @dataclass(slots=True)
 class ExpenseBrowser:
     """Хранит выбранный месяц и путь открытых экранов исходного чата."""
@@ -38,7 +49,6 @@ class ExpenseBrowser:
     month: date
     size: int
     stack: list[ReportScreen] = field(default_factory=lambda: [ReportScreen("home")])
-    targets: list[ReportScreen] = field(default_factory=list)
     revision: int = 0
 
     @classmethod
@@ -75,7 +85,7 @@ class ExpenseBrowser:
             item = found.rows[0]
             self.navigate(ReportScreen("history", product=ProductSelection(item.id), title=item.name))
         else:
-            self.navigate(ReportScreen("search", title=query))
+            self.navigate(ReportScreen("results", title=query))
 
     def render(
         self, repo: ExpenseRepository, access: ExpenseAccess, token: str, *, can_resume: bool, in_menu: bool = False,
@@ -92,20 +102,23 @@ class ExpenseBrowser:
         Returns:
             Текст отчёта и действия для показанного экрана.
         """
-        self.targets.clear()
         self.revision += 1
         screen = self.stack[-1]
         heading = f"{_MONTH_TITLES[self.month.month - 1]} {self.month.year}"
         actions: list[ReplyAction] = []
 
         def button(label: str, target: ReportScreen, row: int, *, suffix: str = "",
-                   pick_number: int | None = None) -> None:
-            index = len(self.targets)
-            self.targets.append(target)
-            cmd = f"/family_expenses browse {token} {self.revision} {index}"
+                   number: int | None = None) -> None:
+            operation = target.kind
+            if target.kind == screen.kind and target.page != screen.page:
+                operation = f"page {target.page + 1}"
+            elif number is not None:
+                operation = f"{operation} {number}"
+            cmd = f"/family_expenses {operation}"
             if in_menu and len(label + suffix) > 40:
                 label = label[:39 - len(suffix)].rstrip() + "…"
-            actions.append(ReplyAction((label + suffix)[:40], cmd, row=row, pick_number=pick_number))
+            actions.append(ReplyAction((label + suffix)[:40], cmd, row=row,
+                                       action_target=ExpenseTarget(token, self.revision, target)))
 
         def pages(last: int, row: int) -> str:
             previous, following = ("Ранее", "Далее") if in_menu else ("← Ранее", "Далее →")
@@ -137,24 +150,24 @@ class ExpenseBrowser:
                         ])
                     except OSError:
                         lines.append("Не удалось построить изображение.")
-                button("По категориям", ReportScreen("groups"), 0)
+                button("По категориям", ReportScreen("by-category"), 0)
                 button("Назад", ReportScreen("back"), 1)
                 return IncomingResponse(text_content("\n".join(lines)), suggested_actions=tuple(actions), png_image=png)
             button("Добавить расход", ReportScreen("add"), 0)
             if can_resume:
                 button("Продолжить черновик", ReportScreen("resume"), 0)
-            button("По категориям", ReportScreen("groups"), 1)
+            button("По категориям", ReportScreen("by-category"), 1)
             button("История покупок", ReportScreen("history"), 1)
             button("Выбрать период", ReportScreen("period"), 2)
-            button("Часовой пояс", ReportScreen("zone"), 2)
-            button("Найти товар", ReportScreen("search_input"), 3)
+            button("Часовой пояс", ReportScreen("timezone"), 2)
+            button("Найти товар", ReportScreen("search"), 3)
             button("Диаграмма", ReportScreen("chart"), 3)
-            button("Настроить категории", ReportScreen("catalog"), 4)
+            button("Настроить категории", ReportScreen("categories"), 4)
             button("Назад", ReportScreen("family"), 5)
             return IncomingResponse(text_content("\n".join(lines)), suggested_actions=tuple(actions))
 
-        if screen.kind in ("catalog", "hidden_catalog"):
-            hidden = screen.kind == "hidden_catalog"
+        if screen.kind in ("categories", "category hidden"):
+            hidden = screen.kind == "category hidden"
             catalog = repo.categories(access, hidden=hidden)
             last = max(1, (len(catalog) + self.size - 1) // self.size)
             if screen.page >= last:
@@ -166,50 +179,50 @@ class ExpenseBrowser:
             for index, category in enumerate(catalog[start:start + self.size], start + 1):
                 label = f"{index}. {category.label}"
                 lines.append(label)
-                button(label, ReportScreen("category_settings", selected_category=category), index - start - 1,
-                       pick_number=index)
+                button(label, ReportScreen("category", selected_category=category), index - start - 1,
+                       number=index)
             row = len(actions)
             if last > 1:
                 lines.extend(("", pages(last, row)))
                 row += 1
             if not hidden:
-                button("Создать категорию", ReportScreen("create_category"), row)
-                button("Скрытые", ReportScreen("hidden_catalog"), row)
+                button("Создать категорию", ReportScreen("category create"), row)
+                button("Скрытые", ReportScreen("category hidden"), row)
                 row += int(in_menu)
             button("Назад", ReportScreen("back"), row)
-        elif screen.kind == "category_settings":
+        elif screen.kind == "category":
             category = screen.selected_category
             lines = [category.label]
             if category.is_fallback:
                 lines.extend(("", "Бот выбирает эту категорию, если не может определить другую."))
             else:
                 lines.append("Скрыта из списка для новых трат." if category.hidden else "Доступна для новых трат.")
-                button("Переименовать", ReportScreen("rename_category", selected_category=category), 0)
-                button("Вернуть" if category.hidden else "Скрыть", ReportScreen("toggle_category",
-                       selected_category=category), 1)
+                button("Переименовать", ReportScreen("category rename", selected_category=category), 0)
+                change = "category restore" if category.hidden else "category hide"
+                button("Вернуть" if category.hidden else "Скрыть", ReportScreen(change, selected_category=category), 1)
             button("Назад", ReportScreen("back"), 2 if actions else 0)
         elif screen.kind == "period":
             lines = ["Период отчёта", f"Сейчас выбран {heading}."]
             lines.append("Выбери текущий, предыдущий или другой месяц.")
-            for row, (text, kind) in enumerate((("Текущий месяц", "current"), ("Предыдущий месяц", "previous"),
-                                                ("Другой месяц", "month_input"))):
+            for row, (text, kind) in enumerate((("Текущий месяц", "month current"), ("Предыдущий месяц", "month previous"),
+                                                ("Другой месяц", "month"))):
                 button(text, ReportScreen(kind), row)
             button("Назад", ReportScreen("back"), 3)
-        elif screen.kind == "zone":
+        elif screen.kind == "timezone":
             lines = ["Часовой пояс семьи", repo.timezone(access), "",
                      "Этот пояс действует для всех участников семьи."]
-            button("Изменить пояс", ReportScreen("zone_input"), 0)
+            button("Изменить пояс", ReportScreen("timezone set"), 0)
             button("Назад", ReportScreen("back"), 1)
-        elif screen.kind in ("saved_positions", "saved_categories"):
-            if screen.kind == "saved_positions":
+        elif screen.kind in ("receipt items", "receipt item"):
+            if screen.kind == "receipt items":
                 card = repo.card(access, screen.purchase)
                 items = [item for item in card.items if item.saved_line is not None] if card else []
                 lines = ["Выбери позицию для смены категории.", ""]
                 for row, item in enumerate(items[start:start + self.size]):
                     label = f"{item.saved_line.position}. {item.product or 'Без детализации'}"
                     lines.append(f"{label} — {money(item.amount)} · {category_label(item.category)}")
-                    button(label, ReportScreen("saved_categories", line=item.saved_line, title=label), row,
-                           pick_number=item.saved_line.position)
+                    button(label, ReportScreen("receipt item", line=item.saved_line, title=label), row,
+                           number=item.saved_line.position)
                 count = len(items)
             else:
                 categories = repo.categories(access)
@@ -217,8 +230,8 @@ class ExpenseBrowser:
                 for row, category in enumerate(categories[start:start + self.size]):
                     label = f"{start + row + 1}. {category.label}"
                     lines.append(label)
-                    button(label, ReportScreen("apply_saved_category", line=screen.line, selected_category=category), row,
-                           pick_number=start + row + 1)
+                    button(label, ReportScreen("receipt category", line=screen.line, selected_category=category), row,
+                           number=start + row + 1)
                 count = len(categories)
             last = max(1, (count + self.size - 1) // self.size)
             if screen.page >= last:
@@ -229,7 +242,7 @@ class ExpenseBrowser:
                 lines.extend(("", pages(last, row)))
                 row += 1
             button("Назад", ReportScreen("back"), row)
-        elif screen.kind == "card":
+        elif screen.kind == "receipt":
             card = repo.card(access, screen.purchase)
             if card is None:
                 lines = ["Покупка недоступна."]
@@ -258,11 +271,11 @@ class ExpenseBrowser:
                     lines.extend(("", pages(len(card_pages), 0)))
             row = int(bool(actions))
             if card and any(item.saved_line is not None for item in card.items):
-                button("Изменить категорию", ReportScreen("saved_positions", purchase=card.id), row)
+                button("Изменить категорию", ReportScreen("receipt items", purchase=card.id), row)
             button("Назад", ReportScreen("back"), row)
         else:
             total_label = "Всего"
-            if screen.kind == "groups":
+            if screen.kind == "by-category":
                 summary = repo.summary(access, self.period)
                 results = ReportPage(summary.categories[start:start + self.size], len(summary.categories), summary.total)
                 title = "Категории"
@@ -277,7 +290,7 @@ class ExpenseBrowser:
                     if category:
                         title = category.label
                 total_label = "В категории"
-            elif screen.kind == "search":
+            elif screen.kind == "results":
                 results = repo.search(access, self.period, screen.title, start, self.size)
                 title = f"Поиск «{screen.title}»"
                 total_label = "По найденным товарам"
@@ -295,23 +308,23 @@ class ExpenseBrowser:
                 lines.extend((f"{total_label} {money(results.total)}", ""))
             for index, item in enumerate(results.rows):
                 name = item.name
-                if screen.kind == "groups":
+                if screen.kind == "by-category":
                     if item.id is not None:
                         name = category_label(name)
                     target = ReportScreen("products", category=item.id, title=name)
-                elif screen.kind in ("products", "search"):
+                elif screen.kind in ("products", "results"):
                     target = ReportScreen("history", product=ProductSelection(item.id, screen.category), title=item.name)
                 else:
-                    target = ReportScreen("card", purchase=item.id)
+                    target = ReportScreen("receipt", purchase=item.id)
                 prefix = f"{item.purchase_date:%d.%m} " if item.purchase_date else ""
                 day = f"{day_label(item.purchase_date)} · " if item.purchase_date else ""
                 number = start + index + 1
                 lines.append(f"{number}. {day}{name} — {money(item.amount)}")
                 button(f"{number}. {prefix}{name}", target, index, suffix=f" · {money(item.amount)}",
-                       pick_number=number)
+                       number=number)
             if not results.count:
                 empty = ("Товаров с таким названием за этот месяц нет."
-                         if screen.kind == "search" else "За этот месяц покупок нет.")
+                         if screen.kind == "results" else "За этот месяц покупок нет.")
                 lines.extend(("", empty))
             nav = len(actions)
             if results.count > self.size:

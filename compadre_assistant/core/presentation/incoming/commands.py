@@ -43,7 +43,7 @@ class ChatCommand(StrEnum):
     CONFIRM = (
         "/confirm",
         CommandSection.BASIC,
-        "<module> <operation> <id> <version> <yes|no>",
+        "[yes|no [<номер>]]",
         "подтвердить конкретное действие",
     )
     START = (
@@ -57,9 +57,6 @@ class ChatCommand(StrEnum):
         CommandSection.BASIC,
         "",
         "показать список доступных команд",
-    )
-    SCREEN = (
-        "/screen", CommandSection.BASIC, "<pick|action> <номер>", "выбрать действие текущего экрана",
     )
     EXIT = (
         "/exit",

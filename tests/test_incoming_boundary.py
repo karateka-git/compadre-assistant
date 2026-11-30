@@ -2,7 +2,7 @@ from compadre_assistant.core.presentation.message_content import text_content
 from tests.response_assertions import content_text, response_text
 """Проверки общих контрактов и реестра без предметных зависимостей."""
 
-from dataclasses import fields
+from dataclasses import fields, replace
 import unittest
 from tests.capability_preference_helpers import MemoryCapabilityPreferences
 
@@ -13,7 +13,7 @@ from compadre_assistant.core.presentation.incoming.events import IncomingEvent
 from compadre_assistant.core.presentation.incoming.ports import (
     CapabilityCommand,
     CapabilityDescriptor, CapabilityMode, CapabilityResult, HandlerContext,
-    IncomingCapabilityPort, IncomingResponse,
+    IncomingCapabilityPort, IncomingResponse, PendingConfirmation,
 )
 from compadre_assistant.core.presentation.incoming.registry import CapabilityRegistry
 
@@ -305,9 +305,9 @@ class IncomingBoundaryTest(unittest.TestCase):
         self.assertEqual(self.repository.get_state(self.key), before)
         self.assertNotIn("`/selected` —", response_text(self.dispatcher.execute(_event("/help"))))
         self.assertIn("лично выключена", response_text(self.dispatcher.execute(_event("текст"))))
-        self.assertIn("лично выключена", response_text(self.dispatcher.execute(
-            _event("/confirm selected action 1 1 yes")
-        )))
+        decision = _event("/confirm yes")
+        target = PendingConfirmation("selected", "action", 1, 1, decision.reply_address, ())
+        self.assertIn("лично выключена", response_text(self.dispatcher.execute(replace(decision, action_target=target))))
         self.assertEqual(len(self.capability.calls), handled)
         delivery.send(event.reply_address, IncomingResponse(text_content("Готово")))
         self.assertEqual(response_text(delivered[-1].response), "Готово")
@@ -361,9 +361,11 @@ class IncomingBoundaryTest(unittest.TestCase):
         self.repository.save(ChatMode(self.key, "selected"))
         revision = self.repository.get_state(self.key).revision
         self.preferences.rows[(23, "selected")] = False
-        for text in ("обычный текст", "/confirm selected action 1 1 yes"):
+        decision = _event("/confirm yes")
+        target = PendingConfirmation("selected", "action", 1, 1, decision.reply_address, ())
+        for event in (_event("обычный текст"), replace(decision, action_target=target)):
             before = self.preferences.reads
-            reply = self.dispatcher.execute(_event(text))
+            reply = self.dispatcher.execute(event)
             self.assertIn("лично выключена", response_text(reply))
             self.assertEqual(self.preferences.reads, before + 1)
         self.assertEqual(self.capability.calls, [])
@@ -541,7 +543,9 @@ class IncomingBoundaryTest(unittest.TestCase):
         self.assertTrue(self.identity.pending)
         self.dispatcher.execute(_private_event("да"))
         self.assertTrue(self.identity.pending)
-        self.dispatcher.execute(_private_event("/confirm core identity 1 1 yes"))
+        event = _private_event("/confirm yes")
+        target = PendingConfirmation("core", "identity", 1, 1, event.reply_address, ())
+        self.dispatcher.execute(replace(event, action_target=target))
         self.assertFalse(self.identity.pending)
         self.assertFalse(self.capability.calls)
 

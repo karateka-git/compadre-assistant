@@ -94,7 +94,7 @@ class ConfirmationSnapshotTest(unittest.TestCase):
         return PendingConfirmation(owner, "operation", 7, 2,
             origin or _private_event("x").reply_address, tuple(
                 ConfirmationAction(f"{owner}:{decision}", decision,
-                    f"/confirm {owner} operation 7 2 {decision}")
+                    f"/confirm {decision}")
                 for decision in ("yes", "no")))
 
     def send(self, command="/confirm", **kwargs):
@@ -113,7 +113,7 @@ class ConfirmationSnapshotTest(unittest.TestCase):
         self.assertEqual([item.label.split()[0] for item in response.actions], ["1.", "1.", "2.", "2."])
         for action in response.actions:
             self.assertNotIn(action.command, response_text(response))
-            self.assertNotIn(action.command, response_text(self.send("/help")))
+            self.assertIn(action.command, response_text(self.send("/help")))
             self.assertIn(action.label, response_text(self.send("/help")))
         self.assertNotIn("неполный", response_text(response))
         self.identity.confirm_rebind.assert_not_called()
@@ -158,7 +158,10 @@ class ConfirmationSnapshotTest(unittest.TestCase):
                 self.identity.get_pending_rebind.return_value = replace(self.rebind(), **change)
                 self.assertEqual(len(self.send().actions), 0)
         self.identity.confirm_rebind.return_value = self.user
-        self.send("/confirm core identity 4 1 yes")
+        self.identity.get_pending_rebind.return_value = self.rebind()
+        event = _private_event("/confirm yes")
+        target, = self.dispatcher.list_pending_confirmations(event).confirmations
+        self.dispatcher.execute(replace(event, action_target=target))
         self.identity.confirm_rebind.assert_called_once()
 
     def test_foreign_channel_chat_and_owner_are_never_shown(self):
@@ -263,7 +266,7 @@ class ObsidianConfirmationSnapshotTest(unittest.TestCase):
             response = self.handler.enter(context, event, "").response
         self.assertNotIn("можно ответить «да»", response_text(response))
         self.assertEqual(tuple(action.command for action in response.actions),
-                         ("/confirm obsidian disconnect 1 1 yes", "/confirm obsidian disconnect 1 1 no"))
+                         ("/confirm yes", "/confirm no"))
         self.assertIn("«Подтверждения»", response_text(response))
 
     def test_missing_or_failing_service_preserves_known_actions(self):
@@ -377,13 +380,19 @@ class ObsidianConfirmationChannelTest(unittest.TestCase):
                 ):
                     report = processor(replace(event, text="/confirm"))
                     self.assertEqual([action.label for action in report.bound_actions], ["Помощь"])
-                    command = f"/confirm obsidian proposal {proposal.id} {proposal.version} no"
+                    command = "/confirm no"
                     self.assertNotIn(command, "".join(part.text for part in render(report.content)))
                     help_response = processor(replace(event, text="/help"))
                     help_text = "".join(part.text for part in render(help_response.content))
                     self.assertNotIn(command, help_text)
                     self.assertIn("/confirm", help_text)
                     decided = processor(replace(event, text=command))
+                self.assertIn("Подтверждение недоступно", response_text(decided))
+                service.cancel.assert_not_called()
+                verified = processor(replace(event, text="/help"))
+                self.assertIn(command, response_text(verified))
+                verified.after_delivery(True)
+                decided = processor(replace(event, text=command))
                 self.assertIn("Предложение отменено", response_text(decided))
                 service.cancel.assert_called_once_with(
                     user.id, proposal_id=proposal.id, origin=proposal.origin, version=proposal.version,
@@ -422,12 +431,12 @@ class ConfirmationSnapshotSQLiteTest(unittest.TestCase):
             manager._clock = lambda: datetime(2030, 1, 1, tzinfo=UTC)
             after = handler.list_pending_confirmations(context, address)
             self.assertEqual([item.operation for item in after.confirmations], ["proposal"])
-            response = handler.handle(context, _event(command, chat="chat")).response
+            response = handler.handle(context, replace(_event(command, chat="chat"), action_target=before.confirmations[1])).response
             self.assertIn("истёк", response_text(response))
             self.assertIsNotNone(manager.get_selected(1))
             proposal_command = after.confirmations[0].actions[0].command
             repository.mark_cancelled(proposal_id=pending.id, app_user_id=1, origin=origin, version=pending.version)
-            handler.handle(context, _event(proposal_command, chat="chat"))
+            handler.handle(context, replace(_event(proposal_command, chat="chat"), action_target=after.confirmations[0]))
             self.assertEqual(repository.get_by_id(pending.id, 1).status.value, "cancelled")
             proposal_service._github_gateway.commit_vault_markdown.assert_not_called()
 
@@ -457,13 +466,14 @@ class ConfirmationSnapshotSQLiteTest(unittest.TestCase):
                                 replace(event, external_user_id="other")):
                     dispatcher.execute(replace(foreign, text=response.actions[0].command))
                     self.assertEqual(service.get_pending_rebind(source).id, pending.id)
+                target, = dispatcher.list_pending_confirmations(event).confirmations
                 self.assertIsNotNone(dispatcher.execute(replace(event,
-                    text=f"/confirm core identity {pending.id} 999 yes")).error)
+                    text="/confirm yes", action_target=replace(target, version=999))).error)
                 if completed:
                     service.cancel_rebind(source, confirmation_id=pending.id, version=pending.version)
                 else:
                     service._clock = lambda: datetime(2030, 1, 1, tzinfo=UTC)
-                response = dispatcher.execute(replace(event, text=response.actions[0].command))
+                response = dispatcher.execute(replace(event, text=response.actions[0].command, action_target=target))
                 self.assertIn("устарел или истёк", response_text(response))
                 self.assertNotEqual(service.resolve(source).id, target_user.id)
 

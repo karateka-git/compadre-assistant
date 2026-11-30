@@ -21,11 +21,11 @@ from compadre_assistant.capabilities.family.domain.shopping import (
 from compadre_assistant.capabilities.family.presentation.notifications import shopping_reference
 from compadre_assistant.capabilities.family.presentation.confirmations import MemberConfirmation, MemberConfirmations
 from compadre_assistant.capabilities.family.presentation.members import (
-    CLOSE_COMMAND, LEAVE_COMMAND, MEMBERS_COMMAND, REMOVE_COMMAND, TRANSFER_COMMAND, MemberDisplayNames, MembersView,
+    CLOSE_COMMAND, LEAVE_COMMAND, MEMBERS_COMMAND, REMOVE_COMMAND, TRANSFER_COMMAND, MemberDisplayNames, MembersView, MemberTarget,
 )
 from compadre_assistant.capabilities.family.presentation.shopping import (
     ADD_COMMAND, BUY_COMMAND, CLEAR_BOUGHT_COMMAND, DELETE_COMMAND, SHOPPING_COMMAND,
-    ShoppingChoice, ShoppingSection, ShoppingSections, ShoppingSelection, choice_page_for_list, parse_item_number,
+    ShoppingChoice, ShoppingSection, ShoppingSections, ShoppingSelection, ShoppingTarget, choice_page_for_list, parse_item_number,
     selection_page_size, shopping_list, shopping_notice, shopping_page, shopping_section_actions,
 )
 from compadre_assistant.core.domain.users.entities import AppUser
@@ -37,7 +37,7 @@ from compadre_assistant.core.presentation.incoming.pending_input import PendingI
 from compadre_assistant.core.presentation.incoming.menu import HELP_SECTION_ACTION
 from compadre_assistant.core.presentation.incoming.ports import (
     CANCEL_SECTION_ACTION, CapabilityCommand, CapabilityDescriptor, CapabilityHelp, CapabilityMode, CapabilityResult,
-    CommandParameter, ConfirmationQueryResult,
+    CommandParameter, ConfirmationQueryResult, PendingConfirmation,
     ContextualCommandQueryPort, HandlerContext, HelpSection,
     IncomingCapabilityPort, IncomingResponse, NotificationEntryPort, PendingConfirmationQueryPort, PendingInputContinuationPort,
     PendingInputOutcome, PendingInputResult, ReplyAction, ReplyActionRecoveryPort, ResponseView, SectionActionsQueryPort,
@@ -65,7 +65,7 @@ def _family_actions(family: Family | None, *, membership_revision: str | None = 
             HELP_SECTION_ACTION,
         )
     def entry(label: str, command: str, destination: ScreenDestination) -> ReplyAction:
-        return ReplyAction(label, f"{command} open {family.id}", scope=ActionScope.SECTION,
+        return ReplyAction(label, command, action_target=family.id, scope=ActionScope.SECTION,
                            purpose=ActionPurpose.NAVIGATION, destination=destination,
                            menu_revision=membership_revision)
 
@@ -103,7 +103,7 @@ class FamilyCapability(
             CapabilityCommand(CLOSE_COMMAND, (), "закрыть семью"),
         ), instructions=(
             compose_content(code_span(f"{MEMBERS_COMMAND} commands [<page>]"),
-                            " — показать коды участников для ручных команд"),
+                            " — показать номера участников и команды выбора"),
         )), HelpSection(
             "Команды после открытия списка «Покупки»",
             (
@@ -142,7 +142,7 @@ class FamilyCapability(
         self._confirmations = MemberConfirmations()
         self._shopping_sections = ShoppingSections()
         # Снимок шага справки привязан к ревизии режима и конкретному членству.
-        self._help_screens: dict[tuple[int, ReplyAddress], tuple[int | None, int, datetime, str]] = {}
+        self._help_screens: dict[tuple[int, ReplyAddress], tuple[int | None, int, datetime, str | MemberTarget]] = {}
 
     def notification_destination(self, app_user_id: int, address: ReplyAddress, reference: str) -> str | None:
         """Проверяет, что адрес всё ещё принадлежит участнику указанного состава семьи."""
@@ -156,20 +156,34 @@ class FamilyCapability(
                 return None
             member = next((member for member in members if member.app_user_id == app_user_id), None)
             if member and reference == shopping_reference(family.id, app_user_id, member.joined_at, address):
-                return f"{SHOPPING_COMMAND} notice {reference}"
+                return "/family shopping"
         return None
 
     def enter(self, context: HandlerContext, event: IncomingEvent, arguments: str) -> CapabilityResult:
-        """Открывает начальный экран или показывает текущую семью.
+        """Открывает семейное меню или покупки по проверенной адресной сводке.
 
         Args:
             context: Допущенный профиль и доступные порты ядра.
             event: Событие команды входа.
-            arguments: Текст после команды, которая вызывается без аргументов.
+            arguments: Пустая строка для семейного меню или shopping при входе из сводки.
 
         Returns:
             Текущий экран или подсказка без изменения режима при неверном синтаксисе.
         """
+        if arguments == "shopping" and isinstance(event.action_target, str):
+            with self._open_scenarios() as (families, _, shopping):
+                family = families.find_for_member(context.app_user.id)
+                if family is not None and context.mode_revision is not None:
+                    try:
+                        actor = next(member for member in families.list_members(context.app_user.id, family.id)
+                                     if member.app_user_id == context.app_user.id)
+                        if event.action_target == shopping_reference(
+                                family.id, actor.app_user_id, actor.joined_at, event.reply_address):
+                            self._expense_entry.leave(event.reply_address)
+                            return CapabilityResult(self._open_shopping(context, event, shopping, family, actor))
+                    except FamilyAccessEnded:
+                        pass
+                return CapabilityResult(self._family_access_ended(), CapabilityMode.COMPLETE)
         if arguments:
             return CapabilityResult(
                 IncomingResponse(text_content("Открой раздел «Семья» кнопкой ниже."),
@@ -195,8 +209,6 @@ class FamilyCapability(
         response = result.response
         if event.text.split()[:1] == [EXPENSES]:
             return result
-        if event.text.split()[:2] == [MEMBERS_COMMAND, "commands"]:
-            return result
         actions = response.suggested_actions
         if not actions and response.view is None and not response.actions:
             actions = self.section_actions(context.app_user, event.reply_address, context.mode_revision, None)
@@ -211,6 +223,8 @@ class FamilyCapability(
         app_user_id = context.app_user.id
         with self._open_scenarios() as (families, invitations, shopping):
             family = families.find_for_member(app_user_id)
+            if type(event.action_target) is int and (family is None or family.id != event.action_target):
+                return CapabilityResult(self._family_access_ended())
             if command == EXPENSES:
                 self._shopping_sections.close(app_user_id, event.reply_address)
                 if family is None and not arguments:
@@ -227,8 +241,8 @@ class FamilyCapability(
                 actor = next(member for member in members if member.app_user_id == app_user_id)
                 self._expense_entry.leave(event.reply_address)
                 screen = command if command in (_INVITE, MEMBERS_COMMAND) else ""
-                if command == MEMBERS_COMMAND and len(arguments.split()) == 1 and arguments != "commands":
-                    screen = "member:" + arguments
+                if command == MEMBERS_COMMAND and isinstance(event.action_target, MemberTarget):
+                    screen = event.action_target
                 self._help_screens[app_user_id, event.reply_address] = (
                     context.mode_revision, family.id, actor.joined_at, screen,
                 )
@@ -251,12 +265,12 @@ class FamilyCapability(
                 ))
             if command in _MEMBER_ACTIONS:
                 response = self._begin_member_action(
-                    context, event.reply_address, families, family, command, arguments,
+                    context, event.reply_address, families, family, command, arguments, event.action_target,
                 )
                 return CapabilityResult(replace(response, close_managed_views=True))
-            if command == "/confirm" and arguments and arguments.split(maxsplit=1)[0] == "family":
+            if command == "/confirm" and isinstance(event.action_target, PendingConfirmation):
                 return CapabilityResult(replace(self._confirm_member_action(
-                    context, event.reply_address, families, family, " ".join(event.text.split()),
+                    context, event.reply_address, families, family, event.action_target, arguments.split()[0] == "yes",
                 ), close_managed_views=True))
             return CapabilityResult(self._home(family))
 
@@ -280,11 +294,10 @@ class FamilyCapability(
             screen = snapshot[3] if snapshot and snapshot[:3] == (mode_revision, family.id, actor.joined_at) else ""
             if screen == _INVITE:
                 return frozenset((_INVITE, "/family"))
-            if screen == MEMBERS_COMMAND or screen.startswith("member:"):
+            if screen == MEMBERS_COMMAND or isinstance(screen, MemberTarget):
                 commands = self._member_commands(actor, len(members)) - {_INVITE}
-                if screen.startswith("member:"):
-                    context = HandlerContext(app_user, mode_revision=mode_revision)
-                    target = self._members_view.resolve(context, address, family.id, members, screen[7:])
+                if isinstance(screen, MemberTarget):
+                    target = screen.current(family.id, app_user.id, members)
                     if target is None or target.app_user_id == actor.app_user_id:
                         commands -= {REMOVE_COMMAND, TRANSFER_COMMAND}
                 return commands | {"/family"}
@@ -382,7 +395,7 @@ class FamilyCapability(
 
     def _begin_member_action(
         self, context: HandlerContext, address: ReplyAddress, families: ManageFamily,
-        family: Family | None, command: str, arguments: str,
+        family: Family | None, command: str, arguments: str, action_target: object | None,
     ) -> IncomingResponse:
         if family is None or (command in (LEAVE_COMMAND, CLOSE_COMMAND) and arguments and arguments != str(family.id)):
             return self._family_access_ended()
@@ -405,8 +418,10 @@ class FamilyCapability(
             label = "Закрыть семью"
         else:
             if not arguments:
-                return self._members_view.show(context, address, family, members, 1)
-            target = self._members_view.resolve(context, address, family.id, members, arguments)
+                return self._members_view.show(context, family, members, 1)
+            if not isinstance(action_target, MemberTarget) or arguments != str(action_target.number):
+                return self._target_changed()
+            target = action_target.current(family.id, actor.app_user_id, members)
             if target is None or target.app_user_id == actor.app_user_id:
                 return self._target_changed()
             name = self._members_view.display_name(target)
@@ -423,12 +438,11 @@ class FamilyCapability(
 
     def _confirm_member_action(
         self, context: HandlerContext, address: ReplyAddress, families: ManageFamily,
-        family: Family | None, command: str,
+        family: Family | None, target: PendingConfirmation, approved: bool,
     ) -> IncomingResponse:
-        taken = self._confirmations.take(context, address, command)
-        if taken is None:
+        pending = self._confirmations.take(context, address, target)
+        if pending is None:
             return self._confirmation_unavailable()
-        pending, approved = taken
         if family is None or family.id != pending.family_id:
             return self._family_access_ended()
         if not approved:
@@ -607,40 +621,20 @@ class FamilyCapability(
         parts = arguments.split()
         if family is None or revision is None:
             return self._family_access_ended()
-        if command == SHOPPING_COMMAND and len(parts) == 2 and parts[0] == "open" and parts[1] != str(family.id):
-            return self._family_access_ended()
         try:
             actor = next(member for member in families.list_members(app_user_id, family.id)
                          if member.app_user_id == app_user_id)
-            if command == SHOPPING_COMMAND and parts[:1] == ["notice"]:
-                if parts != ["notice", shopping_reference(family.id, app_user_id, actor.joined_at, address)]:
-                    return self._family_access_ended()
-                parts = []
-            if command == SHOPPING_COMMAND and (not parts or parts == ["open", str(family.id)]):
-                section = ShoppingSection(revision, family.id, actor.joined_at)
-                items = shopping.list_items(app_user_id, family.id, actor_joined_at=section.joined_at)
-                section = section.ordinary_view(items, 1)
-                self._shopping_sections.open(app_user_id, address, section)
-                return shopping_list(items, section)
+            if command == SHOPPING_COMMAND and not parts:
+                return self._open_shopping(context, event, shopping, family, actor)
             current = self._shopping_sections.current(app_user_id, address, revision)
             if current is not None and not current.matches(family.id, actor.joined_at):
                 return self._family_access_ended()
             if current is None:
                 return self._open_shopping_hint()
+            if isinstance(event.action_target, ShoppingTarget) and event.action_target.section_key != current.action_key:
+                return IncomingResponse(text_content("Эта кнопка устарела. Открой покупки заново."))
             if command in _SHOPPING_ACTIONS:
                 return self._shopping_action(context, event, shopping, current, command, arguments)
-            if len(parts) >= 2 and parts[0] in ("click", "section"):
-                if parts[0] == "click" and event.callback_message_id is None:
-                    return self._open_shopping_hint()
-                if parts[1] != current.action_key:
-                    return IncomingResponse(compose_content(
-                        "Эта кнопка устарела. Открой покупки заново.",
-                    ))
-                if parts[0] == "click":
-                    return self._shopping_click(context, address, shopping, current, parts[2:])
-                if parts[2:] != ["home"]:
-                    return self._shopping_section_action(context, event, shopping, current, parts[2:])
-                parts = ["home"]
             if parts == ["home"]:
                 self._shopping_sections.close(app_user_id, address)
                 return self._home(family)
@@ -656,7 +650,7 @@ class FamilyCapability(
         except FamilyAccessEnded:
             return self._family_access_ended()
         if parts[0] == "page":
-            return self._show_shopping_list(context, address, current, items, number)
+            return self._show_shopping_list(context, address, current, items, number, update=event.callback_message_id is not None)
         if parts[0] in tuple(ShoppingSelection):
             return self._begin_shopping_choice(context, address, current, items, ShoppingSelection(parts[0]), number)
         item = next((item for item in items if item.number == number), None)
@@ -664,66 +658,16 @@ class FamilyCapability(
             return IncomingResponse(text_content(f"№{number} нет в списке."))
         return IncomingResponse(text_content(f"{item.number}. {item.name}"))
 
-    def _shopping_section_action(
-        self, context: HandlerContext, event: IncomingEvent, shopping: ManageShopping, section: ShoppingSection,
-        action: list[str],
+    def _open_shopping(
+        self, context: HandlerContext, event: IncomingEvent, shopping: ManageShopping,
+        family: Family, actor: FamilyMember,
     ) -> IncomingResponse:
-        app_user_id = context.app_user.id
-        address = event.reply_address
-        family_id = section.family_id
-        joined_at = section.joined_at
-        update = event.callback_message_id is not None
-        match action:
-            case ["add"]:
-                return self._begin_shopping_add(context, address, section)
-            case ["clear"]:
-                items = shopping.clear_bought(app_user_id, family_id, actor_joined_at=joined_at)
-                return self._show_shopping_list(context, address, section, items, section.ordinary_page, update=update)
-            case ["choose", "buy" | "delete" as view, origin] if origin == str(section.ordinary_page):
-                items = shopping.list_items(app_user_id, family_id, actor_joined_at=joined_at)
-                page = choice_page_for_list(section.ordinary_page, selection_page_size(context.action_layout))
-                return self._begin_shopping_choice(context, address, section, items, ShoppingSelection(view), page)
-            case ["page", value] if (page := parse_item_number(value)) is not None:
-                items = shopping.list_items(app_user_id, family_id, actor_joined_at=joined_at)
-                return self._show_shopping_list(context, address, section, items, page, update=update)
-            case ["back"]:
-                items = shopping.list_items(app_user_id, family_id, actor_joined_at=joined_at)
-                return self._show_shopping_list(context, address, section, items, section.ordinary_page, update=update)
-            case _:
-                return self._open_shopping_hint()
-
-    def _shopping_click(
-        self, context: HandlerContext, address: ReplyAddress, shopping: ManageShopping, section: ShoppingSection,
-        action: list[str],
-    ) -> IncomingResponse:
-        # У ядра уже есть адрес и подтверждённое поколение сообщения. Ключ раздела
-        # дополнительно исключает нажатия до повторного вступления или открытия раздела.
-        if len(action) < 2 or (page := parse_item_number(action[1])) is None:
-            return self._open_shopping_hint()
-        app_user_id = context.app_user.id
-        family_id = section.family_id
-        joined_at = section.joined_at
-        match action:
-            case ["pick", _, "buy" | "delete" as view, position_text, value]:
-                number = parse_item_number(value)
-                position = parse_item_number(position_text)
-                if number is None or position is None:
-                    return self._open_shopping_hint()
-                selection = ShoppingSelection(view)
-                change = shopping.buy if selection == ShoppingSelection.BUY else shopping.delete
-                result = change(app_user_id, family_id, (number,), actor_joined_at=joined_at,
-                                expected_position=position)
-                return self._begin_shopping_choice(
-                    context, address, section, result.items, selection, page,
-                    notice=shopping_notice(result.changes[0], position),
-                )
-            case ["show", _, "page" | "buy" | "delete" as view]:
-                items = shopping.list_items(app_user_id, family_id, actor_joined_at=joined_at)
-                if view == "page":
-                    return self._show_shopping_list(context, address, section, items, page, update=True)
-                return self._begin_shopping_choice(context, address, section, items, ShoppingSelection(view), page)
-            case _:
-                return self._open_shopping_hint()
+        """Открывает первую страницу с привязкой к проверенному членству и ревизии чата."""
+        section = ShoppingSection(context.mode_revision, family.id, actor.joined_at)
+        items = shopping.list_items(actor.app_user_id, family.id, actor_joined_at=actor.joined_at)
+        section = section.ordinary_view(items, 1)
+        self._shopping_sections.open(actor.app_user_id, event.reply_address, section)
+        return shopping_list(items, section)
 
     def _shopping_action(
         self, context: HandlerContext, event: IncomingEvent, shopping: ManageShopping,
@@ -747,15 +691,23 @@ class FamilyCapability(
             if arguments:
                 return IncomingResponse(text_content("Для очистки нажми «Очистить купленное» в списке покупок."))
             items = shopping.clear_bought(app_user_id, family_id, actor_joined_at=section.joined_at)
-            return self._show_shopping_list(context, address, section, items)
+            return self._show_shopping_list(context, address, section, items, section.ordinary_page,
+                                            update=event.callback_message_id is not None)
 
-        if arguments:
-            return IncomingResponse(compose_content(
-                "Открой выбор кнопкой «Купить» или «Удалить». Затем выбери товар или пришли его номер.",
-            ))
         selection = ShoppingSelection.BUY if command == BUY_COMMAND else ShoppingSelection.DELETE
+        if arguments:
+            position = parse_item_number(arguments)
+            target = event.action_target
+            if position is None or not isinstance(target, ShoppingTarget) or target.item_number is None:
+                return IncomingResponse(text_content("Открой выбор покупок и укажи номер на показанной странице."))
+            change = shopping.buy if selection == ShoppingSelection.BUY else shopping.delete
+            result = change(app_user_id, family_id, (target.item_number,), actor_joined_at=section.joined_at,
+                            expected_position=position)
+            return self._begin_shopping_choice(context, address, section, result.items, selection, target.page,
+                                               notice=shopping_notice(result.changes[0], position))
         items = shopping.list_items(app_user_id, family_id, actor_joined_at=section.joined_at)
-        page = choice_page_for_list(section.ordinary_page, selection_page_size(context.action_layout))
+        page_number = event.action_target.page if isinstance(event.action_target, ShoppingTarget) else section.ordinary_page
+        page = choice_page_for_list(page_number, selection_page_size(context.action_layout))
         return self._begin_shopping_choice(context, address, section, items, selection, page)
 
     def _begin_shopping_choice(
@@ -924,12 +876,7 @@ class FamilyCapability(
         page = 1
         reference = None
         show_commands = bool(parts and parts[0] == "commands")
-        if len(parts) == 2 and parts[0] == "open":
-            if parts[1] != str(family.id):
-                return self._family_access_ended()
-        elif (2 <= len(parts) <= 3 and parts[0] == "page") or (show_commands and len(parts) == 2):
-            if len(parts) == 3 and parts[2] != str(family.id):
-                return self._family_access_ended()
+        if len(parts) == 2 and (parts[0] == "page" or show_commands):
             number = parts[1]
             if len(number) > 10 or not number.isascii() or not number.isdecimal() or int(number) < 1:
                 return IncomingResponse(compose_content(
@@ -937,7 +884,9 @@ class FamilyCapability(
                 ))
             page = int(number)
         elif len(parts) == 1 and not show_commands:
-            reference = parts[0]
+            reference = event.action_target
+            if not isinstance(reference, MemberTarget) or parts[0] != str(reference.number):
+                return IncomingResponse(text_content("Выбор участника устарел. Открой состав семьи и выбери участника."))
         elif len(parts) > 1:
             return IncomingResponse(text_content("Открой список участников."))
         try:
@@ -947,9 +896,9 @@ class FamilyCapability(
         if reference is None:
             update = bool(parts and parts[0] == "page" and event.callback_message_id is not None)
             return self._members_view.show(
-                context, event.reply_address, family, members, page, show_commands=show_commands, update=update,
+                context, family, members, page, show_commands=show_commands, update=update,
             )
-        return self._members_view.details(context, event.reply_address, family, members, reference)
+        return self._members_view.details(context, family, members, reference)
 
     @staticmethod
     def _family_access_ended() -> IncomingResponse:
@@ -980,10 +929,10 @@ class FamilyCapability(
     ) -> IncomingResponse:
         parts = arguments.split()
         action = parts[0] if parts else "open"
-        if action not in ("open", "create") or len(parts) > 2:
+        if action not in ("open", "create") or len(parts) > 1:
             return IncomingResponse(text_content("Открой приглашение, чтобы создать код."))
         # Кнопка привязана к семье, показанной в ответе. Ручная команда открывает текущую.
-        if family is None or (len(parts) == 2 and parts[1] != str(family.id)):
+        if family is None:
             return FamilyCapability._family_access_ended()
         view = ResponseView(
             "family-invite", unavailable=text_content("Открой приглашение заново."),
@@ -992,7 +941,7 @@ class FamilyCapability(
         if action == "open":
             title = f"Приглашение в семью «{family.name}»"
             return IncomingResponse(text_content(title + "\nСоздай одноразовый код для приглашения участника."), suggested_actions=(
-                ReplyAction("Создать код", f"{_INVITE} create {family.id}"),
+                ReplyAction("Создать код", f"{_INVITE} create", action_target=family.id),
                 ReplyAction("Назад", "/family", purpose=ActionPurpose.NAVIGATION,
                             destination=ScreenDestination("family-home")),
                 HELP_SECTION_ACTION,
@@ -1011,7 +960,7 @@ class FamilyCapability(
             f"\nДействует до {deadline}. По коду можно вступить один раз.",
         )
         return IncomingResponse(compose_content(*parts), suggested_actions=(
-            ReplyAction("Назад", f"{_INVITE} open {issued.family.id}", purpose=ActionPurpose.NAVIGATION,
+            ReplyAction("Назад", _INVITE, action_target=issued.family.id, purpose=ActionPurpose.NAVIGATION,
                         destination=ScreenDestination("family-invite")),
             HELP_SECTION_ACTION,
         ), view=view)

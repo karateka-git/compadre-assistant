@@ -107,7 +107,7 @@ class MenuReconciliationTest(unittest.TestCase):
         self.processor.reconcile_menus(self.updates.append)
         confirmation = PendingConfirmation(
             "core", "identity", 1, 1, ReplyAddress("telegram", "1001"),
-            (ConfirmationAction("yes", "Да", "/confirm core identity 1 1 yes"),),
+            (ConfirmationAction("yes", "Да", "/confirm yes"),),
         )
         with patch.object(IncomingMessageDispatcher, "_confirmation_snapshot",
                           return_value=ConfirmationQueryResult("complete", (confirmation,))):
@@ -214,7 +214,7 @@ class MenuReconciliationTest(unittest.TestCase):
         """Неполный снимок убирает прежнюю /confirm и не дублирует восстановление."""
         confirmation = PendingConfirmation(
             "core", "identity", 1, 1, ReplyAddress("telegram", "1001"),
-            (ConfirmationAction("yes", "Да", "/confirm core identity 1 1 yes"),),
+            (ConfirmationAction("yes", "Да", "/confirm yes"),),
         )
         with patch.object(IncomingMessageDispatcher, "_confirmation_snapshot",
                           return_value=ConfirmationQueryResult("complete", (confirmation,))):

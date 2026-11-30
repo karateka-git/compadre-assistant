@@ -1,15 +1,11 @@
 """Показывает текущий состав семьи и связывает выбор с исходным чатом."""
 
-from base64 import urlsafe_b64encode
 from collections.abc import Mapping
-from hmac import compare_digest, digest
-from json import dumps
-from secrets import token_bytes
+from dataclasses import dataclass
 from typing import Protocol
 
 from compadre_assistant.capabilities.family.domain.membership import Family, FamilyMember
 from compadre_assistant.core.presentation.incoming.action_contracts import ActionPurpose, ActionScope, ScreenDestination
-from compadre_assistant.core.presentation.incoming.events import ReplyAddress
 from compadre_assistant.core.presentation.incoming.ports import HandlerContext, IncomingResponse, ReplyAction, ResponseView
 from compadre_assistant.core.presentation.message_content import code_span, compose_content, text_content
 
@@ -38,6 +34,24 @@ def _members_view(*, update: bool = False) -> ResponseView:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class MemberTarget:
+    """Связывает показанный номер с членством и страницей списка."""
+
+    family_id: int
+    actor: FamilyMember
+    member: FamilyMember
+    number: int
+    page: int
+
+    def current(self, family_id: int, app_user_id: int, members: tuple[FamilyMember, ...]) -> FamilyMember | None:
+        """Проверяет семью, состав и поколения членства адресата и выбранного участника."""
+        if (self.family_id == family_id and self.actor.app_user_id == app_user_id
+                and self.actor in members and self.member in members):
+            return self.member
+        return None
+
+
 class MemberDisplayNames(Protocol):
     """Читает только отображаемые имена уже проверенных участников."""
 
@@ -47,26 +61,24 @@ class MemberDisplayNames(Protocol):
 
 
 class MembersView:
-    """Показывает страницы состава и проверяет короткие ссылки на участников."""
+    """Показывает страницы состава и проверяет выбранное членство."""
 
     def __init__(self, display_names: MemberDisplayNames) -> None:
         """Получает имена через предоставленный при сборке порт."""
         self._display_names = display_names
-        self._key = token_bytes(32)
 
     def show(
-        self, context: HandlerContext, address: ReplyAddress, family: Family,
+        self, context: HandlerContext, family: Family,
         members: tuple[FamilyMember, ...], page: int, *, show_commands: bool = False, update: bool = False,
     ) -> IncomingResponse:
         """Показывает состав семьи на запрошенной странице.
 
         Args:
             context: Допущенный профиль и ревизия семейного режима.
-            address: Исходный чат Telegram или VK.
             family: Семья, членство в которой проверено.
             members: Актуальный состав из семейного сценария.
             page: Номер страницы, начиная с единицы.
-            show_commands: Показать ручные команды вместо кнопок.
+            show_commands: Дополнить список точными командами для показанных участников.
             update: Обновить доставленный список по кнопке перелистывания.
 
         Returns:
@@ -102,18 +114,17 @@ class MembersView:
             name = names.get(member.app_user_id) or "Участник"
             role = "владелец" if member.is_owner else "участник"
             own_label = ", ты" if member.app_user_id == context.app_user.id else ""
-            reference = self._reference(context, address, family.id, actor, member)
-            command = f"{MEMBERS_COMMAND} {reference}"
             index = first + row + 1
+            command = f"{MEMBERS_COMMAND} {index}"
+            target = MemberTarget(family.id, actor, member, index, page)
             parts.extend((f"\n{index}. ", name, f" ({role}{own_label})"))
             if show_commands:
                 parts.extend((" — ", code_span(command)))
-                continue
             limit = min(layout.max_label_length, 30) if inline else 30
             label = f"{index}. {name}"
             if len(label) > limit:
                 label = label[:limit - 1] + "…"
-            actions.append(ReplyAction(label, command, row=row, purpose=ActionPurpose.SELECTION, pick_number=index))
+            actions.append(ReplyAction(label, command, row=row, purpose=ActionPurpose.SELECTION, action_target=target))
 
         links = [(label, destination) for label, destination in ((_PREVIOUS, page - 1), (_NEXT, page + 1))
                  if 1 <= destination <= total_pages]
@@ -124,12 +135,11 @@ class MembersView:
                 label, command = operation
                 parts.extend(("\n", label, " — ", code_span(command)))
             parts.extend(("\nВ меню семьи — ", code_span("/family"), "."))
-            return IncomingResponse(compose_content(*parts))
 
         row = len(visible)
         for label, destination in links:
             actions.append(ReplyAction(
-                label, f"{MEMBERS_COMMAND} page {destination} {family.id}", row=row,
+                label, f"{MEMBERS_COMMAND} page {destination}", row=row, action_target=family.id,
                 purpose=ActionPurpose.NAVIGATION, destination=ScreenDestination("family-members", destination),
             ))
             if layout.max_columns == 1:
@@ -138,7 +148,7 @@ class MembersView:
             row += 1
         if operation:
             label, command = operation
-            actions.append(ReplyAction(label, f"{command} {family.id}", row=row))
+            actions.append(ReplyAction(label, command, row=row, action_target=family.id))
             if layout.max_columns == 1:
                 row += 1
         actions.append(ReplyAction(
@@ -149,27 +159,26 @@ class MembersView:
         )
 
     def details(
-        self, context: HandlerContext, address: ReplyAddress, family: Family,
-        members: tuple[FamilyMember, ...], reference: str,
+        self, context: HandlerContext, family: Family,
+        members: tuple[FamilyMember, ...], target: MemberTarget,
     ) -> IncomingResponse:
         """Показывает детали участника и доступные по роли действия.
 
         Args:
             context: Проверенный профиль с ревизией режима и лимитами кнопок.
-            address: Исходный чат, к которому привязан выбор.
             family: Семья с подтверждённым членством исполнителя.
             members: Актуальный состав семьи.
-            reference: Короткий код участника.
+            target: Выбранный участник и исходная страница состава.
 
         Returns:
             Карточка участника либо подсказка открыть актуальный состав.
         """
-        member = self.resolve(context, address, family.id, members, reference)
+        member = target.current(family.id, context.app_user.id, members)
         if member is None:
             return IncomingResponse(
                 compose_content("Выбор участника устарел. ", _UNAVAILABLE),
                 suggested_actions=(ReplyAction(
-                    "Участники", f"{MEMBERS_COMMAND} open {family.id}", purpose=ActionPurpose.NAVIGATION,
+                    "Участники", MEMBERS_COMMAND, action_target=family.id, purpose=ActionPurpose.NAVIGATION,
                     destination=ScreenDestination("family-members", 1),
                 ),),
             )
@@ -179,48 +188,14 @@ class MembersView:
         available = ()
         if not member.is_owner and any(item.is_owner and item.app_user_id == context.app_user.id for item in members):
             available = ((_REMOVE, REMOVE_COMMAND), (_TRANSFER, TRANSFER_COMMAND))
-        actions = tuple(ReplyAction(label, f"{command} {reference}") for label, command in available) + (ReplyAction(
-            _BACK, f"{MEMBERS_COMMAND} open {family.id}", purpose=ActionPurpose.NAVIGATION,
-            destination=ScreenDestination("family-members", 1),
-        ),)
+        actions = tuple(ReplyAction(label, f"{command} {target.number}", action_target=target)
+                        for label, command in available)
+        back = ReplyAction(_BACK, f"{MEMBERS_COMMAND} page {target.page}", action_target=family.id,
+                           purpose=ActionPurpose.NAVIGATION, destination=ScreenDestination("family-members", target.page))
         if available:
             title += "\n" + ", ".join(label for label, _ in available)
-        return IncomingResponse(text_content(title), suggested_actions=actions, view=_members_view())
+        return IncomingResponse(text_content(title), suggested_actions=(*actions, back), view=_members_view())
 
     def display_name(self, member: FamilyMember) -> str:
         """Возвращает имя уже проверенного участника или нейтральную подпись."""
         return self._display_names((member.app_user_id,)).get(member.app_user_id) or "Участник"
-
-    def resolve(
-        self, context: HandlerContext, address: ReplyAddress, family_id: int,
-        members: tuple[FamilyMember, ...], reference: str,
-    ) -> FamilyMember | None:
-        """Находит участника по ссылке в том же чате, режиме и составе.
-
-        Args:
-            context: Текущий проверенный профиль и ревизия режима.
-            address: Исходный чат, где показан состав.
-            family_id: Актуальный идентификатор семьи.
-            members: Актуальный состав семьи.
-            reference: Короткий код из команды выбора.
-
-        Returns:
-            Участник либо None для неизвестной или устаревшей ссылки.
-        """
-        if len(reference) != 16 or not reference.isascii():
-            return None
-        actor = next(member for member in members if member.app_user_id == context.app_user.id)
-        return next((
-            member for member in members
-            if compare_digest(self._reference(context, address, family_id, actor, member), reference)
-        ), None)
-
-    def _reference(
-        self, context: HandlerContext, address: ReplyAddress, family_id: int, actor: FamilyMember, member: FamilyMember,
-    ) -> str:
-        # Даты вступления отличают прежнее членство исполнителя и цели от текущего.
-        scope = dumps((
-            actor.app_user_id, actor.joined_at.isoformat(), address.channel, address.chat_id, context.mode_revision, family_id,
-            member.app_user_id, member.joined_at.isoformat(),
-        )).encode("utf-8")
-        return urlsafe_b64encode(digest(self._key, scope, "sha256")[:12]).decode("ascii")

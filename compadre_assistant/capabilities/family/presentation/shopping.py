@@ -49,6 +49,15 @@ class ShoppingSelection(StrEnum):
 
 
 @dataclass(frozen=True, slots=True)
+class ShoppingTarget:
+    """Привязывает команду к открытому списку и выбранному товару."""
+
+    section_key: str
+    page: int
+    item_number: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ShoppingChoice:
     """Связывает ожидаемый номер с одной подтверждённой страницей выбора."""
 
@@ -250,28 +259,28 @@ def shopping_section_actions(section: ShoppingSection, *, from_selection: bool =
         чтобы определить страницу товаров с учётом вместимости клавиатуры.
     """
     page = section.ordinary_page
-    command = f"{SHOPPING_COMMAND} section {section.action_key}"
-    actions = [ReplyAction("Добавить", f"{command} add", scope=ActionScope.SECTION)]
+    target = ShoppingTarget(section.action_key, page)
+    actions = [ReplyAction("Добавить", ADD_COMMAND, action_target=target, scope=ActionScope.SECTION)]
     if section.needed_visible:
         for label, selection in (("Купить", ShoppingSelection.BUY), ("Удалить", ShoppingSelection.DELETE)):
             actions.append(ReplyAction(
-                label, f"{command} choose {selection} {page}", scope=ActionScope.SECTION,
+                label, f"/{selection}", action_target=target, scope=ActionScope.SECTION,
                 purpose=ActionPurpose.NAVIGATION, destination=ScreenDestination(f"shopping-{selection}"),
             ))
     if section.bought_visible:
-        actions.append(ReplyAction("Очистить купленное", f"{command} clear", scope=ActionScope.SECTION))
+        actions.append(ReplyAction("Очистить купленное", CLEAR_BOUGHT_COMMAND, action_target=target, scope=ActionScope.SECTION))
     for label, destination in _shopping_page_links(page, section.ordinary_last_page):
         actions.append(ReplyAction(
-            label, f"{command} page {destination}", scope=ActionScope.SECTION,
+            label, f"{SHOPPING_COMMAND} page {destination}", action_target=target, scope=ActionScope.SECTION,
             purpose=ActionPurpose.NAVIGATION, destination=ScreenDestination("shopping-list", destination),
         ))
     back_command, back_destination = (
         ("back", ScreenDestination("shopping-list", page)) if from_selection else
         ("home", ScreenDestination("family-home"))
     )
-    actions.append(ReplyAction("Назад", f"{command} {back_command}", scope=ActionScope.SECTION,
+    actions.append(ReplyAction("Назад", f"{SHOPPING_COMMAND} {back_command}", action_target=target, scope=ActionScope.SECTION,
                                purpose=ActionPurpose.NAVIGATION, destination=back_destination))
-    return tuple(actions)
+    return tuple(replace(action, menu_revision=f"{section.action_key}:{page}") for action in actions)
 
 
 def _shopping_page_links(page: int, last_page: int) -> tuple[tuple[str, int], ...]:
@@ -359,7 +368,7 @@ def shopping_list(
 def _selection_actions(
     section: ShoppingSection, page: ShoppingPage, selection: ShoppingSelection, layout: ActionLayoutLimits,
 ) -> tuple[ReplyAction, ...]:
-    command = f"{SHOPPING_COMMAND} click {section.action_key}"
+    target = ShoppingTarget(section.action_key, page.number)
     label_limit = layout.max_label_length or _TITLE_PREVIEW
     actions = []
     for row, (position, item) in enumerate(page.visible):
@@ -367,14 +376,14 @@ def _selection_actions(
         if len(label) > label_limit:
             label = label[:label_limit - 1] + "…"
         actions.append(ReplyAction(
-            label, f"{command} pick {page.number} {selection} {position} {item.number}", row=row,
-            purpose=ActionPurpose.SELECTION, pick_number=position,
+            label, f"/{selection} {position}", action_target=replace(target, item_number=item.number), row=row,
+            purpose=ActionPurpose.SELECTION,
         ))
     links = _shopping_page_links(page.number, page.last)
     row = len(page.visible)
     for label, destination in links:
         actions.append(ReplyAction(
-            label, f"{command} show {destination} {selection}", row=row,
+            label, f"{SHOPPING_COMMAND} {selection} {destination}", action_target=target, row=row,
             purpose=ActionPurpose.NAVIGATION, destination=ScreenDestination(f"shopping-{selection}", destination),
         ))
         if layout.max_columns == 1:
@@ -382,7 +391,7 @@ def _selection_actions(
     if links and layout.max_columns != 1:
         row += 1
     actions.append(ReplyAction(
-        "Назад", f"{command} show {section.ordinary_page} page", row=row,
+        "Назад", f"{SHOPPING_COMMAND} back", action_target=target, row=row,
         purpose=ActionPurpose.NAVIGATION, destination=ScreenDestination("shopping-list", section.ordinary_page),
     ))
     if page.visible:
