@@ -170,14 +170,14 @@ class ResponseActionSelectionTest(unittest.TestCase):
         now = [0.0]
         store = ResponseActionStore(ttl_seconds=10, max_entries=2, clock=lambda: now[0])
         with ThreadPoolExecutor(max_workers=4) as pool:
-            responses = list(pool.map(store.accept_callback_event, [self.event] * 8))
+            responses = list(pool.map(store.accept_action_event, [self.event] * 8))
         self.assertEqual(responses.count(True), 1)
-        self.assertTrue(store.accept_callback_event(replace(self.event, channel="vk")))
-        self.assertTrue(store.accept_callback_event(replace(self.event, chat_id="2002")))
-        self.assertTrue(store.accept_callback_event(self.event))
-        self.assertFalse(store.accept_callback_event(self.event))
+        self.assertTrue(store.accept_action_event(replace(self.event, channel="vk")))
+        self.assertTrue(store.accept_action_event(replace(self.event, chat_id="2002")))
+        self.assertTrue(store.accept_action_event(self.event))
+        self.assertFalse(store.accept_action_event(self.event))
         now[0] = 10
-        self.assertTrue(store.accept_callback_event(self.event))
+        self.assertTrue(store.accept_action_event(self.event))
 
     def test_mode_round_trip_and_access_change_reject_old_button(self):
         button = self.issue().bound_actions[0]

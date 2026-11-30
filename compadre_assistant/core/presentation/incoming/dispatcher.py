@@ -410,7 +410,7 @@ class IncomingMessageDispatcher:
         """Проверяет личный чат, допуск и адресную ссылку до явного входа по уведомлению.
 
         Returns:
-            ID возможности, зарегистрированная команда входа и команда её раздела.
+            ID возможности, команда входа и проверенная адресная ссылка.
             Устаревшая или чужая ссылка возвращает None.
         """
         parts = token.split(".")
@@ -424,9 +424,9 @@ class IncomingMessageDispatcher:
         if not isinstance(capability, NotificationEntryPort):
             return None
         command = capability.notification_destination(user.id, event.reply_address, parts[2])
-        if not command or self._registry.mode_command_owner(command.split()[0]) != capability.descriptor:
+        if not command or self._registry.by_command(command) is not capability:
             return None
-        return parts[1], capability.descriptor.entry.name, command
+        return parts[1], command, parts[2]
 
     def select_action(self, event: IncomingEvent, token: str, store: ResponseActionStore,
                       completion_handler: ChannelCompletionHandler | None = None,
@@ -501,7 +501,8 @@ class IncomingMessageDispatcher:
         # Для ручного выбора управляемой карточки владелец получает тот же
         # проверенный адрес, что и при нажатии кнопки на доставленном сообщении.
         source = entry.delivered_message_id if manual and entry.view is not None else event.callback_message_id
-        response = self.execute(replace(event, text=entry.command, images=(), callback_message_id=source),
+        response = self.execute(replace(event, text=entry.command, images=(), callback_message_id=source,
+                                        action_target=entry.action_target),
                                 completion_handler, menu_update_handler)
         return replace(response, preserve_source_actions=True) if managed_source or entry.view is not None else response
 
@@ -616,36 +617,42 @@ class IncomingMessageDispatcher:
         return "\n".join(lines)
 
     def _manual_screen_response(
-        self, event: IncomingEvent, parsed: ParsedChatCommand,
+        self, event: IncomingEvent, parsed: ParsedChatCommand | None,
         completion: ChannelCompletionHandler | None, menu_handler: CommandMenuUpdateHandler | None,
     ) -> IncomingResponse | None:
         """Разрешает ручной выбор и помощь по одному подтверждённому набору."""
         store = self._response_actions
         actions = ()
         context = None
-        if store is not None:
+        if store is not None and (self._profile_link_allowed(event) or self._group_action_address(event)):
             try:
                 context = self.action_context(event)
                 actions = store.screen_actions(event, context)
             except Exception:
                 LOGGER.warning("Could not verify manual screen context", exc_info=True)
 
+        command = parsed.command if parsed is not None else None
+        screen_request = command in (ChatCommand.SCREEN, ChatCommand.HELP)
+        entered = " ".join(event.text.split())
+        if not screen_request and not any(item.needs_target and item.public_command == entered for item in actions):
+            return None
+
         def hint(content: MessageContent) -> IncomingResponse:
             return IncomingResponse(content, preserve_source_actions=True, preserve_manual_screen=True,
                                     command_menu_delivery=SectionMenuDelivery.PRESERVE)
 
         if not actions:
-            if parsed.command == ChatCommand.HELP:
+            if command == ChatCommand.HELP:
                 return None
             return hint(text_content("Экран для выбора недоступен. Введи /help и открой нужный раздел."))
         commands: dict[str, BoundReplyAction] = {}
         action_number = 0
-        requested = " ".join(("/screen", *parsed.arguments.split())) if parsed.command == ChatCommand.SCREEN else None
+        requested = " ".join(("/screen", *parsed.arguments.split())) if command == ChatCommand.SCREEN else entered
         for action in actions:
-            if action.pick_number is not None:
-                name = f"/screen pick {action.pick_number}"
-            elif action.public_command:
+            if action.public_command:
                 name = action.public_command
+            elif action.pick_number is not None:
+                name = f"/screen pick {action.pick_number}"
             else:
                 action_number += 1
                 name = f"/screen action {action_number}"
@@ -664,7 +671,7 @@ class IncomingMessageDispatcher:
             if name in commands:
                 return hint(text_content("На экране неоднозначные варианты. Открой раздел заново."))
             commands[name] = action
-        if parsed.command == ChatCommand.HELP:
+        if command == ChatCommand.HELP:
             lines = [text_content("Доступные команды этого экрана")]
             previous_description = None
             for name, action in commands.items():
@@ -689,7 +696,7 @@ class IncomingMessageDispatcher:
                 if owner:
                     for section in owner.help.sections:
                         for item in section.commands:
-                            if item.name == name and (item.parameters or name not in direct):
+                            if item.name == name and item.usage not in direct:
                                 lines.append(compose_content("\n", code_span(item.usage), " — ", item.description))
             return hint(compose_content(*lines))
         selected = commands.get(requested)
@@ -698,6 +705,8 @@ class IncomingMessageDispatcher:
         if selected.url is not None:
             return hint(text_content(f"{selected.label}\n{selected.url}"))
         response = self.select_action(event, selected.token, store, completion, menu_handler, manual=True)
+        if response.callback_outcome is CallbackOutcome.ALREADY_SELECTED:
+            return hint(text_content("Это сообщение уже обработано. Для следующего выбора отправь новую команду."))
         if response.callback_outcome is not None:
             return hint(text_content("Выбор устарел. Введи /help и открой нужный раздел."))
         return response
@@ -742,10 +751,10 @@ class IncomingMessageDispatcher:
         from compadre_assistant.core.presentation.responses import format_incoming_message_result
 
         parsed = ParsedChatCommand.parse(event.text)
-        if parsed is not None and parsed.command in (ChatCommand.HELP, ChatCommand.SCREEN):
+        if event.text.startswith("/") and event.action_target is None:
             screen = self._manual_screen_response(event, parsed, completion_handler, menu_update_handler)
             if screen is not None:
-                return self._notification_help(event, screen) if parsed.command == ChatCommand.HELP else screen
+                return self._notification_help(event, screen) if parsed and parsed.command == ChatCommand.HELP else screen
 
         # Пока операция активна, не вызываем даже чтение меню с обновлением identity.
         if self._deferred_actions is not None:
@@ -933,12 +942,12 @@ class IncomingMessageDispatcher:
         """Сериализует ожидание чата, затем запускает независимый обычный маршрут."""
         with self._pending_inputs.lock(event.reply_address):
             if event.menu_choice:
-                command = self._resolve_menu_choice(event)
-                if command is None:
+                action = self._resolve_menu_choice(event)
+                if action is None:
                     return self.resume_navigation(event, IncomingResponse(text_content(
                         "Эта кнопка меню устарела. Выбери действие из актуального меню.",
                     ), preserve_manual_screen=True, preserve_source_actions=True))
-                event = replace(event, text=command, menu_choice=False)
+                event = replace(event, text=action.command, action_target=action.action_target, menu_choice=False)
             if busy := self._busy_response(event):
                 return busy
             result = self._route_pending_input(event, completion_handler)
@@ -962,7 +971,7 @@ class IncomingMessageDispatcher:
                 ), error)
         return result if result is not None else self._dispatch_message(event, completion_handler)
 
-    def _resolve_menu_choice(self, event: IncomingEvent) -> str | None:
+    def _resolve_menu_choice(self, event: IncomingEvent) -> ReplyAction | None:
         """Разрешает единственное точное совпадение подписи с актуальным меню."""
         if not is_private_chat_address(event.channel, event.external_user_id, event.chat_id):
             return None
@@ -974,7 +983,7 @@ class IncomingMessageDispatcher:
         matches = tuple(action for action in (menu.section_actions or ())
                         if not action.callback_in_menu and action.label == event.text
                         and action.menu_revision == event.menu_revision)
-        return matches[0].command if len(matches) == 1 and matches[0].command else None
+        return matches[0] if len(matches) == 1 and matches[0].command else None
 
     def _busy_response(self, event: IncomingEvent, *, allow_cancel: bool = True) -> IncomingResponse | None:
         """Ограничивает занятый чат, не меняя состояние и не запуская обычный маршрут."""
@@ -1715,7 +1724,8 @@ class IncomingMessageDispatcher:
             state = self._chat_mode_repository.get_state(key)
             try:
                 parts = event.text.strip().split(maxsplit=1)
-                result = entry.enter(context, event, parts[1] if len(parts) > 1 else "")
+                entry_context = replace(context, mode_revision=state.revision + 1) if event.action_target is not None else context
+                result = entry.enter(entry_context, event, parts[1] if len(parts) > 1 else "")
             except Exception as error:
                 LOGGER.exception(
                     "Capability entry failed: capability_id=%s",
@@ -1727,15 +1737,13 @@ class IncomingMessageDispatcher:
                                        _HELP_SCREEN_ACTION),
                 )
             # Одноразовый вход и ошибка никогда не заменяют прежний режим.
-            if (
-                result.response.error is None
-                and result.mode is CapabilityMode.ACTIVE
-            ):
-                self._chat_mode_repository.replace_if_revision(
-                    key, state.revision, entry.descriptor.capability_id
-                )
+            activated = (result.response.error is None and result.mode is CapabilityMode.ACTIVE
+                         and self._chat_mode_repository.replace_if_revision(
+                             key, state.revision, entry.descriptor.capability_id))
             response = result.response
-            return self._unavailable_view(event, response, response.view) if response.view is not None else response
+            if response.view is not None and (event.action_target is None or not activated):
+                return self._unavailable_view(event, response, response.view)
+            return response
         state = self._chat_mode_repository.get_state(key)
         active_access = personal.status(state.capability_id) if state.capability_id else None
         if active_access is not None and active_access.profile_allowed and not active_access.chat_allowed:

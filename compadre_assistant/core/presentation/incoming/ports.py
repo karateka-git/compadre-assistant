@@ -118,6 +118,8 @@ class ReplyAction:
     expose_command: bool = False  # Команда этой кнопки пригодна для дословного ручного ввода.
     url_revision: str | None = None  # Версия ограниченной по времени ссылки у владельца.
 
+    action_target: object | None = None  # Проверяемая владельцем цель, остаётся на сервере.
+
     def __post_init__(self) -> None:
         """Проверяет единственность цели и явный контекст нового перехода.
 
@@ -204,6 +206,7 @@ class BoundReplyAction:
     public_command: str | None = None  # Проверенная пользовательская команда для справки.
     url_revision: str | None = None
     confirmation_description: str = ""
+    needs_target: bool = False  # Ручная команда требует привязки доставленного действия.
 
 
 @dataclass(frozen=True, slots=True)
@@ -393,7 +396,7 @@ class NotificationEntryPort(Protocol):
     """Разрешает адресную кнопку фонового уведомления в команду раздела."""
 
     def notification_destination(self, app_user_id: int, address: ReplyAddress, reference: str) -> str | None:
-        """Возвращает команду своего режима после проверки получателя и ссылки."""
+        """Возвращает команду входа со своими аргументами после проверки адресата и ссылки."""
         ...
 
 

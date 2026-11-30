@@ -54,6 +54,7 @@ class RegisteredAction:
     delivered_message_id: str | None = None
     selected: bool = False
     screen_bound: bool = False  # Кнопка действует только на подтверждённом ручном экране.
+    action_target: object | None = None  # Серверные данные цели для проверки владельцем.
     section_revision: str | None = None  # Поколение данных раздела, например членство в семье.
 
 
@@ -140,25 +141,33 @@ class ResponseActionStore:
         self._views: dict[_ViewScope, _ViewSlot] = {}
         self._retirements: dict[_ViewOwner, tuple[int, float]] = {}
         self._menu_selections: dict[str, _MenuSelection] = {}
-        self._callback_events: dict[tuple[ReplyAddress, str | None, str], float] = {}
+        self._action_events: dict[tuple[ReplyAddress, str | None, str, bool], float] = {}
         self._generation = 0
         self._lock = RLock()
 
-    def accept_callback_event(self, event: IncomingEvent) -> bool:
-        """Резервирует уникальное событие канала до исполнения или подсказки."""
-        key = (event.reply_address, event.external_user_id, event.message_id)
+    def accept_action_event(self, event: IncomingEvent, *, manual: bool = False) -> bool:
+        """Резервирует ID до исполнения, раздельно для сообщений и callback канала.
+
+        Args:
+            event: Источник, автор и уникальный ID входящего события.
+            manual: Принимается ручная команда доставленного экрана.
+
+        Returns:
+            True при первом приёме события за срок жизни записи.
+        """
+        key = (event.reply_address, event.external_user_id, event.message_id, manual)
         with self._lock:
             now = self._clock()
-            while self._callback_events:
-                first = next(iter(self._callback_events))
-                if self._callback_events[first] > now:
+            while self._action_events:
+                first = next(iter(self._action_events))
+                if self._action_events[first] > now:
                     break
-                del self._callback_events[first]
-            if key in self._callback_events:
+                del self._action_events[first]
+            if key in self._action_events:
                 return False
-            if len(self._callback_events) >= self._limit:
-                del self._callback_events[next(iter(self._callback_events))]
-            self._callback_events[key] = now + self._ttl
+            if len(self._action_events) >= self._limit:
+                del self._action_events[next(iter(self._action_events))]
+            self._action_events[key] = now + self._ttl
             return True
 
     def remember_menu(self, origin: ReplyAddress, context: ActionContext, tokens: tuple[str, ...], *,
@@ -493,14 +502,15 @@ class ResponseActionStore:
                     self._entries[token] = RegisteredAction(
                         response_id, event.reply_address, event.external_user_id, context,
                         description.command, self._clock() + self._ttl, confirmation, action, view,
-                        screen_bound=screen_bound, section_revision=description.menu_revision,
+                        screen_bound=screen_bound, section_revision=description.menu_revision, action_target=description.action_target,
                     )
                 result.append(BoundReplyAction(
                     description.label, token, response_id, description.row,
                     description.scope, description.purpose, description.destination, description.url,
                     description.pick_number,
-                    description.command if description.expose_command or description.command in ("/help", "/cancel")
+                    description.command if description.action_target is not None or description.expose_command or description.command in ("/help", "/cancel")
                     else None, description.url_revision, confirmation.description if confirmation else "",
+                    description.action_target is not None,
                 ))
             return tuple(result)
 
@@ -559,6 +569,8 @@ class ResponseActionStore:
             # Справка читает текущий контекст. Она оставляет кнопки шага действующими.
             if entry.command.split(maxsplit=1)[0] == "/help" and entry.confirmation is None:
                 return entry
+            if manual and not self.accept_action_event(event, manual=True):
+                return CallbackOutcome.ALREADY_SELECTED
             selected_source = event.callback_message_id if context == entry.context else None
             if manual and entry.view is not None:
                 selected_source = entry.delivered_message_id

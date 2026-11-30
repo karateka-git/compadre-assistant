@@ -181,7 +181,7 @@ class ShoppingPageTest(unittest.TestCase):
         self.assertEqual([action.label for action in actions], [
             "Добавить", "Купить", "Удалить", "Очистить купленное", "Предыдущая страница", "Следующая страница", "Назад",
         ])
-        self.assertEqual(actions[1].command, f"/family_shopping section {section.action_key} choose buy 2")
+        self.assertEqual(actions[1].command, "/buy")
         self.assertIs(actions[1].purpose, ActionPurpose.NAVIGATION)
         self.assertEqual(actions[4].destination, ScreenDestination("shopping-list", 1))
         self.assertEqual(actions[5].destination, ScreenDestination("shopping-list", 3))
@@ -300,9 +300,9 @@ class TelegramFamilyShoppingTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn(f"Страница {page} из 3", text)
             await self._send("/help")
             help_text = self.bot.send_message.await_args.kwargs["text"]
-            self.assertIn(f"/screen pick {number}</code>", help_text)
+            self.assertIn(f"/family_expenses receipt {number}</code>", help_text)
             self.assertEqual("Далее →" in help_text, page < 3)
-            await self._send(f"/screen pick {number}")
+            await self._send(f"/family_expenses receipt {number}")
             receipt = self.bot.edit_message_text.await_args
             self.assertIn(f"Товар дня {day} — 100 ₽", receipt.kwargs["text"])
             await self._send("/help")
@@ -389,7 +389,7 @@ class TelegramFamilyShoppingTest(unittest.IsolatedAsyncioTestCase):
         await self._send("Морковь")
         self.assertIn("/help", self._menu())
         await self._send("/family_shopping page 2")
-        self.assertIn("12. Морковь", self.bot.send_message.await_args.kwargs["text"])
+        self.assertIn("12. Морковь", self.bot.edit_message_text.await_args.kwargs["text"])
 
     async def test_long_titles_in_list_and_selection(self) -> None:
         """Telegram показывает полное название в тексте и сохраняет выбор товара кнопкой."""
@@ -599,10 +599,10 @@ class TelegramFamilyShoppingTest(unittest.IsolatedAsyncioTestCase):
             text = self.bot.edit_message_text.await_args.kwargs["text"]
             self.assertIn("1. Хлеб\n2. Молоко", text)
             await self._send("/help")
-            self.assertIn("/screen pick 2", self.bot.send_message.await_args.kwargs["text"])
-            await self._send("/screen pick 2")
+            self.assertIn("/buy 2", self.bot.send_message.await_args.kwargs["text"])
+            await self._send("/buy 2")
             await self._send("/delete")
-            await self._send("/screen pick 1")
+            await self._send("/delete 1")
             self.assertNotIn("Хлеб", self.bot.edit_message_text.await_args.kwargs["text"])
             await self._send("/family_clear_bought")
             self.assertIn("Список покупок пуст", self.bot.send_message.await_args.kwargs["text"])
@@ -879,9 +879,9 @@ class VkFamilyShoppingTest(unittest.TestCase):
             self.assertIn(f"Страница {page} из 3", shown)
             self._send("/help")
             help_text = self.sent_messages[self.last_cmid]["text"]
-            self.assertIn(f"/screen pick {number} — ", help_text)
+            self.assertIn(f"/family_expenses receipt {number} — ", help_text)
             self.assertEqual(" — Далее" in help_text, page < 3)
-            self._send(f"/screen pick {number}")
+            self._send(f"/family_expenses receipt {number}")
             receipt = self._latest_edit()["message"]
             self.assertIn(f"Товар дня {day} — 100 ₽", receipt)
             by_help("Назад")
@@ -1023,7 +1023,7 @@ class VkFamilyShoppingTest(unittest.TestCase):
         self._notice(old_selection, "Действие уже выбрано")
         self.assertEqual(self._visible_menu(), current)
         self.assertTrue(any(label.startswith("5. ") for label in current))
-        self._single_reply(lambda: self._send("/family_expenses browse closed 1 0"), "Этот экран уже закрыт.",
+        self._single_reply(lambda: self._send("/family_expenses category 1"), "Этот экран уже закрыт.",
                            labels=["Расходы", "Помощь"])
         self._single_reply(lambda: self._menu_press("Расходы"), "Расходы семьи")
 
@@ -1129,7 +1129,7 @@ class VkFamilyShoppingTest(unittest.TestCase):
         self._expense_menu_edit("Настроить категории", cmid, "Категории семьи")
         page = self._expense_menu_edit("Далее", cmid, "Страница 2 из")
         menu = self._visible_menu()
-        help_reply = self._single_reply(lambda: self._menu_press("Помощь"), "/screen pick 5")
+        help_reply = self._single_reply(lambda: self._menu_press("Помощь"), "/family_expenses category 5")
         self.assertIn("5. ", page["message"])
         self.assertIn("Создать категорию", help_reply["message"])
         self.assertEqual(self._visible_menu(), menu)
@@ -1983,7 +1983,7 @@ class VkFamilyShoppingTest(unittest.TestCase):
             self.assertIn(f"{n}. Товар {n}", page["message"].splitlines())
             self.assertIn(f"{n}. Товар {n}", self._visible_menu())
         self.assertIn("Помощь", self._visible_menu())
-        self._send("/screen pick 8")
+        self._send("/buy 8")
         self.assertNotIn("8. Товар 8", self._latest_edit()["message"].splitlines())
         self._menu_press("Назад")
         self.assertIn("Куплено\n1. Товар 8", self.sent_messages[self.last_cmid]["text"])
@@ -2008,7 +2008,7 @@ class VkFamilyShoppingTest(unittest.TestCase):
             with self.subTest(typed=typed):
                 self._menu_press("Купить")
                 self.assertIn("11. Товар 11", self.sent_messages[self.last_cmid]["text"].splitlines())
-                help_reply = self._single_reply(lambda: self._send("/help"), "/screen pick 11")
+                help_reply = self._single_reply(lambda: self._send("/help"), "/buy 11")
                 if typed:
                     back = next(line.split(" — ")[0] for line in help_reply["message"].splitlines()
                                 if line.endswith(" — Назад"))
@@ -2030,8 +2030,8 @@ class VkFamilyShoppingTest(unittest.TestCase):
             self._send("/buy")
             self.assertIn("2. Молоко", self.sent_messages[self.last_cmid]["text"].splitlines())
             self.assertFalse(self._visible_menu())
-            self._single_reply(lambda: self._send("/help"), "/screen pick 2")
-            self._send("/screen pick 2")
+            self._single_reply(lambda: self._send("/help"), "/buy 2")
+            self._send("/buy 2")
             self.assertIn("1. Хлеб", self._latest_edit()["message"].splitlines())
             self._send("/family_shopping back")
             self.assertIn("Куплено\n1. Молоко", self.sent_messages[self.last_cmid]["text"])
@@ -2134,7 +2134,7 @@ class VkFamilyShoppingTest(unittest.TestCase):
         self._single_reply(lambda: self._menu_press("Купить"), "пришли номер товара")
         selection_cmid = self.last_cmid
         selection_menu = self._visible_menu()
-        self._single_reply(lambda: self._send("/help"), "/screen pick 1")
+        self._single_reply(lambda: self._send("/help"), "/buy 1")
         self.assertEqual(self._visible_menu(), selection_menu)
         self._send("1")
         edited = self._latest_edit()

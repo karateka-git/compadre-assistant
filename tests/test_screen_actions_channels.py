@@ -251,8 +251,9 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
         self.vk = ObservedVkClient()
         self.vk_menu = _create_vk_menu_update_handler(self.vk, logger=self.logger)
 
-    async def send(self, channel, text, *, chat="1001", menu=False, author=None, message_id=1):
+    async def send(self, channel, text, *, chat="1001", menu=False, author=None, message_id=None):
         """Передаёт сообщение реальному входному обработчику нужного канала."""
+        message_id = next(self.ids) if message_id is None else message_id
         author = author or chat
         if channel == "telegram":
             async def answer(value, **kwargs):
@@ -961,7 +962,7 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 async def action(label):
                     await self.send(channel, "/help")
                     help_text = self.last(channel)[0]
-                    matched = re.search(r"(/screen action \d+)(?:</code>)? — " + re.escape(label) + r"(?=\n|$)", help_text)
+                    matched = re.search(r"(/family_expenses [a-z0-9_ -]+)(?:</code>)? — " + re.escape(label) + r"(?=\n|$)", help_text)
                     self.assertIsNotNone(matched, help_text)
                     await self.send(channel, matched[1])
 
@@ -969,7 +970,7 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                     await self.send(channel, text)
                 await action("Настроить категории")
                 self.assertRegex(self.last(channel)[0], r"1\. [^\n]+")
-                await self.send(channel, "/screen pick 1")
+                await self.send(channel, "/family_expenses category 1")
                 await action("Назад")
                 await action("Назад")
                 await action("Добавить расход")
@@ -979,12 +980,12 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("сумму", self.last(channel)[0])
                 await self.send(channel, "450,50")
                 self.assertRegex(self.last(channel)[0], r"1\. [^\n]+")
-                await self.send(channel, "/screen pick 1")
+                await self.send(channel, "/family_expenses category 1")
                 self.assertIn("Такси — 450,50 ₽", self.last(channel)[0])
                 await action("Исправить")
                 await action("Позиции")
                 self.assertIn("1. Такси — 450,50 ₽", self.last(channel)[0])
-                await self.send(channel, "/screen pick 1")
+                await self.send(channel, "/family_expenses draft item 1")
                 await action("Сумма")
                 await self.send(channel, "480")
                 await action("Сохранить")
@@ -993,7 +994,7 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 await action("Найти товар")
                 await self.send(channel, "Такси")
                 self.assertIn("480 ₽", self.last(channel)[0])
-                await self.send(channel, "/screen pick 1")
+                await self.send(channel, "/family_expenses receipt 1")
                 self.assertIn("Такси — 480 ₽", self.last(channel)[0])
 
     async def test_family_buttons_help_and_membership_decisions_in_both_channels(self):
@@ -1029,7 +1030,7 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 create_token, invitation_id = self.inline_action(channel, "Создать код")
                 await self.choose_section(channel, "Помощь", "1001")
                 help_text = self.last(channel)[0]
-                self.assertRegex(help_text, r"/screen action \d+(?:</code>)? — Создать код")
+                self.assertRegex(help_text, r"/family_invite create(?:</code>)? — Создать код")
                 self.assertNotIn("/family_remove", help_text)
                 await self.send(channel, "/help")
                 self.assertEqual(help_text, self.last(channel)[0])
@@ -1052,10 +1053,10 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 else:
                     labels = self.bottom("1001")
                 self.assertTrue(any(label.startswith("2. ") for label in labels))
-                await self.send(channel, "/screen pick 2")
+                await self.send(channel, "/family_members 2")
                 remove_token, card_id = self.inline_action(channel, "Исключить")
                 await self.choose_section(channel, "Помощь", "1001")
-                self.assertRegex(self.last(channel)[0], r"/screen action \d+(?:</code>)? — Исключить")
+                self.assertRegex(self.last(channel)[0], r"/family_remove 2(?:</code>)? — Исключить")
                 self.assertNotIn("/family_invite", self.last(channel)[0])
                 await self.press(channel, remove_token, card_id)
                 self.assertIn("Подтверждение действует", self.last(channel)[0])
@@ -1105,7 +1106,7 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 await self.press(channel, *self.inline_action(channel, "Выключить возможность"), chat=chat)
                 self.assertNotRegex(self.last(channel)[0], r"/[a-z_]+")
                 self.assertIn("1. screens", self.last(channel)[0])
-                await self.send(channel, "/screen pick 1", chat=chat)
+                await self.send(channel, "/disable screens", chat=chat)
                 self.assertIn("выключена", self.last(channel)[0])
                 await self.choose_section(channel, "Помощь", chat)
                 help_text = self.last(channel)[0]
