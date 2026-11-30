@@ -54,6 +54,7 @@ class RegisteredAction:
     delivered_message_id: str | None = None
     selected: bool = False
     screen_bound: bool = False  # Кнопка действует только на подтверждённом ручном экране.
+    section_revision: str | None = None  # Поколение данных раздела, например членство в семье.
 
 
 @dataclass(frozen=True, slots=True)
@@ -492,7 +493,7 @@ class ResponseActionStore:
                     self._entries[token] = RegisteredAction(
                         response_id, event.reply_address, event.external_user_id, context,
                         description.command, self._clock() + self._ttl, confirmation, action, view,
-                        screen_bound=screen_bound,
+                        screen_bound=screen_bound, section_revision=description.menu_revision,
                     )
                 result.append(BoundReplyAction(
                     description.label, token, response_id, description.row,

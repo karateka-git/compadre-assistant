@@ -6,6 +6,7 @@ import random
 import time
 from collections import OrderedDict, deque
 from collections.abc import Callable
+from dataclasses import replace
 from functools import partial
 from hashlib import blake2s
 from random import randint
@@ -79,9 +80,15 @@ class VkRateLimitError(VkTransientError):
 def _send_vk_notification(client: VkApiClient, address: ReplyAddress, response: IncomingResponse) -> None:
     """Отправляет короткий анонс с кнопкой, проверяя подтверждение messages.send."""
     chunk, = render_vk_content(response.content)
+    # Сводка дополняет ранее доставленный экран. У копий кнопок сохраняются
+    # исходные токены, по которым ядро проверяет владельца и поколение выбора.
+    columns = max(1, (len(response.bound_actions) + 9) // 10)
+    buttons = tuple(replace(item, response_id="notification", row=index // columns)
+                    for index, item in enumerate(response.bound_actions))
+    keyboard = _vk_screen_menu(replace(response, bound_actions=buttons, manual_screen=True), True)
     try:
         result = client.send_message(peer_id=int(address.chat_id), text=chunk.text, format_data=chunk.format_data,
-                                     keyboard=_serialize_vk_inline_keyboard(response))
+                                     keyboard=keyboard)
     except VkRateLimitError as error:
         raise NotificationRetry(30) from error
     except VkApiRejection as error:

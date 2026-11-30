@@ -56,7 +56,7 @@ _EXIT_ACTION = ReplyAction(
 )
 
 
-def _family_actions(family: Family | None, *, expense_callback_revision: str | None = None) -> tuple[ReplyAction, ...]:
+def _family_actions(family: Family | None, *, membership_revision: str | None = None) -> tuple[ReplyAction, ...]:
     if family is None:
         return (
             ReplyAction("Создать семью", _CREATE, scope=ActionScope.SECTION),
@@ -66,12 +66,13 @@ def _family_actions(family: Family | None, *, expense_callback_revision: str | N
         )
     def entry(label: str, command: str, destination: ScreenDestination) -> ReplyAction:
         return ReplyAction(label, f"{command} open {family.id}", scope=ActionScope.SECTION,
-                           purpose=ActionPurpose.NAVIGATION, destination=destination)
+                           purpose=ActionPurpose.NAVIGATION, destination=destination,
+                           menu_revision=membership_revision)
 
     return (
         entry("Покупки", SHOPPING_COMMAND, ScreenDestination("shopping-list", 1)),
-        replace(expenses_action(family.id), callback_in_menu=expense_callback_revision is not None,
-                menu_revision=expense_callback_revision),
+        replace(expenses_action(family.id), callback_in_menu=membership_revision is not None,
+                menu_revision=membership_revision),
         entry("Участники", MEMBERS_COMMAND, ScreenDestination("family-members", 1)),
         entry("Пригласить", _INVITE, ScreenDestination("family-invite")),
         ReplyAction("Помощь", "/help", scope=ActionScope.SECTION),
@@ -201,7 +202,7 @@ class FamilyCapability(
             actions = self.section_actions(context.app_user, event.reply_address, context.mode_revision, None)
         if not any(action.command == "/help" for action in actions):
             actions = (*actions, HELP_SECTION_ACTION)
-        return replace(result, response=replace(response, suggested_actions=actions))
+        return replace(result, response=replace(response, suggested_actions=actions, manual_screen=True))
 
     def _handle(self, context: HandlerContext, event: IncomingEvent) -> CapabilityResult:
         parts = event.text.split(maxsplit=1)
@@ -325,20 +326,20 @@ class FamilyCapability(
             if family is None:
                 return _family_actions(None)
             section = self._shopping_sections.current(app_user_id, address, mode_revision, touch=False)
-            if section is None and address.channel != "vk":
-                return _family_actions(family)
             try:
                 actor = next(member for member in families.list_members(app_user_id, family.id)
                              if member.app_user_id == app_user_id)
             except FamilyAccessEnded:
                 return _family_actions(None)
-            callback_revision = actor.joined_at.isoformat() if address.channel == "vk" else None
+            membership_revision = actor.joined_at.isoformat()
             if section is None:
+                if address.channel != "vk":
+                    return _family_actions(family, membership_revision=membership_revision)
                 expenses = self._expense_entry.section_menu(address, mode_revision,
                                                             ExpenseAccess(family.id, app_user_id, actor.joined_at))
-                return expenses or _family_actions(family, expense_callback_revision=callback_revision)
+                return expenses or _family_actions(family, membership_revision=membership_revision)
             if not section.matches(family.id, actor.joined_at):
-                return _family_actions(family, expense_callback_revision=callback_revision)
+                return _family_actions(family, membership_revision=membership_revision)
         return shopping_section_actions(section, from_selection=section.selection_shown.is_set())
 
     def reply_action_recovery(
@@ -428,7 +429,7 @@ class FamilyCapability(
             else:
                 question, label = f"Передать роль владельца семьи «{family.name}» участнику «{name}»?", "Передать роль"
         pending = self._confirmations.begin(
-            context, address, command.removeprefix("/family_"), family.id, actor, target, label,
+            context, address, command.removeprefix("/family_"), family.id, actor, target, label, question,
         )
         return IncomingResponse(text_content(
             f"{question}\n\nПодтверждение действует 10 минут.",
@@ -590,20 +591,23 @@ class FamilyCapability(
         )
         return IncomingResponse(compose_content(
             f"Пришли {label}. На ввод 10 минут. Отменить ввод можно кнопкой «Отмена».",
-        ), suggested_actions=(CANCEL_SECTION_ACTION,), command_menu_delivery=SectionMenuDelivery.RECONCILE)
+        ), suggested_actions=(CANCEL_SECTION_ACTION, HELP_SECTION_ACTION), manual_screen=True,
+            command_menu_delivery=SectionMenuDelivery.RECONCILE)
 
     @staticmethod
     def _retry_input(answer: str) -> PendingInputResult:
         return PendingInputResult(IncomingResponse(compose_content(
             answer, " Для отмены нажми «Отмена».",
-        ), suggested_actions=(CANCEL_SECTION_ACTION,)), PendingInputOutcome.RETRY)
+        ), suggested_actions=(CANCEL_SECTION_ACTION, HELP_SECTION_ACTION), manual_screen=True), PendingInputOutcome.RETRY)
 
     @staticmethod
     def _home(family: Family | None, *, prefix: str = "") -> IncomingResponse:
         introduction = prefix + "\n\n" if prefix else ""
         title = "Семья" if family is None else f"Семья «{family.name}»"
+        actions = _family_actions(family)
         return IncomingResponse(
-            text_content(introduction + title), suggested_actions=_family_actions(family),
+            text_content(introduction + title + "\n" + ", ".join(action.label for action in actions)),
+            suggested_actions=actions, manual_screen=True,
             command_menu_delivery=SectionMenuDelivery.RECONCILE, close_managed_views=True,
         )
 
@@ -999,13 +1003,9 @@ class FamilyCapability(
             "family-invite", unavailable=text_content("Открой приглашение заново."),
             cleanup_previous=True, action_scope=ActionScope.SCREEN,
         )
-        layout = context.action_layout
         if action == "open":
             title = f"Приглашение в семью «{family.name}»"
-            if layout.selection_capacity() < 2 or layout.max_label_length < len("Создать код"):
-                return IncomingResponse(text_content(title + "\n\nКнопки недоступны. Открой помощь для ручного управления."),
-                                        suggested_actions=(HELP_SECTION_ACTION,))
-            return IncomingResponse(text_content(title), suggested_actions=(
+            return IncomingResponse(text_content(title + "\nСоздай одноразовый код для приглашения участника."), suggested_actions=(
                 ReplyAction("Создать код", f"{_INVITE} create {family.id}"),
                 ReplyAction("Назад", "/family", purpose=ActionPurpose.NAVIGATION,
                             destination=ScreenDestination("family-home")),
@@ -1024,11 +1024,6 @@ class FamilyCapability(
             f"Приглашение в семью «{issued.family.name}»\n\nКод: ", code_span(issued.code),
             f"\nДействует до {deadline}. По коду можно вступить один раз.",
         )
-        if not layout.selection_capacity() or layout.max_label_length < len("Назад"):
-            return IncomingResponse(
-                compose_content(*parts, "\n\nКнопки недоступны. Открой помощь для ручного управления."),
-                suggested_actions=(HELP_SECTION_ACTION,),
-            )
         return IncomingResponse(compose_content(*parts), suggested_actions=(
             ReplyAction("Назад", f"{_INVITE} open {issued.family.id}", purpose=ActionPurpose.NAVIGATION,
                         destination=ScreenDestination("family-invite")),

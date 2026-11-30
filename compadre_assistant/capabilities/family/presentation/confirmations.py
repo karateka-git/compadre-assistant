@@ -36,7 +36,7 @@ class MemberConfirmations:
 
     def begin(
         self, context: HandlerContext, address: ReplyAddress, operation: str, family_id: int,
-        actor: FamilyMember, target: FamilyMember | None, label: str,
+        actor: FamilyMember, target: FamilyMember | None, label: str, description: str,
     ) -> PendingConfirmation:
         """Заменяет запрос этого профиля в исходном чате новым подтверждением.
 
@@ -48,6 +48,7 @@ class MemberConfirmations:
             actor: Проверенное членство исполнителя.
             target: Проверенное членство цели, когда она требуется.
             label: Подпись кнопки согласия.
+            description: Объект и последствия решения для списка подтверждений.
 
         Returns:
             Адресное подтверждение для общего меню и кнопок.
@@ -62,7 +63,7 @@ class MemberConfirmations:
             f"family:{operation}:{confirmation_id}:{_VERSION}:{decision}", button,
             f"/confirm family {operation} {confirmation_id} {_VERSION} {decision}",
         ) for decision, button in (("yes", label), ("no", "Отменить")))
-        confirmation = PendingConfirmation("family", operation, confirmation_id, _VERSION, address, actions)
+        confirmation = PendingConfirmation("family", operation, confirmation_id, _VERSION, address, actions, description)
         with self._lock:
             now = monotonic()
             self._pending = {key: value for key, value in self._pending.items() if now < value.expires_at}

@@ -104,17 +104,44 @@ class SQLiteShoppingBatchRepository(ShoppingBatchRepository):
 
     def finish(self, batch: ShoppingBatch, retry_at: datetime | None = None) -> None:
         """Освобождает подборку после подтверждённого отказа либо удаляет завершённую."""
+        with self._connection:
+            self._finish_attempt(batch, retry_at)
+
+    def _finish_attempt(self, batch: ShoppingBatch, retry_at: datetime | None = None) -> bool:
         condition = """WHERE id = ? AND family_id = ? AND recipient_id = ? AND dispatching = 1
                        AND EXISTS (SELECT 1 FROM family_members WHERE family_id = ? AND app_user_id = ?
                                    AND joined_at = ?)"""
         key = (batch.id, batch.family_id, batch.recipient_id, batch.family_id, batch.recipient_id,
                batch.joined_at.isoformat())
+        if retry_at is None:
+            cursor = self._connection.execute("DELETE FROM family_shopping_batches " + condition, key)
+        else:
+            cursor = self._connection.execute("UPDATE family_shopping_batches SET dispatching = 0, retry_at = ? "
+                                              + condition, (retry_at.astimezone(UTC).isoformat(), *key))
+        return cursor.rowcount == 1
+
+    def mark_delivered(self, batch: ShoppingBatch, channel: str, chat_id: str) -> None:
+        """Атомарно закрывает подтверждённую попытку и сохраняет адрес ручного входа."""
         with self._connection:
-            if retry_at is None:
-                self._connection.execute("DELETE FROM family_shopping_batches " + condition, key)
-            else:
-                self._connection.execute("UPDATE family_shopping_batches SET dispatching = 0, retry_at = ? "
-                                         + condition, (retry_at.astimezone(UTC).isoformat(), *key))
+            if self._finish_attempt(batch):
+                self._connection.execute(
+                    """INSERT INTO family_shopping_notice_receipts
+                       (recipient_id, channel, chat_id, family_id, joined_at, batch_id)
+                       VALUES (?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(recipient_id, channel, chat_id) DO UPDATE SET
+                         family_id = excluded.family_id, joined_at = excluded.joined_at, batch_id = excluded.batch_id""",
+                    (batch.recipient_id, channel, chat_id, batch.family_id, batch.joined_at.isoformat(), batch.id),
+                )
+
+    def delivered_batch(self, recipient_id: int, channel: str, chat_id: str) -> ShoppingBatch | None:
+        """Восстанавливает доставленную сводку по адресу и действующему членству."""
+        row = self._connection.execute(
+            """SELECT r.batch_id AS id, r.family_id, r.recipient_id, r.joined_at
+               FROM family_shopping_notice_receipts r JOIN family_members m
+                 ON m.family_id = r.family_id AND m.app_user_id = r.recipient_id AND m.joined_at = r.joined_at
+               WHERE r.recipient_id = ? AND r.channel = ? AND r.chat_id = ?""", (recipient_id, channel, chat_id),
+        ).fetchone()
+        return _batch_from_dto(ShoppingBatchDto(**dict(row))) if row else None
 
     def current_items(self, batch: ShoppingBatch) -> tuple[ShoppingItem, ...]:
         """Проверяет все поля адреса и возвращает только актуальную часть подборки."""

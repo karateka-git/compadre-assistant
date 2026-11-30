@@ -154,9 +154,11 @@ class IncomingMessageDispatcher:
         deferred_access: Callable[[IncomingEvent, int, str, str | None], bool] | None = None,
         deferred_menu_refresh: Callable[[ReplyAddress], None] | None = None,
         response_actions: ResponseActionStore | None = None,
+        notification_actions: Callable[[int, ReplyAddress], tuple[BoundReplyAction, ...]] | None = None,
     ) -> None:
         """Внедряет общий реестр и repositories независимого профиля."""
         self._pending_inputs = pending_inputs or PendingInputStore()
+        self._notification_actions = notification_actions
         self._deferred_actions = deferred_actions
         self._deferred_access = deferred_access
         self._deferred_menu_refresh = deferred_menu_refresh
@@ -354,7 +356,14 @@ class IncomingMessageDispatcher:
             if response.manual_screen:
                 # Одна цель может прийти от раздела и от карточки, в том числе «Помощь».
                 unique = {}
+                section_revisions = {}
+                if any(item.scope == ActionScope.SECTION and item.purpose == ActionPurpose.NAVIGATION
+                       for item in descriptions):
+                    section_revisions = {item.command: item.menu_revision
+                                         for item in (self._reply_section_actions(event) or ()) if item.menu_revision}
                 for description, confirmation, decision in actions:
+                    if description.command in section_revisions:
+                        description = replace(description, menu_revision=section_revisions[description.command])
                     if description.command.split(" ", 1)[0] in PROFILE_COMMANDS:
                         description = replace(description, expose_command=True)
                     unique.setdefault((description.command, description.url, description.pick_number),
@@ -468,6 +477,10 @@ class IncomingMessageDispatcher:
         try:
             if self.action_context(event) != entry.context:
                 return rejected()
+            if entry.section_revision is not None and not any(
+                    item.command == entry.command and item.menu_revision == entry.section_revision
+                    for item in self._reply_section_actions(event) or ()):
+                return (rejected() if manual else IncomingResponse.for_callback(CallbackOutcome.STALE_MENU))
             if entry.confirmation is not None:
                 snapshot = self._action_confirmations(event)
                 if snapshot.status != "complete" or not any(
@@ -640,6 +653,8 @@ class IncomingMessageDispatcher:
                 lines.append(compose_content("\n", code_span(name), " — ", action.label))
             pending = self._pending_for_event(event)
             direct = set(commands)
+            if pending is not None and pending.value_label:
+                lines.append(text_content(f"\nОжидается {pending.value_label}. Отправь значение следующим сообщением."))
             if pending is not None and pending.owner_id == "core" and pending.retry_command:
                 direct.add(pending.retry_command)
             for command in ChatCommand:
@@ -656,6 +671,27 @@ class IncomingMessageDispatcher:
         if response.callback_outcome is not None:
             return hint(text_content("Выбор устарел. Введи /help и открой нужный раздел."))
         return response
+
+    def notification_actions_for(self, event: IncomingEvent) -> tuple[BoundReplyAction, ...]:
+        """Находит подтверждённые доставки личного чата с актуальным доступом к возможности."""
+        if self._notification_actions is None or not self._profile_link_allowed(event):
+            return ()
+        try:
+            known = self._user_identity_service.find_known_private_chat(event.channel, event.chat_id)
+            if known is None or known[1].external_user_id != event.external_user_id:
+                return ()
+            return tuple(action for action in self._notification_actions(known[0].id, event.reply_address)
+                         if action.public_command and self.notification_destination(event, action.token) is not None)
+        except Exception:
+            LOGGER.exception("Could not read delivered notification actions")
+            return ()
+
+    def _notification_help(self, event: IncomingEvent, response: IncomingResponse) -> IncomingResponse:
+        """Добавляет в помощь входы из доставленных и всё ещё актуальных уведомлений."""
+        lines = []
+        for action in self.notification_actions_for(event):
+            lines.extend(("\n", code_span(action.public_command), " — ", action.label))
+        return replace(response, content=compose_content(response.content, *lines)) if lines else response
 
     def execute(
         self,
@@ -679,7 +715,7 @@ class IncomingMessageDispatcher:
         if parsed is not None and parsed.command in (ChatCommand.HELP, ChatCommand.SCREEN):
             screen = self._manual_screen_response(event, parsed, completion_handler, menu_update_handler)
             if screen is not None:
-                return screen
+                return self._notification_help(event, screen) if parsed.command == ChatCommand.HELP else screen
 
         # Пока операция активна, не вызываем даже чтение меню с обновлением identity.
         if self._deferred_actions is not None:
@@ -871,7 +907,7 @@ class IncomingMessageDispatcher:
                 if command is None:
                     return self.resume_navigation(event, IncomingResponse(text_content(
                         "Эта кнопка меню устарела. Выбери действие из актуального меню.",
-                    )))
+                    ), preserve_manual_screen=True, preserve_source_actions=True))
                 event = replace(event, text=command, menu_choice=False)
             if busy := self._busy_response(event):
                 return busy
@@ -1778,7 +1814,7 @@ class IncomingMessageDispatcher:
         common_screen = mode_id is None or (pending is not None and pending.owner_id == "core")
         actions = (main_actions(personal, pending, allow_link=self._profile_link_allowed(event))
                    if common_screen else section_actions or ())
-        return replace(response, suggested_actions=actions, preserve_source_actions=True)
+        return self._notification_help(event, replace(response, suggested_actions=actions, preserve_source_actions=True))
 
     def command_menu(self, event: IncomingEvent) -> CommandMenu:
         """Возвращает актуальное меню чата, не публикуя и не выполняя его.

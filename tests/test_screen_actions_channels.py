@@ -746,13 +746,28 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("Новых позиций: 20.", text)
                 self.assertIn("Продукт 01, Продукт 02, Продукт 03, Продукт 04, Продукт 05 и ещё 15", text)
                 self.assertEqual(text.count("Продукт"), 5)
-                token = dict(actions)["Открыть покупки"]
+                token, message_id = self.inline_action(recipient, "Открыть покупки")
+                if recipient == "vk":
+                    self.assertFalse(actions)
+                    self.assertTrue({"Профиль", "Изменить имя", "Открыть покупки"} <= self.bottom(chat).keys())
                 await self.send(recipient, "/help", chat=chat)
                 self.assertIn("/connect", self.last(recipient)[0])
-                await self.press(recipient, token, message_id, chat=chat)
+                self.assertIn("/family shopping", self.last(recipient)[0])
+                if recipient == "telegram":
+                    await self.press(recipient, token, message_id, chat=chat)
+                else:
+                    await self.choose_section(recipient, "Изменить имя", chat)
+                    self.assertIn("Пришли новое имя профиля", self.last(recipient)[0])
+                    await self.send(recipient, "/family shopping", chat=chat)
                 self.assertIn("10. Продукт 10", self.last(recipient)[0])
                 await self.send(recipient, "/family_shopping page 2", chat=chat)
                 self.assertIn("20. Продукт 20", self.last(recipient)[0])
+                await self.send(recipient, "/settings", chat=chat)
+                if recipient == "telegram":
+                    await self.send(recipient, "/family shopping", chat=chat)
+                else:
+                    await self.press(recipient, token, 0, chat=chat)
+                self.assertIn("10. Продукт 10", self.last(recipient)[0])
 
     async def test_family_buttons_help_and_membership_decisions_in_both_channels(self):
         """Проходит семью без команд, сохраняя исходные кнопки при открытии справки."""
@@ -787,7 +802,7 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 create_token, invitation_id = self.inline_action(channel, "Создать код")
                 await self.choose_section(channel, "Помощь", "1001")
                 help_text = self.last(channel)[0]
-                self.assertIn("/family_invite", help_text)
+                self.assertRegex(help_text, r"/screen action \d+(?:</code>)? — Создать код")
                 self.assertNotIn("/family_remove", help_text)
                 await self.send(channel, "/help")
                 self.assertEqual(help_text, self.last(channel)[0])
@@ -808,12 +823,12 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 if channel == "telegram":
                     labels = dict(self.last(channel)[1])
                 else:
-                    keyboard = next(event[2] for event in reversed(self.vk.events) if event[2] and event[2]["inline"])
-                    labels = {button["action"]["label"] for row in keyboard["buttons"] for button in row}
-                await inline(next(label for label in labels if label.startswith("2. ")))
+                    labels = self.bottom("1001")
+                self.assertTrue(any(label.startswith("2. ") for label in labels))
+                await self.send(channel, "/screen pick 2")
                 remove_token, card_id = self.inline_action(channel, "Исключить")
                 await self.choose_section(channel, "Помощь", "1001")
-                self.assertIn("/family_remove", self.last(channel)[0])
+                self.assertRegex(self.last(channel)[0], r"/screen action \d+(?:</code>)? — Исключить")
                 self.assertNotIn("/family_invite", self.last(channel)[0])
                 await self.press(channel, remove_token, card_id)
                 self.assertIn("Подтверждение действует", self.last(channel)[0])
@@ -821,8 +836,8 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 check_reply("1001")
                 await self.choose_section(channel, "Помощь", "1001")
                 help_text = self.last(channel)[0]
-                for decision in ("yes", "no"):
-                    self.assertRegex(help_text, rf"/confirm family remove \d+ \d+ {decision}")
+                for decision in ("Исключить", "Отменить"):
+                    self.assertRegex(help_text, rf"/screen action \d+(?:</code>)? — {decision}")
                 self.assertNotIn("/confirm family close", help_text)
                 await self.send(channel, "/help")
                 self.assertEqual(help_text, self.last(channel)[0])

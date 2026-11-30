@@ -29,6 +29,12 @@ def shopping_reference(family_id: int, recipient_id: int, joined_at: datetime, a
     return sha256(dumps(identity).encode()).hexdigest()[:32]
 
 
+def _open_shopping(batch: ShoppingBatch, address: ReplyAddress) -> BoundReplyAction:
+    reference = shopping_reference(batch.family_id, batch.recipient_id, batch.joined_at, address)
+    return BoundReplyAction("Открыть покупки", f"notice.family.{reference}", str(batch.id),
+                            public_command="/family shopping")
+
+
 def shopping_notification(
     batch: ShoppingBatch, items: tuple[ShoppingItem, ...], names: Mapping[int, str | None], address: ReplyAddress,
 ) -> IncomingResponse:
@@ -49,10 +55,9 @@ def shopping_notification(
     preview = ", ".join(titles)
     if len(items) > len(titles):
         preview += f" и ещё {len(items) - len(titles)}"
-    reference = shopping_reference(batch.family_id, batch.recipient_id, batch.joined_at, address)
-    action = BoundReplyAction("Открыть покупки", f"notice.family.{reference}", str(batch.id))
+    action = _open_shopping(batch, address)
     return IncomingResponse(text_content(f"🛒 Покупки · {who}\nНовых позиций: {len(items)}.\n" +
-                                         preview), bound_actions=(action,))
+                                         preview + "\nОткрыть покупки: /family shopping"), bound_actions=(action,))
 
 
 class ShoppingNotifications(NotificationSource):
@@ -64,6 +69,12 @@ class ShoppingNotifications(NotificationSource):
         """Принимает фабрику очереди семейного модуля и чтение отображаемых имён."""
         self._open_queue = open_queue
         self._names = names
+
+    def delivered_actions(self, user_id: int, address: ReplyAddress) -> tuple[BoundReplyAction, ...]:
+        """Восстанавливает вход из сводки действующего участника только в чате доставки."""
+        with self._open_queue() as queue:
+            batch = queue.delivered_batch(user_id, address.channel, address.chat_id)
+        return (_open_shopping(batch, address),) if batch else ()
 
     def dispatch(self, channel: str, now: datetime, route: NotificationRoute, send: NotificationDelivery) -> None:
         """Передаёт актуальные сводки в личные диалоги через интерфейс ядра.
@@ -107,4 +118,4 @@ class ShoppingNotifications(NotificationSource):
                     # API мог уже принять сообщение. Запись попытки переживёт рестарт.
                     logging.getLogger(__name__).exception("Shopping notification result unknown: batch=%s", batch.id)
                 else:
-                    queue.finish(batch)
+                    queue.mark_delivered(batch, address.channel, address.chat_id)

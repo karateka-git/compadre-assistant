@@ -1061,10 +1061,8 @@ class VkFamilyShoppingTest(unittest.TestCase):
         family = self._single_reply(lambda: self._send("Дом"), "Семья «Дом»")
         rows = json.loads(family["keyboard"])["buttons"]
         keyboard = {button["action"]["label"]: button["action"]["type"] for row in rows for button in row}
-        self.assertEqual(keyboard, {
-            "Покупки": "text", "Расходы": "callback", "Участники": "text", "Пригласить": "text",
-            "Помощь": "text", "Выйти из режима": "text",
-        })
+        self.assertEqual(keyboard, dict.fromkeys(
+            ("Покупки", "Расходы", "Участники", "Пригласить", "Помощь", "Выйти из режима"), "callback"))
         payload = json.loads(self._visible_menu()["Расходы"])
         self.assertEqual(set(payload), {"token"})
         first = payload["token"]
@@ -1104,8 +1102,8 @@ class VkFamilyShoppingTest(unittest.TestCase):
                                              actor_joined_at=datetime.fromisoformat(member["joined_at"]))
         self._notice(last, "Это меню уже устарело")
 
-    def test_expense_entry_button_type_change_republishes_menu(self) -> None:
-        """Та же команда и подпись заново доставляются при переходе от текста к callback."""
+    def test_screen_entry_keeps_callbacks_when_section_supports_text(self) -> None:
+        """Доставленный экран сохраняет адресное нажатие при текстовом каталоге раздела."""
         section_actions = FamilyCapability.section_actions
 
         def text_menu(capability, *args):
@@ -1115,9 +1113,9 @@ class VkFamilyShoppingTest(unittest.TestCase):
             self._send("/family")
             self._send("/family_create")
             self._send("Дом")
-            self.assertTrue(json.loads(self._visible_menu()["Расходы"])["menu"])
+            token = json.loads(self._visible_menu()["Расходы"])["token"]
         self._send("/help")
-        self.assertEqual(set(json.loads(self._visible_menu()["Расходы"])), {"token"})
+        self.assertEqual(json.loads(self._visible_menu()["Расходы"]), {"token": token})
 
     def test_expense_help_restores_page_and_preserves_input_until_its_deadline(self) -> None:
         """VK возвращает исходную страницу и принимает значение из справки в прежний срок."""
@@ -2047,10 +2045,13 @@ class VkFamilyShoppingTest(unittest.TestCase):
         self._single_reply(lambda: self._menu_press("Создать семью"), "Пришли название семьи", labels=["Отмена", "Помощь"])
         self._single_reply(lambda: self._send("Дом"), "Семья «Дом»", labels=home)
         roster = self._single_reply(lambda: self._menu_press("Участники"), "Участники семьи «Дом»")
-        self.assertEqual(self._visible_menu().keys(), set(home))
-        self.assertIn("Закрыть семью", self._actions(roster))
+        self.assertFalse(json.loads(roster["keyboard"])["inline"])
+        self.assertIn("Закрыть семью", self._visible_menu())
+        self._menu_press("Назад")
         invitation = self._single_reply(lambda: self._menu_press("Пригласить"), "Приглашение в семью «Дом»")
-        self.assertEqual(list(self._actions(invitation)), ["Создать код", "Назад"])
+        self.assertFalse(json.loads(invitation["keyboard"])["inline"])
+        self.assertEqual(list(self._visible_menu()), ["Создать код", "Назад", "Помощь"])
+        self._menu_press("Назад")
         self._single_reply(lambda: self._menu_press("Покупки"), "Список покупок пуст", labels=shopping)
         empty = self._single_reply(lambda: self._send("/buy"), "В «Нужно купить» пока ничего нет.")
         self.assertNotIn("/add", empty["message"])
@@ -2060,14 +2061,14 @@ class VkFamilyShoppingTest(unittest.TestCase):
         self._single_reply(lambda: self._menu_press("Отмена"), "Ввод отменён", labels=shopping)
         self._single_reply(lambda: self._menu_press("Назад"), "Семья «Дом»", labels=home)
         confirmation = self._single_reply(lambda: self._send("/family_close"), "Подтверждение действует")
-        self.assertEqual(list(self._actions(confirmation)), ["Закрыть семью", "Отменить"])
-        self._single_reply(lambda: self._press(self._actions(confirmation)["Отменить"], self.last_cmid), "Действие отменено")
+        self.assertFalse(json.loads(confirmation["keyboard"])["inline"])
+        self.assertEqual(list(self._visible_menu()), ["Закрыть семью", "Отменить", "Помощь"])
+        self._single_reply(lambda: self._menu_press("Отменить"), "Действие отменено")
         self._single_reply(lambda: self._menu_press("Выйти из режима"), "Режим этого чата завершён")
         self._single_reply(lambda: self._send("/family"), "Семья «Дом»", labels=home)
 
-    def test_shopping_to_invitation_and_members_keeps_inline_actions_with_new_bottom_menu(self) -> None:
-        """VK возвращает нижнее меню семьи вместе с подтверждёнными кнопками нового экрана."""
-        home = ["Покупки", "Расходы", "Участники", "Пригласить", "Помощь", "Выйти из режима"]
+    def test_shopping_to_invitation_and_members_replaces_bottom_menu(self) -> None:
+        """VK публикует содержательный экран и все его действия в единственном сообщении."""
         self._send("/family")
         self._send("/family_create")
         self._send("Дом")
@@ -2076,23 +2077,19 @@ class VkFamilyShoppingTest(unittest.TestCase):
             ("/family_members", "Участники семьи «Дом»", ["1. Лена", "Закрыть семью", "Назад"]),
         ):
             with self.subTest(command=command):
-                self._menu_press("Покупки")
+                self._send("/family_shopping")
                 self.assertEqual(list(self._visible_menu()), ["Добавить", "Назад", "Помощь"])
                 previous = len(self.calls)
                 self._send(command)
                 sent = [params for method, params in self.calls[previous:] if method == "messages.send"]
-                self.assertEqual(len(sent), 2)
+                self.assertEqual(len(sent), 1)
                 self.assertIn(title, sent[0]["message"])
-                actions = self._actions(sent[0])
-                self.assertEqual(list(actions), inline_labels)
-                self.assertIn("Помощь", sent[1]["message"])
-                self.assertNotIn("/help", sent[1]["message"])
-                self.assertEqual(list(self._visible_menu()), home)
-                source = next(cmid for cmid, message in reversed(self.sent_messages.items()) if title in message["text"])
+                self.assertFalse(json.loads(sent[0]["keyboard"])["inline"])
+                self.assertEqual(list(self._visible_menu()), [*inline_labels, "Помощь"])
                 if command == "/family_invite":
-                    self._single_reply(lambda: self._press(actions["Создать код"], source), "Код:")
+                    self._single_reply(lambda: self._menu_press("Создать код"), "Код:")
                 else:
-                    self._single_reply(lambda: self._press(actions["1. Лена"], source), "Владелец семьи «Дом».")
+                    self._single_reply(lambda: self._menu_press("1. Лена"), "Владелец семьи «Дом».")
 
     def test_join_retry_and_cancel_keep_the_same_waiting_input_path(self) -> None:
         """Отмена по кнопке VK завершает ввод кода и возвращает начальное меню семьи."""
@@ -2107,14 +2104,14 @@ class VkFamilyShoppingTest(unittest.TestCase):
     def test_family_menu_help_and_typed_help_preserve_shopping_context(self) -> None:
         """Кнопка VK открывает справку из семьи, а ручная команда не отменяет выбор."""
         self._send("/family")
-        no_family_help = self._single_reply(lambda: self._send("/help"), "Команды режима family")
+        no_family_help = self._single_reply(lambda: self._send("/help"), "Доступные команды этого экрана")
         self.assertNotIn("/add", no_family_help["message"])
         self.assertIn("Помощь", self._visible_menu())
 
         self._send("/family_create")
         self._send("Дом")
         home_menu = self._visible_menu()
-        home_help = self._single_reply(lambda: self._menu_press("Помощь"), "/family_shopping")
+        home_help = self._single_reply(lambda: self._menu_press("Помощь"), " — Покупки")
         self.assertNotIn("/add", home_help["message"])
         self.assertEqual(self._visible_menu(), home_menu)
         self._single_reply(lambda: self._send("/add Хлеб"), "Открой список")
@@ -2153,9 +2150,9 @@ class VkFamilyShoppingTest(unittest.TestCase):
         self._send("/family")
         self._send("/family_create")
         self._send("Дом")
-        marker = self._visible_menu()["Покупки"]
+        marker = '{"menu":true}'
         self._single_reply(lambda: self._send("Покупки", payload=marker, peer_id=2_000_000_001), "кнопка меню устарела")
-        self._send("Покупки", payload=json.loads(marker))
+        self._menu_press("Покупки")
         self._menu_press("Добавить")
         for label in ("Покупки", "Отмена ", "/exit"):
             self._single_reply(lambda: self._send(label, payload=marker), "кнопка меню устарела")

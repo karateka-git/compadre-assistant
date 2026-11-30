@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Protocol
 
 from compadre_assistant.core.presentation.incoming.events import ReplyAddress
-from compadre_assistant.core.presentation.incoming.ports import IncomingResponse
+from compadre_assistant.core.presentation.incoming.ports import BoundReplyAction, IncomingResponse
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,4 +42,8 @@ class NotificationSource(Protocol):
 
     def dispatch(self, channel: str, now: datetime, route: NotificationRoute, send: NotificationDelivery) -> None:
         """Отправляет созревшие уведомления через выбранный адаптер канала."""
+        ...
+
+    def delivered_actions(self, user_id: int, address: ReplyAddress) -> tuple[BoundReplyAction, ...]:
+        """Возвращает ручные входы из доставленных этому профилю сводок данного чата."""
         ...
