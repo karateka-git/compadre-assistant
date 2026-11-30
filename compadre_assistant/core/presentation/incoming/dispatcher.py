@@ -478,13 +478,17 @@ class IncomingMessageDispatcher:
             LOGGER.exception("Could not validate selected response action")
             return rejected()
         # Команда берётся только из серверной записи, никогда из callback/подписи.
-        response = self.execute(replace(event, text=entry.command, images=()), completion_handler, menu_update_handler)
+        # Для ручного выбора управляемой карточки владелец получает тот же
+        # проверенный адрес, что и при нажатии кнопки на доставленном сообщении.
+        source = entry.delivered_message_id if manual and entry.view is not None else event.callback_message_id
+        response = self.execute(replace(event, text=entry.command, images=(), callback_message_id=source),
+                                completion_handler, menu_update_handler)
         return replace(response, preserve_source_actions=True) if managed_source or entry.view is not None else response
 
     def _rejected_action(self, event: IncomingEvent, previous_mode: str | None) -> IncomingResponse:
         """Сохраняет исходные кнопки и предлагает актуальные переходы."""
         response = IncomingResponse(text_content("Эта кнопка больше недоступна. Выбери актуальное действие."),
-                                    preserve_source_actions=True)
+                                    preserve_source_actions=True, preserve_manual_screen=True)
         action = self._current_recovery_action(event, previous_mode)
         if action is not None:
             response = replace(response, suggested_actions=(action,))

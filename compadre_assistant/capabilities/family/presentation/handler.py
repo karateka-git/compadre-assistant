@@ -721,7 +721,8 @@ class FamilyCapability(
                     return self._open_shopping_hint()
                 selection = ShoppingSelection(view)
                 change = shopping.buy if selection == ShoppingSelection.BUY else shopping.delete
-                result = change(app_user_id, family_id, (number,), actor_joined_at=joined_at)
+                result = change(app_user_id, family_id, (number,), actor_joined_at=joined_at,
+                                expected_position=position)
                 return self._begin_shopping_choice(
                     context, address, section, result.items, selection, page,
                     notice=shopping_notice(result.changes[0], position),
@@ -764,7 +765,8 @@ class FamilyCapability(
             ))
         selection = ShoppingSelection.BUY if command == BUY_COMMAND else ShoppingSelection.DELETE
         items = shopping.list_items(app_user_id, family_id, actor_joined_at=section.joined_at)
-        return self._begin_shopping_choice(context, address, section, items, selection, 1)
+        page = choice_page_for_list(section.ordinary_page, selection_page_size(context.action_layout))
+        return self._begin_shopping_choice(context, address, section, items, selection, page)
 
     def _begin_shopping_choice(
         self, context: HandlerContext, address: ReplyAddress, section: ShoppingSection, items: tuple[ShoppingItem, ...],
@@ -832,14 +834,16 @@ class FamilyCapability(
             return PendingInputResult(IncomingResponse(text_content(
                 "Это сообщение уже обработано. Для следующего выбора отправь новый номер.",
             ), suggested_actions=retry_actions,
-                preserve_source_actions=True), PendingInputOutcome.RETRY)
+                preserve_source_actions=True, preserve_manual_screen=True,
+                command_menu_delivery=SectionMenuDelivery.PRESERVE), PendingInputOutcome.RETRY)
         position = parse_item_number(event.text.strip())
         number = dict(choice.numbers).get(position) if position is not None else None
         if position is None or number is None:
             return PendingInputResult(IncomingResponse(compose_content(
                 "Пришли один номер с текущей страницы. Чтобы завершить выбор, нажми «Назад».",
             ), suggested_actions=retry_actions,
-                preserve_source_actions=True), PendingInputOutcome.RETRY)
+                preserve_source_actions=True, preserve_manual_screen=True,
+                command_menu_delivery=SectionMenuDelivery.PRESERVE), PendingInputOutcome.RETRY)
         claimed = section.record_number_message(event.message_id)
         if not self._shopping_sections.replace(app_user_id, address, section, claimed):
             return PendingInputResult(self._open_shopping_hint(), PendingInputOutcome.COMPLETE)

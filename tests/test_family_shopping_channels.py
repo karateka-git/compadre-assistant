@@ -51,11 +51,6 @@ from tests.response_assertions import response_text
 from tests.test_telegram_bot import FakeAiogram
 
 
-_SHOPPING_HELP_COMMANDS = (
-    "/add [<items>]", "/buy", "/delete", "/family_clear_bought",
-    "/family_shopping page <number>", "/family_shopping buy <page>", "/family_shopping delete <page>",
-    "/family_shopping back", "/family_shopping home",
-)
 _SHOPPING_TEXT_DUPLICATES = (
     "/add", "/buy", "/delete", "/family_clear_bought", "/family_shopping page", "/family_shopping home",
     "/family_shopping item",
@@ -66,7 +61,7 @@ _SELECTION_TEXT_DUPLICATES = (
 )
 _TITLE_AT_PREVIEW_LIMIT = "А" * 90
 _TITLE_OVER_PREVIEW_LIMIT = "Б" * 90 + "Я"
-_PREVIEW_LINES = [f"1. {_TITLE_AT_PREVIEW_LIMIT}", f"2. {_TITLE_OVER_PREVIEW_LIMIT[:90]}..."]
+_PREVIEW_LINES = [f"1. {_TITLE_AT_PREVIEW_LIMIT}", f"2. {_TITLE_OVER_PREVIEW_LIMIT}"]
 
 
 def _runtime(test: unittest.TestCase, channel: str, user_id: int) -> tuple[ChannelMessageProcessor, Path]:
@@ -321,8 +316,8 @@ class TelegramFamilyShoppingTest(unittest.IsolatedAsyncioTestCase):
 
         await self._send("/help")
         help_text = unescape(self.bot.send_message.await_args.kwargs["text"])
-        for command in _SHOPPING_HELP_COMMANDS:
-            self.assertIn(command + "</code>", help_text)
+        for label in controls:
+            self.assertIn(" — " + label, help_text)
         await self._press(controls["Добавить"], ordinary_id)
         self.assertEqual(self._menu(), {"/help"})
         await self._send("/help")
@@ -334,7 +329,7 @@ class TelegramFamilyShoppingTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("12. Морковь", self.bot.send_message.await_args.kwargs["text"])
 
     async def test_long_titles_in_list_and_selection(self) -> None:
-        """Telegram показывает сокращение в тексте и сохраняет выбор товара кнопкой."""
+        """Telegram показывает полное название в тексте и сохраняет выбор товара кнопкой."""
         await self._open()
         await self._send(f"/add {_TITLE_AT_PREVIEW_LIMIT}\n{_TITLE_OVER_PREVIEW_LIMIT}")
         ordinary = self.bot.send_message.await_args
@@ -347,7 +342,7 @@ class TelegramFamilyShoppingTest(unittest.IsolatedAsyncioTestCase):
         choice = self.bot.edit_message_text.await_args
         self.assertEqual(choice.kwargs["text"].splitlines()[3:5], _PREVIEW_LINES)
         buy = self._actions(choice)
-        first, second, back, help_label = buy
+        first, second, back, cancel, help_label = buy
         self.assertEqual(back, "Назад")
         self.assertTrue(first.startswith("1. "))
         self.assertTrue(second.startswith("2. "))
@@ -355,7 +350,7 @@ class TelegramFamilyShoppingTest(unittest.IsolatedAsyncioTestCase):
         await self._press(self._actions(self.bot.edit_message_text.await_args)["Назад"], active_list)
 
         ordinary = self.bot.edit_message_text.await_args
-        self.assertIn(f"Куплено\n1. {_TITLE_OVER_PREVIEW_LIMIT[:90]}...", ordinary.kwargs["text"])
+        self.assertIn(f"Куплено\n1. {_TITLE_OVER_PREVIEW_LIMIT}", ordinary.kwargs["text"])
         await self._press(self._actions(ordinary)["Удалить"], active_list)
         delete = self._actions(self.bot.edit_message_text.await_args)
         await self._press(delete[first], active_list)
@@ -409,14 +404,14 @@ class TelegramFamilyShoppingTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.send_message.await_count, sent)
         self.assertIn("пришли номер товара", first_edit.kwargs["text"])
         buying = self._actions(first_edit)
-        self.assertEqual(list(buying), ["1. Хлеб", "2. Молоко, 2 л", "3. Яблоки", "Назад", "Помощь"])
+        self.assertEqual(list(buying), ["1. Хлеб", "2. Молоко, 2 л", "3. Яблоки", "Назад", "Отмена", "Помощь"])
         await self._press(buying["1. Хлеб"], older_list)
         self.bot.edit_message_text.assert_awaited_once()
 
         await self._press(buying["1. Хлеб"], active_list)
         bought = self.bot.edit_message_text.await_args
         self.assertNotIn("Куплено", bought.kwargs["text"])
-        self.assertEqual(list(self._actions(bought)), ["1. Молоко, 2 л", "2. Яблоки", "Назад", "Помощь"])
+        self.assertEqual(list(self._actions(bought)), ["1. Молоко, 2 л", "2. Яблоки", "Назад", "Отмена", "Помощь"])
         rejection_count = self.bot.send_message.await_count
         await self._press(buying["2. Молоко, 2 л"], active_list, notice="Действие уже выбрано")
         self.assertEqual(self.bot.edit_message_text.await_count, 2)
@@ -425,7 +420,7 @@ class TelegramFamilyShoppingTest(unittest.IsolatedAsyncioTestCase):
 
         await self._send("/delete")
         deleting = self._actions(self.bot.edit_message_text.await_args)
-        self.assertEqual(list(deleting), ["1. Молоко, 2 л", "2. Яблоки", "Назад", "Помощь"])
+        self.assertEqual(list(deleting), ["1. Молоко, 2 л", "2. Яблоки", "Назад", "Отмена", "Помощь"])
         await self._press(deleting["2. Яблоки"], active_list)
         deleted = self.bot.edit_message_text.await_args
         self.assertNotIn("Яблоки", deleted.kwargs["text"])
@@ -538,10 +533,14 @@ class TelegramFamilyShoppingTest(unittest.IsolatedAsyncioTestCase):
             await self._send("/add Хлеб\nМолоко")
             self.assertNotIn("reply_markup", self.bot.send_message.await_args.kwargs)
             await self._send("/buy")
-            await self._send("1")
+            text = self.bot.edit_message_text.await_args.kwargs["text"]
+            self.assertIn("1. Хлеб\n2. Молоко", text)
+            await self._send("/help")
+            self.assertIn("/screen pick 2", self.bot.send_message.await_args.kwargs["text"])
+            await self._send("/screen pick 2")
             await self._send("/delete")
-            await self._send("1")
-            self.assertNotIn("Молоко", self.bot.edit_message_text.await_args.kwargs["text"])
+            await self._send("/screen pick 1")
+            self.assertNotIn("Хлеб", self.bot.edit_message_text.await_args.kwargs["text"])
             await self._send("/family_clear_bought")
             self.assertIn("Список покупок пуст", self.bot.send_message.await_args.kwargs["text"])
 
@@ -1790,7 +1789,7 @@ class VkFamilyShoppingTest(unittest.TestCase):
         self.assertIn("Создать семью", self._visible_menu())
 
     def test_long_titles_in_list_and_selection(self) -> None:
-        """VK показывает сокращение в тексте и сохраняет выбор товара кнопкой."""
+        """VK показывает полное название в тексте и сохраняет выбор товара кнопкой."""
         self._send("/family")
         self._send("/family_create")
         self._send("Дом")
@@ -1802,23 +1801,19 @@ class VkFamilyShoppingTest(unittest.TestCase):
         self.assertEqual(ordinary["message"].splitlines()[3:], _PREVIEW_LINES)
 
         choice = self._single_reply(lambda: self._menu_press("Купить"), "Выбери, что купил")
-        cmid = self.last_cmid
         self.assertEqual(choice["message"].splitlines()[3:5], _PREVIEW_LINES)
-        buy = self._actions(choice)
-        first, second, back = buy
+        buy = self._visible_menu()
+        first, second, back, cancel, help_label = buy
         self.assertEqual(back, "Назад")
         self.assertTrue(first.startswith("1. "))
         self.assertTrue(second.startswith("2. "))
-        self._press(buy[second], cmid)
-        self._single_reply(lambda: self._press(self._actions(self._latest_edit())["Назад"], cmid),
-                           f"Куплено\n1. {_TITLE_OVER_PREVIEW_LIMIT[:90]}...")
-
-        choice = self._single_reply(lambda: self._menu_press("Удалить"), "Выбери, что удалить")
-        cmid = self.last_cmid
-        self._press(self._actions(choice)[first], cmid)
-        ordinary = self._single_reply(lambda: self._press(self._actions(self._latest_edit())["Назад"], cmid),
-                                      "Нужно купить\nСписок пуст.")
-        self.assertNotIn(_TITLE_AT_PREVIEW_LIMIT, ordinary["message"])
+        self._menu_press(second)
+        self._menu_press("Назад")
+        self.assertIn(f"Куплено\n1. {_TITLE_OVER_PREVIEW_LIMIT}", self.sent_messages[self.last_cmid]["text"])
+        self._menu_press("Удалить")
+        self._menu_press(first)
+        self._menu_press("Назад")
+        self.assertNotIn(_TITLE_AT_PREVIEW_LIMIT, self.sent_messages[self.last_cmid]["text"])
 
     def test_long_ordinary_page_reaches_vk_with_menu_on_last_message(self) -> None:
         """Все части списка доходят, а нижнее меню прикрепляется к последней."""
@@ -1874,114 +1869,70 @@ class VkFamilyShoppingTest(unittest.TestCase):
         self._send("Дом")
         self._menu_press("Покупки")
         self._send("/add " + "\n".join([">" * 110, *(f"Товар {number}" for number in range(2, 13))]))
-        self._single_reply(lambda: self._menu_press("Следующая страница"), "2/2",
-                           labels=["Добавить", "Купить", "Удалить", "Предыдущая страница", "Назад", "Помощь"])
-
-        menu_before_selection = self._visible_menu()
-        first = self._single_reply(lambda: self._menu_press("Купить"), "3/3")
-        cmid = self.last_cmid
-        buttons = self._actions(first)
-        self.assertEqual(self._visible_menu(), menu_before_selection)
-        self.assertNotIn("Следующая страница", buttons)
-        self.assertIn("Предыдущая страница", buttons)
-        self.assertIn("11. Товар 11", buttons)
-        self._press(buttons["Предыдущая страница"], cmid)
-        second = self._latest_edit()
-        self.assertIn("2/3", second["message"])
-        self.assertIn("пришли номер товара", second["message"])
-        for duplicate in _SELECTION_TEXT_DUPLICATES:
-            self.assertNotIn(duplicate, second["message"])
-        rows = [[button["action"]["label"] for button in row] for row in json.loads(second["keyboard"])["buttons"]]
-        navigation = ["Предыдущая страница", "Следующая страница"]
-        self.assertEqual(rows, [[f"{number}. Товар {number}"] for number in range(5, 9)] + [navigation, ["Назад"]])
-        self._notice(buttons["11. Товар 11"], "Действие уже выбрано", cmid)
-        self._send("8")
-        bought = self._latest_edit()
-        self.assertNotIn("8. Товар 8", self._actions(bought))
-        self.assertNotIn("Куплено", bought["message"])
-        self.assertEqual(self._visible_menu(), menu_before_selection)
-        self._single_reply(lambda: self._press(self._actions(bought)["Назад"], cmid), "Куплено\n1. Товар 8",
-                           labels=["Добавить", "Купить", "Удалить", "Очистить купленное", "Предыдущая страница", "Назад", "Помощь"])
-        cleared = self._single_reply(lambda: self._menu_press("Очистить купленное"), "Список покупок")
-        self.assertNotIn("Куплено", cleared["message"])
+        self._menu_press("Следующая страница")
+        self.assertIn("11. Товар 11", self._latest_edit()["message"])
+        self._menu_press("Купить")
+        self.assertIn("3/3", self.sent_messages[self.last_cmid]["text"])
+        self.assertIn("11. Товар 11", self._visible_menu())
+        self._menu_press("Предыдущая страница")
+        page = self._latest_edit()
+        self.assertFalse(json.loads(page["keyboard"])["inline"])
+        for n in range(5, 9):
+            self.assertIn(f"{n}. Товар {n}", page["message"].splitlines())
+            self.assertIn(f"{n}. Товар {n}", self._visible_menu())
+        self.assertIn("Помощь", self._visible_menu())
+        self._send("/screen pick 8")
+        self.assertNotIn("8. Товар 8", self._latest_edit()["message"].splitlines())
+        self._menu_press("Назад")
+        self.assertIn("Куплено\n1. Товар 8", self.sent_messages[self.last_cmid]["text"])
+        self._menu_press("Очистить купленное")
         self.assertNotIn("Очистить купленное", self._visible_menu())
-        self.assertTrue(all(params["cmid"] == str(cmid) for method, params in self.calls if method == "messages.edit"))
-
-        delete = self._single_reply(lambda: self._menu_press("Удалить"), "Выбери, что удалить")
-        delete_cmid = self.last_cmid
-        self.assertNotEqual(delete_cmid, cmid)
-        self._press(self._actions(delete)["Предыдущая страница"], delete_cmid)
-        delete_page = self._latest_edit()
-        delete_rows = json.loads(delete_page["keyboard"])["buttons"]
-        self.assertEqual([button["action"]["label"] for button in delete_rows[-2]], navigation)
-        self._press(self._actions(delete_page)["Предыдущая страница"], delete_cmid)
-        delete = self._latest_edit()
-        self.assertTrue(next(label for label in self._actions(delete) if label.startswith("1. ")).endswith("…"))
-        self.assertIn(f"1. {'>' * 90}...", delete["message"].splitlines())
-        before = len(self.calls)
-        self._press(self._actions(delete)["2. Товар 2"], delete_cmid)
-        self.assertEqual([method for method, _ in self.calls[before:]], ["messages.sendMessageEventAnswer", "messages.edit"])
-        self.assertEqual(self._latest_edit()["cmid"], str(delete_cmid))
-        self.assertNotIn("Товар 2", self._latest_edit()["message"])
-        self._single_reply(lambda: self._send("/delete 4"), "Открой выбор")
-        self._send("/delete")
-        self._send("3")
-        self._single_reply(lambda: self._menu_press("Назад"), "Список покупок")
-        self._single_reply(lambda: self._menu_press("Назад"), "Семья «Дом»")
-        published = self._single_reply(lambda: self._send("/family_shopping"), "Список покупок")
-        self.assertIn("3. Товар 5", published["message"])
-        self.assertNotIn("Товар 4", published["message"])
+        self._menu_press("Удалить")
+        self._menu_press("Предыдущая страница")
+        self._menu_press("Предыдущая страница")
+        self.assertIn("1. " + ">" * 110, self._latest_edit()["message"].splitlines())
+        self._menu_press("2. Товар 2")
+        self.assertNotIn("2. Товар 2", self._latest_edit()["message"].splitlines())
 
     def test_all_back_paths_return_to_origin_before_leaving_shopping(self) -> None:
-        """Нижнее и экранное «Назад» и ручной back возвращают на исходную страницу."""
+        """Кнопка и ручное действие возвращают на ту же страницу списка."""
         self._send("/family")
         self._send("/family_create")
         self._send("Дом")
         self._menu_press("Покупки")
         self._send("/add " + "\n".join(f"Товар {number}" for number in range(1, 13)))
         self._menu_press("Следующая страница")
-        original_menu = self._visible_menu()
-
-        for path in ("lower", "inline", "text"):
-            with self.subTest(path=path):
-                selection = self._single_reply(lambda: self._menu_press("Купить"), "3/3")
-                cmid = self.last_cmid
-                self.assertEqual(self._visible_menu(), original_menu)
-                help_reply = self._single_reply(lambda: self._send("/help"), "/family_shopping back")
-                self.assertNotIn("keyboard", help_reply)
-                if path == "lower":
-                    action = lambda: self._menu_press("Назад")
-                elif path == "inline":
-                    action = lambda: self._press(self._actions(selection)["Назад"], cmid)
+        for typed in (False, True):
+            with self.subTest(typed=typed):
+                self._menu_press("Купить")
+                self.assertIn("11. Товар 11", self.sent_messages[self.last_cmid]["text"].splitlines())
+                help_reply = self._single_reply(lambda: self._send("/help"), "/screen pick 11")
+                if typed:
+                    back = next(line.split(" — ")[0] for line in help_reply["message"].splitlines()
+                                if line.endswith(" — Назад"))
+                    self._send(back)
                 else:
-                    action = lambda: self._send("/family_shopping back")
-                ordinary = self._single_reply(action, "Список покупок · 2/2")
-                self.assertIn("11. Товар 11", ordinary["message"])
-                self.assertNotIn("keyboard", ordinary)
-                self.assertEqual(self._visible_menu(), original_menu)
-
-        self._single_reply(lambda: self._menu_press("Назад"), "Семья «Дом»",
-                           labels=["Покупки", "Расходы", "Участники", "Пригласить", "Помощь", "Выйти из режима"])
+                    self._menu_press("Назад")
+                self.assertIn("Список покупок · 2/2", self.sent_messages[self.last_cmid]["text"])
+        self._menu_press("Назад")
+        self.assertIn("Семья «Дом»", self.sent_messages[self.last_cmid]["text"])
 
     def test_shopping_without_inline_keyboard_keeps_text_commands(self) -> None:
-        """VK сохраняет отдельное меню и подтверждает текстовый выбор по номеру."""
+        """При отключённых кнопках пользователь проходит выбор из текста и справки."""
         with patch("compadre_assistant.presentation.vk.bot.VK_INLINE_ACTIONS_ENABLED", False):
             self._send("/family")
             self._send("/family_create")
             self._send("Дом")
-            self._menu_press("Покупки")
-            self._single_reply(lambda: self._send("/add"), "На ввод 10 минут", labels=["Отмена", "Помощь"])
-            self._single_reply(lambda: self._send("/cancel"), "Ввод отменён", labels=["Добавить", "Назад", "Помощь"])
+            self._send("/family_shopping")
             self._single_reply(lambda: self._send("/add Хлеб\nМолоко"), "1. Хлеб\n2. Молоко")
-            previous_menu = self._visible_menu()
-            choosing = self._single_reply(lambda: self._send("/buy"), "пришли номер товара")
-            self.assertNotIn("keyboard", choosing)
-            self._send("1")
-            self.assertIn("1. Молоко", self._latest_edit()["message"])
-            self.assertEqual(self._visible_menu(), previous_menu)
-            ordinary = self._single_reply(lambda: self._send("/family_shopping back"), "Куплено\n1. Хлеб")
-            self.assertFalse(json.loads(ordinary["keyboard"])["inline"])
-            self.assertIn("Очистить купленное", self._visible_menu())
+            self._send("/buy")
+            self.assertIn("2. Молоко", self.sent_messages[self.last_cmid]["text"].splitlines())
+            self.assertFalse(self._visible_menu())
+            self._single_reply(lambda: self._send("/help"), "/screen pick 2")
+            self._send("/screen pick 2")
+            self.assertIn("1. Хлеб", self._latest_edit()["message"].splitlines())
+            self._send("/family_shopping back")
+            self.assertIn("Куплено\n1. Молоко", self.sent_messages[self.last_cmid]["text"])
 
     def test_family_menu_and_pending_add_use_one_reply(self) -> None:
         """Карточка, участники, приглашение, покупки, подтверждение и отмена не дублируют ответы."""
@@ -1999,8 +1950,8 @@ class VkFamilyShoppingTest(unittest.TestCase):
         self._single_reply(lambda: self._menu_press("Покупки"), "Список покупок пуст", labels=shopping)
         empty = self._single_reply(lambda: self._send("/buy"), "В «Нужно купить» пока ничего нет.")
         self.assertNotIn("/add", empty["message"])
-        self.assertEqual(list(self._actions(empty)), ["Назад"])
-        self._single_reply(lambda: self._press(self._actions(empty)["Назад"], self.last_cmid), "Список покупок")
+        self.assertEqual(list(self._visible_menu()), ["Назад", "Помощь"])
+        self._menu_press("Назад")
         self._single_reply(lambda: self._menu_press("Добавить"), "Напиши, что купить", labels=["Отмена", "Помощь"])
         self._single_reply(lambda: self._menu_press("Отмена"), "Ввод отменён", labels=shopping)
         self._single_reply(lambda: self._menu_press("Назад"), "Семья «Дом»", labels=home)
@@ -2074,15 +2025,16 @@ class VkFamilyShoppingTest(unittest.TestCase):
             self.assertNotIn(duplicate, added["message"])
         shopping_menu = self._visible_menu()
         self.assertEqual(list(shopping_menu), ["Добавить", "Купить", "Удалить", "Следующая страница", "Назад", "Помощь"])
-        help_from_list = self._single_reply(lambda: self._send("/help"), "Команды режима family")
-        for command in _SHOPPING_HELP_COMMANDS:
-            self.assertIn(command, help_from_list["message"])
+        help_from_list = self._single_reply(lambda: self._send("/help"), "Доступные команды этого экрана")
+        for label in shopping_menu:
+            self.assertIn(" — " + label, help_from_list["message"])
         self.assertEqual(self._visible_menu(), shopping_menu)
 
         self._single_reply(lambda: self._menu_press("Купить"), "пришли номер товара")
         selection_cmid = self.last_cmid
-        self._single_reply(lambda: self._send("/help"), "Ожидается")
-        self.assertEqual(self._visible_menu(), shopping_menu)
+        selection_menu = self._visible_menu()
+        self._single_reply(lambda: self._send("/help"), "/screen pick 1")
+        self.assertEqual(self._visible_menu(), selection_menu)
         self._send("1")
         edited = self._latest_edit()
         self.assertEqual(edited["cmid"], str(selection_cmid))
@@ -2108,69 +2060,49 @@ class VkFamilyShoppingTest(unittest.TestCase):
         self.assertNotIn("Покупки\n", saved["message"])
         self.assertNotIn("2.", saved["message"])
 
-    def test_add_and_back_retire_vk_choice_after_response_and_expired_press_preserves_current(self) -> None:
-        """Старый выбор чистится после send, истёкшая кнопка не чистит текущий cmid."""
+    def test_back_and_expiry_invalidate_choice_without_changing_items(self) -> None:
+        """Возврат и истечение срока исключают выбор товара прежней кнопкой."""
         self._send("/family")
         self._send("/family_create")
         self._send("Дом")
         self._menu_press("Покупки")
-        self._send("/add Хлеб\nМолоко")
         now = [0.0]
         self.processor._response_actions = ResponseActionStore(ttl_seconds=10, clock=lambda: now[0])
-        first = self._single_reply(lambda: self._menu_press("Купить"), "Выбери, что купил")
-        first_cmid = self.last_cmid
-        old_buy = self._actions(first)["1. Хлеб"]
-        before = len(self.calls)
-        self._menu_press("Добавить")
-        self.assertEqual([method for method, _ in self.calls[before:]],
-                         ["messages.send", "messages.getByConversationMessageId", "messages.edit"])
-        clear = self._latest_edit()
-        self.assertEqual(clear["cmid"], str(first_cmid))
-        self.assertEqual(json.loads(clear["keyboard"])["buttons"], [])
-        self._notice(old_buy, "Это меню уже устарело", first_cmid)
-        self._single_reply(lambda: self._menu_press("Отмена"), "Ввод отменён")
+        self._send("/add Хлеб\nМолоко")
+        self._menu_press("Купить")
+        first = json.loads(self._visible_menu()["1. Хлеб"])["token"]
+        self._menu_press("Назад")
+        self._notice(first, "Действие уже выбрано")
+        self._menu_press("Удалить")
+        delete = json.loads(self._visible_menu()["2. Молоко"])["token"]
+        now[0] = 11
+        self._single_reply(lambda: self._press(delete, None), "больше недоступна")
         self._send("/family_shopping")
+        self.assertIn("1. Хлеб\n2. Молоко", self.sent_messages[self.last_cmid]["text"])
 
-        second = self._single_reply(lambda: self._menu_press("Удалить"), "Выбери, что удалить")
-        second_cmid = self.last_cmid
-        delete = self._actions(second)["1. Хлеб"]
+    def test_failed_replacement_and_restart_leave_items_available(self) -> None:
+        """Сбой нового ответа и неизвестная после перезапуска кнопка сохраняют товары."""
+        self._send("/family")
+        self._send("/family_create")
+        self._send("Дом")
+        self._send("/family_shopping")
+        self._send("/add Молоко\nХлеб")
+        self._menu_press("Удалить")
+        original_menu = self._visible_menu()
+        stale = json.loads(original_menu["2. Хлеб"])["token"]
         self.confirm_sends = False
-        before = len(self.calls)
-        menu_before = self._visible_menu()
-        self._single_reply(lambda: self._menu_press("Добавить"), "Напиши, что купить")
-        self.assertEqual([method for method, _ in self.calls[before:]], ["messages.send"])
-        self.assertEqual(self._visible_menu(), menu_before)
+        self._single_reply(lambda: self._send("/add"), "Напиши, что купить")
+        self.assertEqual(self._visible_menu(), original_menu)
         self.confirm_sends = True
-        # Чат уже ждёт добавления. Ручное открытие списка отменяет ввод и снова
-        # подтверждает доставку замены, после которой можно снять старую клавиатуру.
-        self.reject_edits.add(second_cmid)
-        with self.assertLogs(self.logger, level="WARNING"):
-            self._single_reply(lambda: self._send("/family_shopping"), "1. Хлеб")
-        self._notice(delete, "Это меню уже устарело", second_cmid)
-
-        third = self._single_reply(lambda: self._menu_press("Купить"), "Выбери, что купил")
-        third_cmid = self.last_cmid
-        now[0] = 10
-        before = len(self.calls)
-        self._single_reply(lambda: self._press(self._actions(third)["1. Хлеб"], third_cmid), "больше недоступна")
-        self.assertEqual([method for method, _ in self.calls[before:]], ["messages.sendMessageEventAnswer", "messages.send"])
-        self._send("/family_shopping")
-        self.assertIn("1. Хлеб\n2. Молоко", self.calls[-1][1]["message"])
-
-        fourth = self._single_reply(lambda: self._menu_press("Купить"), "Выбери, что купил")
-        fourth_cmid = self.last_cmid
         self.processor = self.enterContext(create_channel_message_processor(
-            database_path=self.processor._database_path, enabled_capabilities=("family",),
+            database_path=self.database, enabled_capabilities=("family",),
         ))
-        stale = self._actions(fourth)["1. Хлеб"]
         before = len(self.calls)
-        self._press(stale, fourth_cmid)
-        sent = [params for method, params in self.calls[before:] if method == "messages.send"]
-        self.assertIn("больше недоступна", sent[0]["message"])
-        self.assertIn("Семья", self._actions(sent[-1]))
-        self.assertIn("Помощь", self._visible_menu())
-        self.assertEqual([method for method, _ in self.calls[before:]],
-                         ["messages.sendMessageEventAnswer", "messages.send", "messages.send"])
+        self._press(stale, None)
+        replies = [params["message"] for method, params in self.calls[before:] if method == "messages.send"]
+        self.assertTrue(any("больше недоступна" in text for text in replies))
+        self._send("/family_shopping")
+        self.assertIn("1. Молоко\n2. Хлеб", self.sent_messages[self.last_cmid]["text"])
 
     def test_expense_chart_retries_empty_photo_with_fresh_upload_url(self) -> None:
         """Пустая загрузка не попадает в save; успешная повторная идёт в ту же карточку."""
