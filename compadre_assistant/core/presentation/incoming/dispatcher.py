@@ -272,14 +272,14 @@ class IncomingMessageDispatcher:
         def unavailable(current_view: ResponseView) -> IncomingResponse:
             fallback = self.resume_navigation(event, self._unavailable_view(event, response, current_view))
             return self.bind_response_actions(event, fallback, store, view_origin=view_origin,
-                                              expected_context=expected_context)
+                                              expected_context=expected_context, generation=generation)
 
         descriptions = response.suggested_actions
         response = replace(response, bound_actions=(), view=None, view_delivery=None)
         # Ссылка попадает в канал только после успешной проверки через bound_actions.
         # Даже отклонённая привязка не оставляет исходную URL-кнопку для проекции.
         response = replace(response, suggested_actions=tuple(action for action in descriptions if action.url is None))
-        if not response.actions and not descriptions and view is None:
+        if not response.actions and not descriptions and view is None and generation is None:
             return response
         private_chat = self._profile_link_allowed(event)
         if not private_chat and view is not None:
@@ -344,10 +344,13 @@ class IncomingMessageDispatcher:
                         options = (action, *options)
                     recovery = store.register(event, context, tuple((item, None, None) for item in options))
                     delivery = replace(delivery, unavailable_actions=recovery)
-            return replace(
-                response, bound_actions=store.register(event, context, tuple(actions), view=prepared),
-                view_delivery=delivery,
-            )
+            bound = store.register(event, context, tuple(actions), view=prepared)
+            receipt = response.after_delivery
+            if generation is not None:
+                receipt = store.screen_receipt(
+                    event, context, generation, bound if response.manual_screen else (), prepared, receipt,
+                )
+            return replace(response, bound_actions=bound, view_delivery=delivery, after_delivery=receipt)
         except Exception:
             LOGGER.exception("Could not bind response actions")
             return unavailable(view) if view is not None else response

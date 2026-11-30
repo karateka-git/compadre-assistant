@@ -94,6 +94,17 @@ class PreparedResponseView:
 
 
 @dataclass(slots=True)
+class _DeliveredScreen:
+    """Помнит подтверждённый экран конкретного автора до окончания срока."""
+
+    expires_at: float
+    generation: int = -1
+    actions_expire_at: float = 0
+    context: ActionContext | None = None
+    actions: tuple[BoundReplyAction, ...] = ()
+
+
+@dataclass(slots=True)
 class _ViewSlot:
     """Хранит отдельно запланированную и подтверждённую доставку."""
 
@@ -122,6 +133,7 @@ class ResponseActionStore:
         self._limit = max_entries
         self._clock = clock
         self._entries: dict[str, RegisteredAction] = {}
+        self._screens: dict[tuple[ReplyAddress, str], _DeliveredScreen] = {}
         self._views: dict[_ViewScope, _ViewSlot] = {}
         self._retirements: dict[_ViewOwner, tuple[int, float]] = {}
         self._menu_selections: dict[str, _MenuSelection] = {}
@@ -173,6 +185,69 @@ class ResponseActionStore:
         with self._lock:
             self._generation += 1
             return self._generation
+
+    def screen_receipt(
+        self, event: IncomingEvent, context: ActionContext, generation: int,
+        actions: tuple[BoundReplyAction, ...], view: PreparedResponseView | None,
+        previous: Callable[[bool], None] | None,
+    ) -> Callable[[bool], None] | None:
+        """Готовит подтверждение доставки ручных действий или очистку старого экрана.
+
+        Args:
+            event: Адрес чата и автор, включая пользователя до регистрации.
+            context: Допуск на момент подготовки ответа.
+            generation: Порядок исходного события.
+            actions: Полный набор проверенных действий либо пустой набор при выходе.
+            view: Управляемое представление с отдельным подтверждением ID сообщения.
+            previous: Уведомление владельца, которое также должно получить результат.
+
+        Returns:
+            Однократный обработчик факта доставки для адаптера канала.
+        """
+        if not event.external_user_id:
+            return previous
+        key = event.reply_address, event.external_user_id
+        with self._lock:
+            self._prune()
+            slot = self._screens.get(key)
+            if slot is None:
+                if len(self._screens) >= self._limit:
+                    del self._screens[next(iter(self._screens))]
+                slot = self._screens[key] = _DeliveredScreen(self._clock() + self._ttl)
+            expires = self._clock() + self._ttl
+            slot.expires_at = expires
+        finished = False
+
+        def finish(delivered: bool) -> None:
+            nonlocal finished
+            with self._lock:
+                if finished:
+                    return
+                finished = True
+                view_slot = self._views.get(view.scope) if view else None
+                view_ready = view is None or (
+                    view_slot is not None and not view_slot.retired
+                    and view_slot.delivered_generation == view.generation
+                )
+                if (delivered and self._screens.get(key) is slot and expires > self._clock()
+                        and generation >= slot.generation and view_ready):
+                    slot.actions_expire_at = expires
+                    slot.generation = generation
+                    slot.context = context
+                    slot.actions = actions
+            if previous is not None:
+                previous(delivered)
+
+        return finish
+
+    def screen_actions(self, event: IncomingEvent, context: ActionContext) -> tuple[BoundReplyAction, ...]:
+        """Возвращает снимок подтверждённой страницы только её текущему владельцу."""
+        with self._lock:
+            self._prune()
+            slot = self._screens.get((event.reply_address, event.external_user_id or ""))
+            if slot is None or slot.context != context or slot.actions_expire_at <= self._clock():
+                return ()
+            return slot.actions
 
     def prepare_view(
         self, event: IncomingEvent, context: ActionContext, generation: int, view: ResponseView,
@@ -408,6 +483,7 @@ class ResponseActionStore:
                 result.append(BoundReplyAction(
                     description.label, token, response_id, description.row,
                     description.scope, description.purpose, description.destination, description.url,
+                    description.pick_number,
                 ))
             return tuple(result)
 
@@ -471,6 +547,9 @@ class ResponseActionStore:
 
     def _prune(self) -> None:
         now = self._clock()
+        for key, slot in tuple(self._screens.items()):
+            if now >= slot.expires_at:
+                del self._screens[key]
         for token, entry in tuple(self._entries.items()):
             if now >= entry.expires_at:
                 del self._entries[token]

@@ -14,6 +14,7 @@ from compadre_assistant.core.presentation.incoming.action_contracts import (
     ActionLayoutLimits, ActionPurpose, ActionScope, ScreenDestination,
 )
 from compadre_assistant.core.presentation.incoming.dispatcher import IncomingMessageDispatcher
+from compadre_assistant.core.presentation.incoming.action_selection import ActionContext, ResponseActionStore
 from compadre_assistant.core.presentation.incoming.events import IncomingEvent
 from compadre_assistant.core.presentation.incoming.menu import HELP_SECTION_ACTION
 from compadre_assistant.core.presentation.incoming.ports import (
@@ -79,6 +80,48 @@ class ScreenActionsCoreTest(unittest.TestCase):
         """Передаёт подготовленный владельцем экран обычной привязке ядра."""
         with patch.object(IncomingMessageDispatcher, "execute", return_value=response):
             return self.processor(event or self.event)
+
+    def test_screen_snapshot_uses_confirmed_generation_and_owner(self):
+        """Сбой и поздние квитанции не меняют выбор, пока новая страница не доставлена."""
+        now = [10.0]
+        store = ResponseActionStore(clock=lambda: now[0])
+        context = ActionContext(None, None, 0, (), None)
+        rows = (ReplyAction("Седьмая строка", "/register", pick_number=7),)
+        older, current = (store.register(self.event, context, ((row, None, None),)) for row in rows * 2)
+        notified = []
+        first = store.screen_receipt(self.event, context, 1, older, None, notified.append)
+        second = store.screen_receipt(self.event, context, 2, current, None, None)
+        self.assertFalse(store.screen_actions(self.event, context))
+        second(True)
+        first(True)
+        first(False)
+        self.assertEqual(notified, [True])
+        self.assertEqual(store.screen_actions(self.event, context), current)
+        self.assertEqual(current[0].pick_number, 7)
+        for foreign in (replace(self.event, chat_id="42"), replace(self.event, external_user_id="42")):
+            self.assertFalse(store.screen_actions(foreign, context))
+        self.assertFalse(store.screen_actions(self.event, replace(context, app_user_id=1)))
+        store.screen_receipt(self.event, context, 3, (), None, None)(False)
+        self.assertEqual(store.screen_actions(self.event, context), current)
+        store.screen_receipt(self.event, context, 4, (), None, None)(True)
+        self.assertFalse(store.screen_actions(self.event, context))
+
+    def test_plain_text_delivery_activates_manual_actions_with_zero_button_budget(self):
+        """Публикация текста сохраняет номер из сообщения даже без клавиатуры."""
+        event = replace(self.event, action_layout=ActionLayoutLimits())
+        response = self.issue(IncomingResponse(text_content("7. Чек"),
+            suggested_actions=(ReplyAction("Чек", "/choose first", pick_number=7),),
+            manual_screen=True), event=event)
+        with connect_database(self.path) as connection:
+            # Получаем реальный допуск тестового профиля в активном разделе.
+            user = create_user_identity_service(connection).find_known_private_chat("telegram", "1001")[0]
+        action = response.bound_actions[0]
+        store = self.processor._response_actions
+        context = store._entries[action.token].context
+        self.assertEqual(context.app_user_id, user.id)
+        self.assertFalse(store.screen_actions(event, context))
+        response.after_delivery(True)
+        self.assertEqual(store.screen_actions(event, context), (action,))
 
     def test_query_is_read_only_and_uses_the_same_description_in_both_channels(self):
         """Текст запроса /exit не выполняется, а действия не дублируются."""

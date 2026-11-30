@@ -109,6 +109,7 @@ class ReplyAction:
     url: str | None = None
     menu_revision: str | None = None  # Привязка нижней кнопки к показанной редакции данных.
     callback_in_menu: bool = False
+    pick_number: int | None = None  # Номер выбираемой строки, напечатанный владельцем в тексте.
 
     def __post_init__(self) -> None:
         """Проверяет единственность цели и явный контекст нового перехода.
@@ -131,6 +132,8 @@ class ReplyAction:
             raise ValueError("an addressed selection must belong to its screen")
         if self.callback_in_menu and (self.scope != ActionScope.SECTION or self.url is not None):
             raise ValueError("a menu callback must be a command action of its section")
+        if self.pick_number is not None and (type(self.pick_number) is not int or self.pick_number < 1):
+            raise ValueError("screen item number must be a positive integer")
 
 
 # Закрывает ожидание, когда доступна только отмена ввода.
@@ -183,6 +186,7 @@ class BoundReplyAction:
     purpose: ActionPurpose = ActionPurpose.ACTION
     destination: ScreenDestination | None = None
     url: str | None = None
+    pick_number: int | None = None  # Сохраняет соответствие номеру строки при привязке.
 
 
 @dataclass(frozen=True, slots=True)
@@ -308,6 +312,7 @@ class IncomingResponse:
     # Канал доставляет PNG, сохраняя содержательный текст и действия ответа.
     png_image: bytes | None = field(default=None, repr=False)
     callback_outcome: CallbackOutcome | None = None
+    manual_screen: bool = False  # Владелец перечислил полный набор действий этого экрана.
 
     @classmethod
     def for_callback(cls, outcome: CallbackOutcome) -> IncomingResponse:
