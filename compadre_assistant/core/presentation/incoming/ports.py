@@ -117,7 +117,6 @@ class ReplyAction:
     url_revision: str | None = None  # Версия ограниченной по времени ссылки у владельца.
 
     action_target: object | None = None  # Проверяемая владельцем цель, остаётся на сервере.
-    button_label: str | None = None  # Короткая подпись кнопки при полном описании в справке.
 
     def __post_init__(self) -> None:
         """Проверяет единственность цели и явный контекст нового перехода.
@@ -159,7 +158,6 @@ class ConfirmationAction:
     action_id: str
     label: str
     command: str
-    button_label: str | None = None  # Различимый короткий глагол для клавиатуры.
 
 
 @dataclass(frozen=True, slots=True)
@@ -331,8 +329,9 @@ class IncomingResponse:
     callback_outcome: CallbackOutcome | None = None
     manual_screen: bool = False  # Владелец перечислил полный набор действий этого экрана.
     preserve_manual_screen: bool = False  # Подсказка или ссылка оставляет исходный экран действующим.
-    menu_page: int = 1  # Страница кнопок той же предметной карточки.
-    menu_deadline: float | None = None  # Срок исходной панели при повторном показе.
+    # Канал сообщает, в каких сообщениях физически поместились дополнительные ряды.
+    button_delivery: Callable[[dict[str, str], tuple[str, ...] | None], tuple[str, ...]] | None = field(
+        default=None, repr=False, compare=False)
 
     @classmethod
     def for_callback(cls, outcome: CallbackOutcome) -> IncomingResponse:

@@ -10,7 +10,6 @@ from time import monotonic
 
 from compadre_assistant.core.domain.users.entities import is_private_chat_address
 from compadre_assistant.core.presentation.incoming.action_contracts import ActionScope
-from compadre_assistant.core.presentation.incoming.screen_menu import MenuPageTarget
 from compadre_assistant.core.presentation.incoming.events import IncomingEvent, ReplyAddress
 from compadre_assistant.core.presentation.incoming.ports import (
     BoundReplyAction, CallbackOutcome, ConfirmationAction, PendingConfirmation, ReplyAction, ResponseView,
@@ -57,6 +56,9 @@ class RegisteredAction:
     screen_bound: bool = False  # Кнопка действует только на подтверждённом ручном экране.
     action_target: object | None = None  # Серверные данные цели для проверки владельцем.
     section_revision: str | None = None  # Поколение данных раздела, например членство в семье.
+    button_message_id: str | None = None  # Дополнительное сообщение с кнопкой.
+    notice_message_id: str | None = None  # Дополнительная копия кнопки в текущей сводке VK.
+    button_generation: int | None = None  # Поколение экрана с вынесенной кнопкой.
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,8 +108,9 @@ class _DeliveredScreen:
     actions_expire_at: float = 0
     context: ActionContext | None = None
     actions: tuple[BoundReplyAction, ...] = ()
-    visible: tuple[BoundReplyAction, ...] = ()  # Кнопки последней доставленной панели.
     view: PreparedResponseView | None = None
+    button_messages: tuple[str, ...] = ()  # Клавиатуры сверх лимита одного сообщения.
+    notice_messages: tuple[str, ...] = ()  # Дополнительные ряды последней фоновой сводки.
 
 
 @dataclass(slots=True)
@@ -203,8 +206,7 @@ class ResponseActionStore:
     def screen_receipt(
         self, event: IncomingEvent, context: ActionContext, generation: int,
         actions: tuple[BoundReplyAction, ...], view: PreparedResponseView | None,
-        previous: Callable[[bool], None] | None, *, deadline: float | None = None,
-        visible: tuple[BoundReplyAction, ...] | None = None,
+        previous: Callable[[bool], None] | None,
     ) -> Callable[[bool], None] | None:
         """Готовит подтверждение доставки ручных действий или очистку старого экрана.
 
@@ -215,8 +217,6 @@ class ResponseActionStore:
             actions: Полный набор проверенных действий либо пустой набор при выходе.
             view: Управляемое представление с отдельным подтверждением ID сообщения.
             previous: Уведомление владельца, которое также должно получить результат.
-            deadline: Верхняя граница срока исходной карточки при листании меню.
-            visible: Кнопки панели для восстановления канальной клавиатуры.
 
         Returns:
             Однократный обработчик факта доставки для адаптера канала.
@@ -226,15 +226,9 @@ class ResponseActionStore:
         key = event.reply_address, event.external_user_id
         with self._lock:
             self._prune()
-            slot = self._screens.get(key)
-            if slot is None:
-                if len(self._screens) >= self._limit:
-                    del self._screens[next(iter(self._screens))]
-                slot = self._screens[key] = _DeliveredScreen(self._clock() + self._ttl)
+            slot = self._screen_slot(key)
             expires = self._clock() + self._ttl
-            if deadline is not None:
-                expires = min(expires, deadline)
-            slot.expires_at = max(slot.expires_at, expires)
+            slot.expires_at = expires
         finished = False
 
         def finish(delivered: bool) -> None:
@@ -254,7 +248,6 @@ class ResponseActionStore:
                     slot.generation = generation
                     slot.context = context
                     slot.actions = actions
-                    slot.visible = visible if visible is not None else actions
                     slot.view = view
             if previous is not None:
                 previous(delivered)
@@ -279,15 +272,8 @@ class ResponseActionStore:
                     if (entry := self._entries.get(action.token)) is not None
                     and entry.confirmation in pending and entry.action in entry.confirmation.actions}
 
-    def screen_actions(self, event: IncomingEvent, context: ActionContext, *,
-                       visible_only: bool = False) -> tuple[BoundReplyAction, ...]:
-        """Возвращает доступные команды экрана или видимые кнопки его панели.
-
-        Args:
-            event: Адрес и автор исходного сообщения.
-            context: Текущий контекст доступа.
-            visible_only: Восстановить клавиатуру с фактически доставленными рядами.
-        """
+    def screen_actions(self, event: IncomingEvent, context: ActionContext) -> tuple[BoundReplyAction, ...]:
+        """Возвращает снимок подтверждённой страницы только её текущему владельцу."""
         with self._lock:
             self._prune()
             slot = self._screens.get((event.reply_address, event.external_user_id or ""))
@@ -302,11 +288,10 @@ class ResponseActionStore:
             if any(action.token and (not (entry := self._entries.get(action.token)) or entry.selected)
                    for action in slot.actions):
                 return ()
-            return slot.visible if visible_only else slot.actions
+            return slot.actions
 
     def prepare_view(
-        self, event: IncomingEvent, context: ActionContext, generation: int, view: ResponseView, *,
-        menu_update: bool = False,
+        self, event: IncomingEvent, context: ActionContext, generation: int, view: ResponseView,
     ) -> PreparedResponseView | None:
         """Готовит одну публикацию или замену подтверждённого сообщения.
 
@@ -315,8 +300,6 @@ class ResponseActionStore:
             context: Контекст активной возможности после повторной проверки.
             generation: Выданное событию поколение до вызова обработчика.
             view: Запрошенное представление возможности.
-            menu_update: Обновляются только кнопки той же карточки. При сбое
-                прежний набор и его исходный срок остаются допустимыми.
 
         Returns:
             Резерв доставки и поколение кнопок либо None при устаревшей
@@ -365,8 +348,7 @@ class ResponseActionStore:
         delivery = ResponseViewDelivery(
             target, view.unavailable,
             lambda: self._start_view(scope, generation),
-            lambda message_id: self._finish_view(scope, generation, target, message_id, view.on_delivered,
-                                                 menu_update=menu_update),
+            lambda message_id: self._finish_view(scope, generation, target, message_id, view.on_delivered),
             allow_multiple_messages=view.allow_multiple_messages,
             target_has_multiple_messages=target_has_parts,
             finish_replacement=finish_replacement,
@@ -389,7 +371,6 @@ class ResponseActionStore:
     def _finish_view(
         self, scope: _ViewScope, generation: int, target: str | None, message_id: str | None,
         on_delivered: Callable[[], None] | None, *, replacement: bool = False, multipart: bool = False,
-        menu_update: bool = False,
     ) -> tuple[str, ...]:
         with self._lock:
             slot = self._views.get(scope)
@@ -417,7 +398,7 @@ class ResponseActionStore:
                     retired = self._retire_views(scope.owner, generation)
                     if previous_id is not None and previous_id != message_id:
                         retired = (*retired, previous_id)
-            elif target is not None and not replacement and not menu_update:
+            elif target is not None and not replacement:
                 # Неопределённый результат edit требует открыть представление снова.
                 slot.delivered_generation = None
         if confirmed and on_delivered is not None:
@@ -475,27 +456,80 @@ class ResponseActionStore:
                 return None
             return entry.context.mode_id
 
-    def menu_source_message_id(self, event: IncomingEvent, token: str) -> str | None:
-        """Находит карточку, когда канал прислал нажатие в меню без ID сообщения.
+    def _screen_slot(self, key: tuple[ReplyAddress, str]) -> _DeliveredScreen:
+        slot = self._screens.get(key)
+        if slot is None:
+            if len(self._screens) >= self._limit:
+                del self._screens[next(iter(self._screens))]
+            slot = self._screens[key] = _DeliveredScreen(self._clock() + self._ttl)
+        return slot
+
+    def button_delivery(
+        self, event: IncomingEvent, generation: int | None,
+    ) -> Callable[[dict[str, str], tuple[str, ...] | None], tuple[str, ...]]:
+        """Готовит подтверждение дополнительных клавиатур одного ответа канала.
 
         Args:
-            event: Адрес чата и автор события выбора.
-            token: Непрозрачный токен нажатой кнопки.
+            event: Чат и владелец, которым доставляются кнопки.
+            generation: Поколение основного ответа. Фоновая сводка передаёт
+                None и дополняет поколение, действующее в начале доставки.
 
         Returns:
-            Подтверждённый ID карточки исходного автора и поколения меню
-            либо None. Допуск к команде отдельно и атомарно проверяет claim.
+            Обработчик токенов и ID сообщений. До доставки None вместо списка
+            ID резервирует новые кнопки. После доставки результат содержит ID
+            клавиатур, которые больше не относятся к текущему экрану.
         """
+        key = event.reply_address, event.external_user_id
+        copies = generation is None
+        with self._lock:
+            self._prune()
+            slot = self._screen_slot(key)
+            expected = slot.generation if copies else generation
+
+        def update(messages: dict[str, str], ids: tuple[str, ...] | None) -> tuple[str, ...]:
+            with self._lock:
+                current = self._screens.get(key)
+                if ids is not None and (current is not slot or current.generation != expected):
+                    return ids
+                for token, message_id in messages.items():
+                    entry = self._entries.get(token)
+                    if entry is not None:
+                        self._entries[token] = (replace(entry, notice_message_id=message_id) if copies else
+                                                replace(entry, button_message_id=message_id, button_generation=expected))
+                if ids is None:
+                    return ()
+                obsolete = current.notice_messages
+                current.notice_messages = ids if copies else ()
+                if not copies:
+                    obsolete += current.button_messages
+                    current.button_messages = ids
+                return obsolete
+
+        return update
+
+    def callback_source(self, event: IncomingEvent, token: str) -> IncomingEvent | None:
+        """Проверяет ID нажатой кнопки и восстанавливает адрес управляемой карточки."""
         with self._lock:
             self._prune()
             entry = self._entries.get(token)
-            if (entry is None or entry.origin != event.reply_address or entry.external_user_id != event.external_user_id
-                    or entry.view is None or not entry.view.delivery.screen_actions_in_menu):
+            if entry is None or entry.origin != event.reply_address or entry.external_user_id != event.external_user_id:
+                return event
+            if entry.button_generation is not None:
+                current = self._screens.get((event.reply_address, event.external_user_id))
+                if current is None or current.generation != entry.button_generation:
+                    return None
+            companion = bool(event.callback_message_id and event.callback_message_id in (
+                entry.button_message_id, entry.notice_message_id,
+            ))
+            if entry.button_message_id is not None and not companion:
                 return None
+            if entry.view is None or (not companion and (event.callback_message_id is not None
+                                                         or not entry.view.delivery.screen_actions_in_menu)):
+                return event
             slot = self._views.get(entry.view.scope)
             if slot is None or slot.delivered_generation != entry.view.generation:
-                return None
-            return slot.delivered_message_id
+                return event
+            return replace(event, callback_message_id=slot.delivered_message_id)
 
     def protects_keyboard(self, event: IncomingEvent, token: str) -> bool:
         """Проверяет, могло ли нажатие прийти с управляемой клавиатуры."""
@@ -512,7 +546,7 @@ class ResponseActionStore:
 
     def register(self, event: IncomingEvent, context: ActionContext,
                  actions: tuple[tuple[ReplyAction, PendingConfirmation | None, ConfirmationAction | None], ...],
-                 *, view: PreparedResponseView | None = None, screen_bound: bool = False, deadline: float | None = None,
+                 *, view: PreparedResponseView | None = None, screen_bound: bool = False,
                  ) -> tuple[BoundReplyAction, ...]:
         """Связывает действия одного ответа с непрозрачными случайными токенами.
 
@@ -522,7 +556,6 @@ class ResponseActionStore:
             actions: Проверенные описания действий и необязательные адресные ожидания.
             view: Поколение управляемого ответа, требующее подтверждения доставки.
             screen_bound: Обычная кнопка также требует активного снимка экрана.
-            deadline: Верхняя граница срока исходных действий при листании панели.
 
         Returns:
             Контракт сериализации адаптером; команда в callback не передаётся.
@@ -533,9 +566,6 @@ class ResponseActionStore:
             self._prune()
             while len(self._entries) + len(actions) > self._limit:
                 del self._entries[next(iter(self._entries))]
-            expires = self._clock() + self._ttl
-            if deadline is not None:
-                expires = min(expires, deadline)
             response_id = token_urlsafe(16)
             result = []
             for description, confirmation, action in actions:
@@ -543,7 +573,7 @@ class ResponseActionStore:
                 if token:
                     self._entries[token] = RegisteredAction(
                         response_id, event.reply_address, event.external_user_id, context,
-                        description.command, expires, confirmation, action, view,
+                        description.command, self._clock() + self._ttl, confirmation, action, view,
                         screen_bound=screen_bound, section_revision=description.menu_revision, action_target=description.action_target,
                     )
                 result.append(BoundReplyAction(
@@ -607,10 +637,6 @@ class ResponseActionStore:
             if allowed_commands is not None and entry.command not in allowed_commands:
                 return None
             # Справка читает текущий контекст. Она оставляет кнопки шага действующими.
-            if isinstance(entry.action_target, MenuPageTarget):
-                if manual and not self.accept_action_event(event, manual=True):
-                    return CallbackOutcome.ALREADY_SELECTED
-                return entry
             if entry.command.split(maxsplit=1)[0] == "/help" and entry.confirmation is None:
                 return entry
             if manual and not self.accept_action_event(event, manual=True):

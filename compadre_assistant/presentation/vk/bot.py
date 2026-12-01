@@ -20,7 +20,7 @@ import httpx
 
 from compadre_assistant.core.presentation.incoming.events import IncomingEvent, ReplyAddress
 from compadre_assistant.core.presentation.incoming.action_contracts import (
-    ActionLayoutLimits, ActionPurpose, ActionScope, SectionMenuDelivery,
+    ActionLayoutLimits, ActionScope, SectionMenuDelivery,
 )
 from compadre_assistant.core.presentation.incoming.ports import (
     BackgroundReply, ChannelCompletionHandler, CommandMenuUpdate,
@@ -29,6 +29,7 @@ from compadre_assistant.core.presentation.incoming.ports import (
 from compadre_assistant.core.presentation.message_content import text_content
 from compadre_assistant.presentation.vk.photos import vk_photo_attachments
 from compadre_assistant.core.presentation.notifications import NotificationDeclined, NotificationRetry
+from compadre_assistant.presentation.shared.keyboard import VK_BOTTOM_MAX_ROWS, keyboard_rows
 from compadre_assistant.presentation.shared.notifications import start_notification_worker
 from compadre_assistant.presentation.vk.rendering import VkChunk, render_vk_content
 from compadre_assistant.presentation.shared.safe_send import (
@@ -82,19 +83,23 @@ def _send_vk_notification(client: VkApiClient, address: ReplyAddress, response: 
     chunk, = render_vk_content(response.content)
     # Сводка дополняет ранее доставленный экран. У копий кнопок сохраняются
     # исходные токены, по которым ядро проверяет владельца и поколение выбора.
-    columns = max(1, (len(response.bound_actions) + 9) // 10)
-    buttons = tuple(replace(item, response_id="notification", row=index // columns)
-                    for index, item in enumerate(response.bound_actions))
-    keyboard = _vk_screen_menu(replace(response, bound_actions=buttons, manual_screen=True), True)
+    buttons = tuple(replace(item, response_id="notification") for item in response.bound_actions)
+    extra = _VkExtraRows(client, int(address.chat_id), logging.getLogger(__name__))
+    delivered = False
     try:
+        shown = extra.screen(replace(response, bound_actions=buttons, manual_screen=True), bottom=True, copies=True)
+        keyboard = _vk_screen_menu(shown, True)
         result = client.send_message(peer_id=int(address.chat_id), text=chunk.text, format_data=chunk.format_data,
                                      keyboard=keyboard)
+        if result is None:
+            raise VkBotError("VK notification has no confirmed message ID")
+        delivered = True
     except VkRateLimitError as error:
         raise NotificationRetry(30) from error
     except VkApiRejection as error:
         raise NotificationDeclined() from error
-    if result is None:
-        raise VkBotError("VK notification has no confirmed message ID")
+    finally:
+        extra.finish(delivered, response)
 
 
 def run_vk_bot(
@@ -888,19 +893,80 @@ def _menu_delivery_for_event(
     return (lambda send: deliver(event, send, response)) if deliver is not None else None
 
 
-def _serialize_vk_command_menu(update: CommandMenuUpdate) -> str:
+class _VkExtraRows:
+    """Доставляет ряды сверх физического лимита отдельными сообщениями того же ответа."""
+
+    def __init__(self, client: Any, peer_id: int, logger: logging.Logger, *, request_id: str | None = None) -> None:
+        self.request_id = request_id
+        self.client = client
+        self.peer_id = peer_id
+        self.logger = logger
+        self.messages: list[str] = []
+        self.tokens: dict[str, str] = {}
+
+    def publish(self, rows: list) -> None:
+        """Публикует только превышение лимита и запоминает подтверждённые cmid."""
+        limit = VK_ACTION_LAYOUT.max_rows
+        for start in range(0, len(rows), limit):
+            part = rows[start:start + limit]
+            keyboard = json.dumps({"one_time": False, "inline": True, "buttons": part},
+                                  ensure_ascii=False, separators=(",", ":"))
+            random_id = randint(1, 2_147_483_647)
+            if self.request_id is not None:
+                # Повтор после потери подтверждения истёкшего ввода не дублирует ряды.
+                key = f"{self.request_id}/buttons/{start}".encode()
+                random_id = int.from_bytes(blake2s(key, digest_size=4).digest(), "big") % 2_147_483_647 + 1
+            cmid = self.client.send_editable_message(peer_id=self.peer_id, text="Действия этого экрана",
+                                                     keyboard=keyboard, random_id=random_id)
+            if type(cmid) is not int or cmid <= 0:
+                raise VkBotError("VK did not confirm additional button rows")
+            self.messages.append(str(cmid))
+            for row in part:
+                for button in row:
+                    action = button["action"]
+                    if action["type"] == "callback":
+                        self.tokens[json.loads(action["payload"])["token"]] = str(cmid)
+
+    def screen(self, response: IncomingResponse, *, bottom: bool, copies: bool = False) -> IncomingResponse:
+        """Отделяет переполнение от основной клавиатуры, сохраняя исходные токены."""
+        actions = tuple(item for item in response.bound_actions if bottom and response.manual_screen or item.scope == ActionScope.SCREEN)
+        try:
+            grouped = keyboard_rows(actions)
+            limit = VK_BOTTOM_MAX_ROWS if bottom else VK_ACTION_LAYOUT.max_rows
+            if len(grouped) <= limit:
+                return response
+            # До первого сетевого вызова проверяем также общую уникальность токенов.
+            serialized = _vk_screen_action_rows(response, max_rows=len(grouped), include_section=bottom and response.manual_screen)
+        except ValueError:
+            # Обычный сериализатор сохранит текст карточки при некорректном описании кнопок.
+            return response
+        overflow = [item for row in grouped[limit:] for item in row if item.token]
+        if response.button_delivery and not copies:
+            response.button_delivery({item.token: "" for item in overflow}, None)
+        self.publish(serialized[limit:])
+        kept = tuple(item for row in grouped[:limit] for item in row)
+        return replace(response, bound_actions=kept)
+
+    def finish(self, delivered: bool, response: IncomingResponse) -> None:
+        """Активирует ряды подтверждённого экрана и снимает устаревшие клавиатуры."""
+        obsolete = () if delivered else tuple(self.messages)
+        if delivered and response.button_delivery:
+            obsolete = response.button_delivery(self.tokens, tuple(self.messages))
+        if obsolete:
+            _clear_vk_managed_keyboards(self.client, self.peer_id, obsolete, self.logger)
+
+
+def _serialize_vk_command_menu(update: CommandMenuUpdate, extra: _VkExtraRows | None = None) -> str:
     """Строит нижнюю клавиатуру из проверенных действий текущего раздела."""
     items = update.menu.section_actions or ()
     callbacks = dict(update.callback_tokens)
-    if len(items) > 50:
+    if extra is None and len(items) > 50:
         raise ValueError("VK keyboard supports at most 50 buttons")
-    # Сохраняем два столбца, пока это укладывается в предел 10 рядов VK.
-    columns = max(2, (len(items) + 9) // 10)
     rows: list[list[dict[str, object]]] = []
     labels = set()
-    for start in range(0, len(items), columns):
+    for action_row in keyboard_rows(items):
         row: list[dict[str, object]] = []
-        for item in items[start:start + columns]:
+        for item in action_row:
             if item.scope != ActionScope.SECTION:
                 raise ValueError("VK bottom keyboard requires section actions")
             label = item.label
@@ -920,6 +986,11 @@ def _serialize_vk_command_menu(update: CommandMenuUpdate) -> str:
                 action = {"type": "text", "label": label, "payload": json.dumps(payload, separators=(",", ":"))}
                 row.append({"action": action, "color": "secondary"})
         rows.append(row)
+    if len(rows) > VK_BOTTOM_MAX_ROWS:
+        if extra is None:
+            raise ValueError("Too many VK keyboard rows")
+        extra.publish(rows[VK_BOTTOM_MAX_ROWS:])
+        rows = rows[:VK_BOTTOM_MAX_ROWS]
     return json.dumps(
         {"one_time": False, "inline": False, "buttons": rows},
         ensure_ascii=False,
@@ -965,14 +1036,19 @@ class _VkMenuUpdateHandler:
         if not 0 < peer_id < 2_000_000_000:
             return False
         chunk, = render_vk_content(response.content)
-        keyboard = _serialize_vk_command_menu(update)
-        digest = blake2s(request_id.encode(), digest_size=4).digest()
-        random_id = int.from_bytes(digest, "big") % 2_147_483_647 + 1
-        self._client.send_message(
-            peer_id=peer_id, text=chunk.text, format_data=chunk.format_data,
-            keyboard=keyboard, random_id=random_id,
-        )
-        return True
+        extra = _VkExtraRows(self._client, peer_id, self._logger, request_id=request_id)
+        delivered = False
+        try:
+            keyboard = _serialize_vk_command_menu(update, extra)
+            digest = blake2s(request_id.encode(), digest_size=4).digest()
+            random_id = int.from_bytes(digest, "big") % 2_147_483_647 + 1
+            delivered = self._client.send_message(
+                peer_id=peer_id, text=chunk.text, format_data=chunk.format_data,
+                keyboard=keyboard, random_id=random_id,
+            ) is not None
+            return delivered
+        finally:
+            extra.finish(delivered, response)
 
     def __call__(self, update: CommandMenuUpdate) -> bool:
         """Оставляет меню без публикации, когда к нему нет сообщения."""
@@ -1016,6 +1092,7 @@ def _safe_send_vk_message(
     callback_trace: str | None = None,
 ) -> bool:
     """Доставляет VK-ответ и возвращает успех независимо от публикации меню."""
+    extra = _VkExtraRows(client, peer_id, logger)
     delivered = False
     replacement_confirmed = False
 
@@ -1024,9 +1101,14 @@ def _safe_send_vk_message(
         replacement_confirmed = True
 
     def send(update: CommandMenuUpdate | None) -> tuple[bool, bool | None]:
+        nonlocal response
+        enabled = VK_INLINE_ACTIONS_ENABLED if include_bound_actions is None else include_bound_actions
+        if enabled:
+            bottom = bool(response.view_delivery and response.view_delivery.screen_actions_in_menu
+                          or response.manual_screen and 0 < peer_id < 2_000_000_000)
+            response = extra.screen(response, bottom=bottom)
         keyboard = None
         if response.manual_screen and 0 < peer_id < 2_000_000_000 and response.view_delivery is None:
-            enabled = VK_INLINE_ACTIONS_ENABLED if include_bound_actions is None else include_bound_actions
             keyboard = _manual_vk_keyboard(response, enabled, logger)
             sent, menu_sent = _send_vk_message(
                 client, peer_id=peer_id, response=response, logger=logger, sleeper=sleeper,
@@ -1036,7 +1118,7 @@ def _safe_send_vk_message(
             return sent and replacement_confirmed, menu_sent and replacement_confirmed
         if update is not None and update.address == ReplyAddress("vk", str(peer_id)) and 0 < peer_id < 2_000_000_000:
             try:
-                keyboard = _serialize_vk_command_menu(update)
+                keyboard = _serialize_vk_command_menu(update, extra)
             except ValueError:
                 logger.warning("VK command menu omitted: invalid keyboard layout")
         deliver = (_send_vk_view if response.view_delivery is not None
@@ -1062,9 +1144,17 @@ def _safe_send_vk_message(
         delivered = deliver_menu(send) if reconcile_menu else send(None)[0]
         if replacement_confirmed and response.retire_views_after_delivery is not None:
             _clear_vk_managed_keyboards(client, peer_id, response.retire_views_after_delivery(), logger)
+        if extra.messages and response.view_delivery is None:
+            delivered = delivered and replacement_confirmed
+    except VkBotError as error:
+        logger.warning("VK additional keyboard delivery failed: %s", error)
+        delivered = False
     finally:
-        if response.after_delivery is not None:
-            response.after_delivery(delivered)
+        try:
+            if response.after_delivery is not None:
+                response.after_delivery(delivered)
+        finally:
+            extra.finish(delivered, response)
     return delivered
 
 
@@ -1381,7 +1471,7 @@ def _serialize_vk_inline_keyboard(response: IncomingResponse) -> str | None:
 
 
 def _vk_screen_menu(response: IncomingResponse, enabled: bool) -> str:
-    rows = _vk_screen_action_rows(response, max_rows=10, include_section=response.manual_screen) if enabled else []
+    rows = _vk_screen_action_rows(response, max_rows=VK_BOTTOM_MAX_ROWS, include_section=response.manual_screen) if enabled else []
     return json.dumps({"one_time": False, "inline": False, "buttons": rows},
                       ensure_ascii=False, separators=(",", ":"))
 
@@ -1409,43 +1499,24 @@ def _vk_screen_action_rows(
         raise ValueError("VK inline buttons must belong to one response")
     seen_tokens: set[str] = set()
     rows: list[list[dict[str, object]]] = []
-    explicit_rows = any(action.row is not None for action in actions)
-    seen_rows: set[int] = set()
-    previous_row = None
-    previous_purpose = None
-    for action in actions:
-        if action.row is not None and (type(action.row) is not int or not 0 <= action.row < max_rows):
-            raise ValueError("VK keyboard row is out of bounds")
-        if explicit_rows:
-            new_row = action.row is None or action.row != previous_row
-            if new_row and action.row is not None and action.row in seen_rows:
-                raise ValueError("VK actions in the same row must be consecutive")
-        else:
-            # Адресный выбор занимает собственный ряд, как в расчёте вместимости.
-            new_row = (not rows or len(rows[-1]) == VK_ACTION_LAYOUT.max_columns
-                       or action.purpose == ActionPurpose.SELECTION or previous_purpose == ActionPurpose.SELECTION)
-        if new_row:
-            rows.append([])
-        if len(rows) > max_rows:
-            raise ValueError("Too many VK keyboard rows")
-        if action.row is not None:
-            seen_rows.add(action.row)
-        previous_row, previous_purpose = action.row, action.purpose
-        row = rows[-1]
-        if len(row) >= VK_ACTION_LAYOUT.max_columns:
-            raise ValueError("VK inline keyboard supports at most 5 buttons per row")
-        token = action.token
-        if not action.label or len(action.label) > 40:
-            raise ValueError("VK callback label must contain 1-40 characters")
-        if action.url is not None:
-            if token:
-                raise ValueError("VK URL action must not have a callback token")
-            row.append({"action": _vk_link_action(action.label, action.url)})
-        else:
-            if token in seen_tokens:
-                raise ValueError("VK callback tokens must be unique")
-            seen_tokens.add(token)
-            row.append(_vk_callback_button(action.label, token))
+    for action_row in keyboard_rows(actions):
+        row = []
+        for action in action_row:
+            token = action.token
+            if not action.label or len(action.label) > 40:
+                raise ValueError("VK callback label must contain 1-40 characters")
+            if action.url is not None:
+                if token:
+                    raise ValueError("VK URL action must not have a callback token")
+                row.append({"action": _vk_link_action(action.label, action.url)})
+            else:
+                if token in seen_tokens:
+                    raise ValueError("VK callback tokens must be unique")
+                seen_tokens.add(token)
+                row.append(_vk_callback_button(action.label, token))
+        rows.append(row)
+    if len(rows) > max_rows:
+        raise ValueError("Too many VK keyboard rows")
     return rows
 
 

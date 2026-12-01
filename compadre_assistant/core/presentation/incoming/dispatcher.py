@@ -48,7 +48,6 @@ from compadre_assistant.core.domain.users.entities import IdentityRebindConfirma
 from compadre_assistant.core.domain.chat_modes import ChatModeKey, ChatModeRepository
 from compadre_assistant.core.domain.users.entities import is_private_chat_address
 from compadre_assistant.core.presentation.incoming.action_selection import ActionContext, ResponseActionStore
-from compadre_assistant.core.presentation.incoming.screen_menu import MenuPageTarget, layout_screen_menu
 
 
 LOGGER = logging.getLogger(__name__)
@@ -283,7 +282,6 @@ class IncomingMessageDispatcher:
             return self.bind_response_actions(event, fallback, store, view_origin=view_origin,
                                               expected_context=expected_context, generation=generation)
 
-        source = response
         descriptions = response.suggested_actions
         response = replace(response, bound_actions=(), view=None, view_delivery=None)
         # Ссылка попадает в канал только после успешной проверки через bound_actions.
@@ -313,8 +311,7 @@ class IncomingMessageDispatcher:
                            and action.command in (candidate.command, f"{candidate.command} {number}")]
                 if snapshot.status == "complete" and len(matches) == 1:
                     pending, canonical_action = matches[0]
-                    actions.append((ReplyAction(action.label, action.command, action_target=pending,
-                                                button_label=action.button_label), pending, canonical_action))
+                    actions.append((ReplyAction(action.label, action.command, action_target=pending), pending, canonical_action))
             confirmation_commands = {action.command for action in response.actions}
             for action in descriptions:
                 if not private_chat:
@@ -322,13 +319,6 @@ class IncomingMessageDispatcher:
                         continue
                     action = replace(action, scope=ActionScope.SCREEN, callback_in_menu=False)
                 if action.url is not None:
-                    if response.menu_deadline is not None and not self._screen_link_available(event, context, action):
-                        # Исходный текст может содержать URL и код. Просроченную
-                        # карточку целиком заменяем подсказкой для нового запроса.
-                        return IncomingResponse(text_content(
-                            "Ссылка на этом экране больше недоступна. Открой раздел заново."),
-                            preserve_source_actions=True, preserve_manual_screen=True,
-                            command_menu_delivery=SectionMenuDelivery.PRESERVE)
                     if (self._suggestion_allowed(action.command, context) and view_origin is not None
                             and view_origin.app_user_id == context.app_user_id
                             and view_origin.access == context.access
@@ -345,7 +335,7 @@ class IncomingMessageDispatcher:
                 # Адресное решение никогда не разрешается через общий ReplyAction.
                 if (not parts or not parts[0].startswith("/")
                         or (parts[0] == "/confirm" and len(parts) > 1 and not _CONFIRM_PAGE.fullmatch(action.command))
-                        or parts[0] == ChatCommand.MENU_PAGE.value or action.command in confirmation_commands
+                        or action.command in confirmation_commands
                         or not self._suggestion_allowed(action.command, context)):
                     continue
                 actions.append((action, None, None))
@@ -355,7 +345,7 @@ class IncomingMessageDispatcher:
                 if response.manual_screen:
                     view = replace(view, screen_actions_in_menu=True, allow_multiple_messages=True)
                 if generation is not None:
-                    prepared = store.prepare_view(event, context, generation, view, menu_update=response.menu_deadline is not None)
+                    prepared = store.prepare_view(event, context, generation, view)
                 if prepared is None:
                     return unavailable(view)
                 delivery = prepared.delivery
@@ -380,35 +370,17 @@ class IncomingMessageDispatcher:
                     unique.setdefault((description.command, description.url),
                                       (description, confirmation, decision))
                 actions = list(unique.values())
-            layout = None
-            if response.manual_screen and event.action_layout.compact_menu and actions:
-                # Оставляем только исходную карточку. Повторный показ не должен удерживать
-                # старые токены, повторять фоновую квитанцию или отправлять изображение снова.
-                template = replace(source, error=None, bound_actions=(), png_image=None, after_delivery=None,
-                                   view_delivery=None, retire_views_after_delivery=None, close_managed_views=False,
-                                   view=replace(view, on_delivered=None) if view else None)
-                layout = layout_screen_menu(tuple(item for item, _, _ in actions), template, response.menu_page)
-                actions.extend((item, None, None) for item in layout.navigation)
-            bound = store.register(event, context, tuple(actions), view=prepared, screen_bound=response.manual_screen,
-                                   deadline=response.menu_deadline)
-            visible = bound
-            if layout is not None and bound:
-                by_command = {(item.command, item.url): item for item in bound}
-                visible = tuple(replace(by_command[item.command, item.url], label=item.label, row=item.row)
-                                for item in layout.buttons)
-                if layout.page > 1:
-                    labels = [by_command[item.command, item.url].label for item in layout.buttons
-                              if not isinstance(item.action_target, MenuPageTarget)]
-                    response = replace(response, content=compose_content(
-                        response.content, f"\n\nДополнительные действия · панель {layout.page} из {layout.page_count}\n",
-                        join_content("\n", labels)))
+            bound = store.register(event, context, tuple(actions), view=prepared, screen_bound=response.manual_screen)
             receipt = response.after_delivery
+            buttons = None
             if generation is not None and not response.preserve_manual_screen:
+                if event.external_user_id is not None:
+                    buttons = store.button_delivery(event, generation)
                 receipt = store.screen_receipt(
                     event, context, generation, bound if response.manual_screen else (), prepared, receipt,
-                    deadline=response.menu_deadline, visible=visible if response.manual_screen else (),
                 )
-            return replace(response, bound_actions=visible, view_delivery=delivery, after_delivery=receipt)
+            return replace(response, bound_actions=bound, view_delivery=delivery, after_delivery=receipt,
+                           button_delivery=buttons)
         except Exception:
             LOGGER.exception("Could not bind response actions")
             return unavailable(view) if view is not None else response
@@ -510,14 +482,6 @@ class IncomingMessageDispatcher:
         try:
             if self.action_context(event) != entry.context:
                 return rejected()
-            if isinstance(entry.action_target, MenuPageTarget):
-                target = entry.action_target
-                view = target.source.view
-                if view is not None:
-                    view = replace(view, update=True, unavailable=view.unavailable or text_content(
-                        "Не удалось обновить меню. Открой раздел заново."))
-                return replace(target.source, menu_page=target.number, menu_deadline=entry.expires_at, view=view,
-                               command_menu_delivery=SectionMenuDelivery.PRESERVE)
             if entry.section_revision is not None and not any(
                     item.command == entry.command and item.menu_revision == entry.section_revision
                     for item in self._reply_section_actions(event) or ()):
@@ -653,19 +617,6 @@ class IncomingMessageDispatcher:
         lines.append("Выбор действует во всех привязанных каналах.")
         return "\n".join(lines)
 
-    def _screen_link_available(
-        self, event: IncomingEvent, context: ActionContext | None, action: ReplyAction | BoundReplyAction,
-    ) -> bool:
-        if not action.url_revision:
-            return True
-        owner = self._registry.by_id(context.mode_id) if context and context.mode_id else None
-        try:
-            return bool(isinstance(owner, ScreenLinkQueryPort) and context.app_user_id and action.url
-                        and owner.link_available(context.app_user_id, event.reply_address, action.url, action.url_revision))
-        except Exception:
-            LOGGER.exception("Could not verify screen link")
-            return False
-
     def _manual_screen_response(
         self, event: IncomingEvent, parsed: ParsedChatCommand | None,
         completion: ChannelCompletionHandler | None, menu_handler: CommandMenuUpdateHandler | None,
@@ -675,8 +626,7 @@ class IncomingMessageDispatcher:
         command = parsed.command if parsed is not None else None
         entered = " ".join(event.text.split())
         decision = command is ChatCommand.CONFIRM and parsed.arguments and not _CONFIRM_PAGE.fullmatch(entered)
-        if command not in (ChatCommand.HELP, ChatCommand.MENU_PAGE) and not decision and (
-                store is None or not store.has_manual_target(event, entered)):
+        if command is not ChatCommand.HELP and not decision and (store is None or not store.has_manual_target(event, entered)):
             return None
         actions = ()
         context = None
@@ -692,8 +642,6 @@ class IncomingMessageDispatcher:
                                     command_menu_delivery=SectionMenuDelivery.PRESERVE)
 
         if command is not ChatCommand.HELP and not any(item.needs_target and item.command == entered for item in actions):
-            if command is ChatCommand.MENU_PAGE:
-                return hint(text_content("Эта страница кнопок недоступна. Введи /help для команд текущего экрана."))
             if decision:
                 return hint(text_content("Подтверждение недоступно. Открой актуальный список подтверждений."))
             return None
@@ -710,10 +658,18 @@ class IncomingMessageDispatcher:
         commands: dict[str, BoundReplyAction] = {}
         for action in actions:
             name = action.command
-            if not self._screen_link_available(event, context, action):
-                if name == entered:
-                    return hint(text_content("Эта ссылка больше недоступна. Открой раздел заново и повтори запрос ссылки."))
-                continue
+            if action.url_revision:
+                owner = self._registry.by_id(context.mode_id) if context and context.mode_id else None
+                try:
+                    available = (isinstance(owner, ScreenLinkQueryPort) and context.app_user_id and action.url and
+                                 owner.link_available(context.app_user_id, event.reply_address, action.url, action.url_revision))
+                except Exception:
+                    LOGGER.exception("Could not verify screen link")
+                    available = False
+                if not available:
+                    if name == entered:
+                        return hint(text_content("Эта ссылка больше недоступна. Открой раздел заново и повтори запрос ссылки."))
+                    continue
             if name in commands:
                 return hint(text_content("На экране неоднозначные варианты. Открой раздел заново."))
             commands[name] = action
