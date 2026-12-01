@@ -53,7 +53,6 @@ class TelegramActionProjectionTest(unittest.TestCase):
         response = IncomingResponse(text_content("Введи номер или /cancel."))
         cases = (
             tuple(replace(action, token=str(index)) for index in range(101)),
-            tuple(replace(action, token=str(index), row=0) for index in range(9)),
             (replace(action, label="x" * 65),),
             (replace(action, token="я" * 33),),
             (replace(action, token="same"), replace(action, token="same")),
@@ -67,9 +66,12 @@ class TelegramActionProjectionTest(unittest.TestCase):
         for actions in cases:
             with self.subTest(actions=actions), self.assertRaises(ValueError):
                 _serialize_telegram_inline_keyboard(replace(response, bound_actions=actions), aiogram)
-        boundary = tuple(replace(action, token=str(index)) for index in range(100))
-        self.assertEqual(len(_serialize_telegram_inline_keyboard(
-            replace(response, bound_actions=boundary), aiogram).inline_keyboard), TELEGRAM_ACTION_LAYOUT.max_rows)
+        for count in (9, 100):
+            buttons = tuple(replace(action, token=str(i), row=0) for i in range(count))
+            rows = _serialize_telegram_inline_keyboard(replace(response, bound_actions=buttons), aiogram).inline_keyboard
+            self.assertEqual(len(rows), (count + 1) // 2)
+            self.assertTrue(all(1 <= len(row) <= 2 for row in rows))
+            self.assertEqual([b.callback_data for row in rows for b in row], [a.token for a in buttons])
         unicode_button = replace(action, token="я" * 32)
         self.assertEqual(_serialize_telegram_inline_keyboard(
             replace(response, bound_actions=(unicode_button,)), aiogram).inline_keyboard[0][0].callback_data,
@@ -157,8 +159,9 @@ class TelegramScreenDeliveryTest(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(len(sent), 1)
         self.assertTrue(all("reply_markup" not in call.kwargs for call in sent[:-1]))
         rows = sent[-1].kwargs["reply_markup"].inline_keyboard
-        self.assertEqual(rows[1][0].url, "https://example.com")
-        self.assertIsNone(rows[1][0].callback_data)
+        self.assertEqual([[b.text for b in row] for row in rows], [["Выбрать", "Сайт"]])
+        self.assertEqual(rows[0][1].url, "https://example.com")
+        self.assertIsNone(rows[0][1].callback_data)
 
     async def test_hidden_buttons_preserve_text_manual_command_and_delivery(self):
         """Невместимая подпись сохраняет полный текст и ручную команду."""

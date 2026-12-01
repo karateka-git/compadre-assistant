@@ -8,6 +8,7 @@ import time
 from collections.abc import Awaitable, Callable
 from concurrent.futures import Future, InvalidStateError
 from concurrent.futures import TimeoutError as FutureTimeoutError
+from dataclasses import replace
 from io import BytesIO
 from typing import Any
 from urllib.parse import urlsplit
@@ -23,6 +24,7 @@ from compadre_assistant.core.presentation.incoming.ports import (
 )
 from compadre_assistant.core.presentation.message_content import text_content
 from compadre_assistant.core.presentation.notifications import NotificationDeclined, NotificationRetry
+from compadre_assistant.presentation.shared.keyboard import keyboard_rows
 from compadre_assistant.presentation.shared.notifications import start_notification_worker
 from compadre_assistant.presentation.telegram.rendering import TelegramChunk, render_telegram_content
 from compadre_assistant.presentation.shared.safe_send import (
@@ -789,6 +791,22 @@ async def _send_telegram_png(message: Any, image: bytes) -> None:
     await message.bot.send_photo(chat_id=message.chat.id, photo=photo)
 
 
+def _telegram_button_parts(response: IncomingResponse) -> list[tuple[IncomingResponse, Any]]:
+    """Делит кнопки только при превышении предела Telegram, сохраняя ряды целиком."""
+    if len({a.response_id for a in response.bound_actions}) != 1:
+        raise ValueError("Telegram inline buttons must belong to one response")
+    tokens = [a.token for a in response.bound_actions if a.token]
+    if len(tokens) != len(set(tokens)):
+        raise ValueError("Telegram callback_data tokens must be unique")
+    parts = [[]]
+    for row in keyboard_rows(response.bound_actions):
+        if len(parts[-1]) + len(row) > TELEGRAM_ACTION_LAYOUT.max_buttons:
+            parts.append([])
+        parts[-1].extend(row)
+    responses = [replace(response, bound_actions=tuple(part)) for part in parts]
+    return [(part, _serialize_telegram_inline_keyboard(part, _load_aiogram())) for part in responses]
+
+
 async def safe_send_telegram_reply(
     message: Any,
     response: IncomingResponse,
@@ -820,7 +838,35 @@ async def safe_send_telegram_reply(
     if include_bound_actions is None:
         include_bound_actions = TELEGRAM_INLINE_ACTIONS_ENABLED
     delivered = False
+    extra_ids = []
+    button_messages = {}
     try:
+        if include_bound_actions and len(response.bound_actions) > TELEGRAM_ACTION_LAYOUT.max_buttons:
+            try:
+                parts = _telegram_button_parts(response)
+            except ValueError:
+                logger.warning("Telegram keyboard omitted: invalid action layout")
+                parts = [(response, None)]
+                include_bound_actions = False
+            response = parts[0][0]
+            if response.button_delivery:
+                pending = {a.token: "" for part, _ in parts[1:] for a in part.bound_actions if a.token}
+                response.button_delivery(pending, None)
+            for part, keyboard in parts[1:]:
+                message_id = None
+
+                async def publish() -> None:
+                    nonlocal message_id
+                    sent = await message.answer("Действия этого экрана", reply_markup=keyboard)
+                    message_id = _telegram_message_id(sent)
+                    if message_id is None:
+                        raise ValueError("Telegram did not confirm additional button rows")
+
+                if not await safe_send_async(publish, logger=logger, channel="Telegram", target_id=str(message.chat.id),
+                                             retry_delay_resolver=_telegram_retry_delay, sleeper=sleeper):
+                    return False
+                extra_ids.append(message_id)
+                button_messages.update((a.token, message_id) for a in part.bound_actions if a.token)
         if response.png_image is not None:
             try:
                 await _send_telegram_png(message, response.png_image)
@@ -836,7 +882,14 @@ async def safe_send_telegram_reply(
             for message_id in response.retire_views_after_delivery():
                 await _clear_telegram_inline_keyboard(message, message_id, logger)
     finally:
-        await _notify_telegram_delivery(response, delivered)
+        try:
+            await _notify_telegram_delivery(response, delivered)
+        finally:
+            obsolete = () if delivered else tuple(extra_ids)
+            if delivered and response.button_delivery:
+                obsolete = response.button_delivery(button_messages, tuple(extra_ids))
+            for message_id in obsolete:
+                await _clear_telegram_inline_keyboard(message, message_id, logger)
     return delivered
 
 
@@ -1034,37 +1087,26 @@ def _serialize_telegram_inline_keyboard(response: IncomingResponse, aiogram: Any
         raise ValueError("Telegram inline buttons must belong to one response")
     rows = []
     seen_tokens: set[str] = set()
-    seen_rows: set[int] = set()
-    previous_row = None
-    for action in actions:
-        token = action.token
-        if action.url is not None:
-            parsed = urlsplit(action.url)
-            if token or parsed.scheme not in {"http", "https"} or not parsed.hostname:
-                raise ValueError("Telegram URL button requires an HTTP(S) URL without callback_data")
-            button = aiogram.types.InlineKeyboardButton(text=action.label, url=action.url)
-        else:
-            if not token or len(token.encode("utf-8")) > 64:
-                raise ValueError("Telegram callback_data must contain 1-64 bytes")
-            if token in seen_tokens:
-                raise ValueError("Telegram callback_data tokens must be unique")
-            seen_tokens.add(token)
-            button = aiogram.types.InlineKeyboardButton(text=action.label, callback_data=token)
-        if not action.label or len(action.label) > limits.max_label_length:
-            raise ValueError("Telegram inline button text must contain 1-64 characters")
-        if action.row is not None and (type(action.row) is not int or action.row < 0):
-            raise ValueError("Telegram action row must be a nonnegative integer")
-        if action.row is not None and action.row == previous_row:
-            rows[-1].append(button)
-        else:
-            if action.row is not None and action.row in seen_rows:
-                raise ValueError("Telegram actions in the same row must be consecutive")
-            rows.append([button])
-        if action.row is not None:
-            seen_rows.add(action.row)
-        previous_row = action.row
-        if len(rows) > limits.max_rows or len(rows[-1]) > limits.max_columns:
-            raise ValueError("Telegram inline keyboard exceeds row or column limit")
+    for action_row in keyboard_rows(actions):
+        row = []
+        for action in action_row:
+            token = action.token
+            if action.url is not None:
+                parsed = urlsplit(action.url)
+                if token or parsed.scheme not in {"http", "https"} or not parsed.hostname:
+                    raise ValueError("Telegram URL button requires an HTTP(S) URL without callback_data")
+                button = aiogram.types.InlineKeyboardButton(text=action.label, url=action.url)
+            else:
+                if not token or len(token.encode("utf-8")) > 64:
+                    raise ValueError("Telegram callback_data must contain 1-64 bytes")
+                if token in seen_tokens:
+                    raise ValueError("Telegram callback_data tokens must be unique")
+                seen_tokens.add(token)
+                button = aiogram.types.InlineKeyboardButton(text=action.label, callback_data=token)
+            if not action.label or len(action.label) > limits.max_label_length:
+                raise ValueError("Telegram inline button text must contain 1-64 characters")
+            row.append(button)
+        rows.append(row)
     return aiogram.types.InlineKeyboardMarkup(inline_keyboard=rows)
 
 

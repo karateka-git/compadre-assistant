@@ -849,8 +849,11 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 service.confirm.side_effect = lambda *args, **kwargs: ObsidianConfirmationResult(
                     ObsidianConfirmationStatus.FAILED, current[0], GitHubGatewayError("offline"))
                 selection = FakeVaultSelectionManager(selected=_test_vault(user.id))
-                handler = ObsidianMessageHandler(article_url_use_case=FakeArticleUrlUseCase(),
-                                                 vault_selection_manager=selection, obsidian_confirmation_service=service)
+                handler = ObsidianMessageHandler(
+                    article_url_use_case=FakeArticleUrlUseCase(), article_analysis_use_case=FakeAnalysisUseCase(),
+                    vault_selection_manager=selection, vault_sync_manager=FakeVaultSyncManager(),
+                    obsidian_confirmation_service=service,
+                )
                 self.open_channels({}, capabilities=(handler,))
 
                 async def choose(label):
@@ -860,7 +863,22 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                         await self.press(channel, *self.inline_action(channel, label), chat=chat, author="1001")
 
                 await self.send(channel, "/start", chat=chat, author="1001")
+                before = len(self.vk.events)
                 await choose("Статьи в Obsidian")
+                if channel == "telegram":
+                    keyboard = self.telegram[-1][1]["reply_markup"].inline_keyboard
+                    rows = [[button.text for button in row] for row in keyboard]
+                else:
+                    keyboards = [keys for method, _, keys in self.vk.events[before:]
+                                 if method in ("send", "edit") and keys and keys["buttons"]]
+                    self.assertEqual(len(keyboards), 1 if chat == "1001" else 2)
+                    rows = [[b["action"]["label"] for b in row] for k in keyboards for row in k["buttons"]]
+                self.assertTrue(all(1 <= len(row) <= 2 for row in rows))
+                self.assertTrue(all(len(label) <= 12 for row in rows if len(row) == 2 for label in row))
+                self.assertCountEqual([label for row in rows for label in row], [
+                    "Завершить разбор №7", "Отменить запрос №7", "Проверить состояние", "Синхронизировать",
+                    "Повторить анализ", "Отключить хранилище", "Подтверждения", "Помощь", "Выйти из режима",
+                ])
                 self.assertIn(proposal.reasoning, "\n".join(self.vk.texts.values()) if channel == "vk" else self.last(channel)[0])
                 label = "Завершить разбор №7"
                 token, message_id = self.inline_action(channel, label)
@@ -1817,6 +1835,54 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 await self.send(channel, "1")
                 self.assertEqual(len(self.owner.selected), count_before)
                 self.assertIn("Список изменился", self.last(channel)[0])
+
+    async def test_telegram_overflow_keeps_every_button_and_rejects_partially_sent_choices(self):
+        """101-я позиция ведёт к своей цели только после отправки всего экрана."""
+        class WideList(NeutralScreenCapability):
+            def handle(self, context, event):
+                """Открывает страницу из 101 пронумерованной позиции с ручными командами."""
+                if event.text == "/objects":
+                    actions = tuple(ReplyAction(f"{n}. Объект", f"/pick {n}", action_target=f"id-{n}",
+                                                purpose=ActionPurpose.SELECTION) for n in range(1, 102))
+                    return CapabilityResult(IncomingResponse(
+                        text_content("Страница объектов\n" + "\n".join(a.label for a in actions)),
+                        suggested_actions=actions, manual_screen=True))
+                return super().handle(context, event)
+
+        owner = WideList()
+        owner.items = [(f"id-{n}", f"Объект {n}") for n in range(1, 102)]
+        self.open_channels({}, capabilities=(owner,))
+        await self.send("telegram", "/screens")
+        await self.send("telegram", "/objects")
+        extra_id, extra = self.telegram[-2]
+        main_id, main = self.telegram[-1]
+        rows = main["reply_markup"].inline_keyboard + extra["reply_markup"].inline_keyboard
+        picked = [row[0].text for row in rows if row[0].text.endswith(". Объект")]
+        self.assertEqual(picked, [f"{n}. Объект" for n in range(1, 102)])
+        self.assertTrue(all(len(row) == 1 for row in rows if row[0].text.endswith(". Объект")))
+        self.assertIn("101. Объект", main["text"])
+        choice = extra["reply_markup"].inline_keyboard[0][0].callback_data
+        await self.press("telegram", choice, main_id)
+        self.assertEqual(owner.selected, [])
+
+        original = self.bot.send_message.side_effect
+
+        async def fail_main(**kwargs):
+            if "Страница объектов" in kwargs["text"]:
+                raise RuntimeError("no main message")
+            return await original(**kwargs)
+
+        self.bot.send_message.side_effect = fail_main
+        await self.send("telegram", "/objects")
+        failed_id, failed = self.telegram[-1]
+        self.assertIn(failed_id, self.telegram_cleared)
+        self.assertNotIn(extra_id, self.telegram_cleared)
+        self.bot.send_message.side_effect = original
+        await self.press("telegram", failed["reply_markup"].inline_keyboard[0][0].callback_data, failed_id)
+        self.assertEqual(owner.selected, [])
+        await self.press("telegram", choice, extra_id)
+        self.assertEqual(owner.selected[-1][1], "id-101")
+        self.assertIn(extra_id, self.telegram_cleared)
 
     async def test_plain_inline_card_rejects_a_second_choice_without_a_message(self):
         """У обычной карточки обе кнопки делят один допуск к выбору."""

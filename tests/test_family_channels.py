@@ -257,7 +257,7 @@ class FamilyChannelsTest(unittest.TestCase):
                     if identity.channel == "vk":
                         from compadre_assistant.presentation.vk.bot import _vk_screen_action_rows
                         self.assertTrue(positions.view_delivery.screen_actions_in_menu)
-                        self.assertEqual(len(_vk_screen_action_rows(positions, max_rows=10)), 7)
+                        self.assertEqual(len(_vk_screen_action_rows(positions, max_rows=10)), 8)
                     more = self._choose(processor, identity, positions, next_label)
                     self.assertEqual(more.view_delivery.target_message_id, original_id)
                     row = self._choose(processor, identity, more, "5. Товар 4")
@@ -730,12 +730,12 @@ class FamilyChannelsTest(unittest.TestCase):
                         home = self._send(processor, identity, "/family_expenses")
                         self.assertTrue(home.view_delivery.screen_actions_in_menu)
                         rows = _vk_screen_action_rows(home, max_rows=10)
-                        labels = [button["action"]["label"] for button in rows[0]]
+                        labels = [[button["action"]["label"] for button in row] for row in rows[:2]]
                     else:
                         home = self._choose(processor, identity, menu, "Расходы")
                         rows = _serialize_telegram_inline_keyboard(home, aiogram).inline_keyboard
-                        labels = [button.text for button in rows[0]]
-                    self.assertEqual(labels, ["Добавить расход", "Продолжить черновик"])
+                        labels = [[button.text for button in row] for row in rows[:2]]
+                    self.assertEqual(labels, [["Добавить расход"], ["Продолжить черновик"]])
                     groups = self._choose(processor, identity, home, "По категориям")
                     home = self._choose(processor, identity, groups, "Назад")
                     self.assertIn("Продолжить черновик", [a.label for a in home.bound_actions])
