@@ -372,11 +372,15 @@ class IncomingMessageDispatcher:
                 actions = list(unique.values())
             bound = store.register(event, context, tuple(actions), view=prepared, screen_bound=response.manual_screen)
             receipt = response.after_delivery
+            buttons = None
             if generation is not None and not response.preserve_manual_screen:
+                if event.external_user_id is not None:
+                    buttons = store.button_delivery(event, generation)
                 receipt = store.screen_receipt(
                     event, context, generation, bound if response.manual_screen else (), prepared, receipt,
                 )
-            return replace(response, bound_actions=bound, view_delivery=delivery, after_delivery=receipt)
+            return replace(response, bound_actions=bound, view_delivery=delivery, after_delivery=receipt,
+                           button_delivery=buttons)
         except Exception:
             LOGGER.exception("Could not bind response actions")
             return unavailable(view) if view is not None else response

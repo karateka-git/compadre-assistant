@@ -9,6 +9,7 @@ from ..domain.expenses import ExpenseAccess, ExpenseLineRef, ExpenseRepository
 from ..domain.expense_categories import ExpenseCategory, category_label
 from .expense_chart import render_chart
 from .expense_receipt import day_label, item_details, money, receipt_header, receipt_pages
+from compadre_assistant.core.presentation.incoming.action_contracts import ActionPurpose
 from compadre_assistant.core.presentation.incoming.ports import ReplyAction, IncomingResponse
 from compadre_assistant.core.presentation.message_content import text_content
 
@@ -118,6 +119,7 @@ class ExpenseBrowser:
             if in_menu and len(label + suffix) > 40:
                 label = label[:39 - len(suffix)].rstrip() + "…"
             actions.append(ReplyAction((label + suffix)[:40], cmd, row=row,
+                                       purpose=ActionPurpose.SELECTION if number is not None else ActionPurpose.ACTION,
                                        action_target=ExpenseTarget(token, self.revision, target)))
 
         def pages(last: int, row: int) -> str:

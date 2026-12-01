@@ -56,6 +56,9 @@ class RegisteredAction:
     screen_bound: bool = False  # Кнопка действует только на подтверждённом ручном экране.
     action_target: object | None = None  # Серверные данные цели для проверки владельцем.
     section_revision: str | None = None  # Поколение данных раздела, например членство в семье.
+    button_message_id: str | None = None  # Дополнительное сообщение с кнопкой.
+    notice_message_id: str | None = None  # Дополнительная копия кнопки в текущей сводке VK.
+    button_generation: int | None = None  # Поколение экрана с вынесенной кнопкой.
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,6 +109,8 @@ class _DeliveredScreen:
     context: ActionContext | None = None
     actions: tuple[BoundReplyAction, ...] = ()
     view: PreparedResponseView | None = None
+    button_messages: tuple[str, ...] = ()  # Клавиатуры сверх лимита одного сообщения.
+    notice_messages: tuple[str, ...] = ()  # Дополнительные ряды последней фоновой сводки.
 
 
 @dataclass(slots=True)
@@ -221,11 +226,7 @@ class ResponseActionStore:
         key = event.reply_address, event.external_user_id
         with self._lock:
             self._prune()
-            slot = self._screens.get(key)
-            if slot is None:
-                if len(self._screens) >= self._limit:
-                    del self._screens[next(iter(self._screens))]
-                slot = self._screens[key] = _DeliveredScreen(self._clock() + self._ttl)
+            slot = self._screen_slot(key)
             expires = self._clock() + self._ttl
             slot.expires_at = expires
         finished = False
@@ -455,27 +456,80 @@ class ResponseActionStore:
                 return None
             return entry.context.mode_id
 
-    def menu_source_message_id(self, event: IncomingEvent, token: str) -> str | None:
-        """Находит карточку, когда канал прислал нажатие в меню без ID сообщения.
+    def _screen_slot(self, key: tuple[ReplyAddress, str]) -> _DeliveredScreen:
+        slot = self._screens.get(key)
+        if slot is None:
+            if len(self._screens) >= self._limit:
+                del self._screens[next(iter(self._screens))]
+            slot = self._screens[key] = _DeliveredScreen(self._clock() + self._ttl)
+        return slot
+
+    def button_delivery(
+        self, event: IncomingEvent, generation: int | None,
+    ) -> Callable[[dict[str, str], tuple[str, ...] | None], tuple[str, ...]]:
+        """Готовит подтверждение дополнительных клавиатур одного ответа канала.
 
         Args:
-            event: Адрес чата и автор события выбора.
-            token: Непрозрачный токен нажатой кнопки.
+            event: Чат и владелец, которым доставляются кнопки.
+            generation: Поколение основного ответа. Фоновая сводка передаёт
+                None и дополняет поколение, действующее в начале доставки.
 
         Returns:
-            Подтверждённый ID карточки исходного автора и поколения меню
-            либо None. Допуск к команде отдельно и атомарно проверяет claim.
+            Обработчик токенов и ID сообщений. До доставки None вместо списка
+            ID резервирует новые кнопки. После доставки результат содержит ID
+            клавиатур, которые больше не относятся к текущему экрану.
         """
+        key = event.reply_address, event.external_user_id
+        copies = generation is None
+        with self._lock:
+            self._prune()
+            slot = self._screen_slot(key)
+            expected = slot.generation if copies else generation
+
+        def update(messages: dict[str, str], ids: tuple[str, ...] | None) -> tuple[str, ...]:
+            with self._lock:
+                current = self._screens.get(key)
+                if ids is not None and (current is not slot or current.generation != expected):
+                    return ids
+                for token, message_id in messages.items():
+                    entry = self._entries.get(token)
+                    if entry is not None:
+                        self._entries[token] = (replace(entry, notice_message_id=message_id) if copies else
+                                                replace(entry, button_message_id=message_id, button_generation=expected))
+                if ids is None:
+                    return ()
+                obsolete = current.notice_messages
+                current.notice_messages = ids if copies else ()
+                if not copies:
+                    obsolete += current.button_messages
+                    current.button_messages = ids
+                return obsolete
+
+        return update
+
+    def callback_source(self, event: IncomingEvent, token: str) -> IncomingEvent | None:
+        """Проверяет ID нажатой кнопки и восстанавливает адрес управляемой карточки."""
         with self._lock:
             self._prune()
             entry = self._entries.get(token)
-            if (entry is None or entry.origin != event.reply_address or entry.external_user_id != event.external_user_id
-                    or entry.view is None or not entry.view.delivery.screen_actions_in_menu):
+            if entry is None or entry.origin != event.reply_address or entry.external_user_id != event.external_user_id:
+                return event
+            if entry.button_generation is not None:
+                current = self._screens.get((event.reply_address, event.external_user_id))
+                if current is None or current.generation != entry.button_generation:
+                    return None
+            companion = bool(event.callback_message_id and event.callback_message_id in (
+                entry.button_message_id, entry.notice_message_id,
+            ))
+            if entry.button_message_id is not None and not companion:
                 return None
+            if entry.view is None or (not companion and (event.callback_message_id is not None
+                                                         or not entry.view.delivery.screen_actions_in_menu)):
+                return event
             slot = self._views.get(entry.view.scope)
             if slot is None or slot.delivered_generation != entry.view.generation:
-                return None
-            return slot.delivered_message_id
+                return event
+            return replace(event, callback_message_id=slot.delivered_message_id)
 
     def protects_keyboard(self, event: IncomingEvent, token: str) -> bool:
         """Проверяет, могло ли нажатие прийти с управляемой клавиатуры."""

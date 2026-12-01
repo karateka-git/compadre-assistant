@@ -83,7 +83,7 @@ class TelegramResponseViewsTest(unittest.IsolatedAsyncioTestCase):
         """Публикует представление и возвращает видимые callback tokens."""
         await self.send("/show_view")
         keyboard = self.bot.send_message.await_args.kwargs["reply_markup"].inline_keyboard
-        return [row[0].callback_data for row in keyboard]
+        return [b.callback_data for row in keyboard for b in row]
 
     async def test_choices_and_manual_command_replace_text_and_keyboard_in_one_message(self) -> None:
         """После двух выборов ручная команда снимает кнопки одним edit."""
@@ -103,7 +103,7 @@ class TelegramResponseViewsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(updated["parse_mode"], "HTML")
         self.assertIn("Состояние: A.", updated["text"])
         current = updated["reply_markup"].inline_keyboard
-        self.assertEqual([row[0].text for row in current], ["B", "C"])
+        self.assertEqual([[b.text for b in row] for row in current], [["B", "C"]])
         new_sibling = current[0][0].callback_data
         self.assertNotEqual(new_sibling, old_sibling)
         self.assertEqual(self.bot.send_message.await_count, sent)

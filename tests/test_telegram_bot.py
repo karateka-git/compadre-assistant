@@ -378,8 +378,8 @@ class TelegramBotHelpersTest(unittest.TestCase):
         ))
         keyboard = _serialize_telegram_inline_keyboard(response, __import__("aiogram"))
         self.assertIsInstance(keyboard, InlineKeyboardMarkup)
-        self.assertEqual([(row[0].text, row[0].callback_data) for row in keyboard.inline_keyboard],
-                         [("Справка", "a" * 32), ("Повторить", "b" * 32)])
+        self.assertEqual([[(button.text, button.callback_data) for button in row] for row in keyboard.inline_keyboard],
+                         [[("Справка", "a" * 32), ("Повторить", "b" * 32)]])
         plain_actions = IncomingResponse(
             text_content("Выполни /help"),
             actions=(ConfirmationAction("c1", "Подтвердить", "/confirm x"),),
