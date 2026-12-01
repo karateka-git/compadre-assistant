@@ -225,28 +225,43 @@ class ChannelRenderingDeliveryTest(unittest.TestCase):
             asyncio.run(safe_send_telegram_reply(target, IncomingResponse(text_content("abcdefghij")), logger=self.logger, limit=4))
         self.assertEqual(calls, [("abcd", "HTML"), ("efgh", "HTML")])
 
-    def test_invalid_keyboard_preserves_all_parts(self) -> None:
-        """Лимиты кнопок не изменяют содержание и разбиение длинного ответа."""
+    def test_keyboard_limits_preserve_full_multipart_text_and_valid_buttons(self) -> None:
+        """Длинная подпись сохраняет только текст, корректное переполнение сохраняет также кнопки."""
+        class ConfirmedMessage(TelegramMessage):
+            async def answer(self, text, *, parse_mode=None, reply_markup=None):
+                """Сохраняет сообщение и подтверждает его ID, как Telegram."""
+                await super().answer(text, parse_mode=parse_mode, reply_markup=reply_markup)
+                return SimpleNamespace(message_id=len(self.answers))
+
         for channel, max_buttons, max_label in (("telegram", 100, 64), ("vk", 30, 40)):
             for labels in (("я" * (max_label + 1),), ("Выбор",) * (max_buttons + 1)):
                 with self.subTest(channel=channel, count=len(labels)):
-                    actions = tuple(ConfirmationAction(str(index), label,
-                        "/confirm no")
-                        for index, label in enumerate(labels))
-                    response = IncomingResponse(self.response.content, actions=actions,
-                        bound_actions=tuple(BoundReplyAction(label, str(index).zfill(32), "response")
-                                            for index, label in enumerate(labels)))
-                    with self.assertLogs(self.logger, level="WARNING"):
-                        if channel == "telegram":
-                            target = TelegramMessage()
-                            asyncio.run(safe_send_telegram_reply(
-                                target, response, logger=self.logger, include_bound_actions=True))
-                            self.assertEqual(target.answers,
-                                [part.text for part in render_telegram_content(response.content)])
-                        else:
-                            target = FakeVkClient()
-                            _safe_send_vk_message(target, peer_id=42, response=response,
-                                logger=self.logger, include_bound_actions=True)
-                            self.assertEqual(target.messages,
-                                [(42, part.text) for part in render_vk_content(response.content)])
-                            self.assertTrue(all(keyboard is None for keyboard in target.keyboards))
+                    actions = tuple(BoundReplyAction(label, str(i).zfill(32), "response")
+                                    for i, label in enumerate(labels))
+                    response = IncomingResponse(self.response.content, bound_actions=actions)
+                    if channel == "telegram":
+                        target = ConfirmedMessage()
+                        delivered = asyncio.run(safe_send_telegram_reply(
+                            target, response, logger=self.logger, include_bound_actions=True))
+                        expected = [part.text for part in render_telegram_content(response.content)]
+                        texts = target.answers
+                        groups = [[b.callback_data for row in keyboard.inline_keyboard for b in row]
+                                  for keyboard in target.reply_markups if keyboard]
+                    else:
+                        target = FakeVkClient()
+                        delivered = _safe_send_vk_message(target, peer_id=42, response=response,
+                                                          logger=self.logger, include_bound_actions=True)
+                        expected = [part.text for part in render_vk_content(response.content)]
+                        texts = [text for _, text in target.messages]
+                        groups = [[json.loads(b["action"]["payload"])["token"]
+                                   for row in json.loads(keyboard)["buttons"] for b in row]
+                                  for keyboard in target.keyboards if keyboard]
+                    self.assertTrue(delivered)
+                    self.assertEqual(texts[-len(expected):], expected)
+                    if len(actions) > max_buttons:
+                        self.assertEqual(texts[:-len(expected)], ["Действия этого экрана"] * (len(groups) - 1))
+                        self.assertEqual([t for group in [groups[-1], *groups[:-1]] for t in group],
+                                         [a.token for a in actions])
+                    else:
+                        self.assertEqual(texts, expected)
+                        self.assertEqual(groups, [])

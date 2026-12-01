@@ -329,6 +329,9 @@ class IncomingResponse:
     callback_outcome: CallbackOutcome | None = None
     manual_screen: bool = False  # Владелец перечислил полный набор действий этого экрана.
     preserve_manual_screen: bool = False  # Подсказка или ссылка оставляет исходный экран действующим.
+    # Канал сообщает, в каких сообщениях физически поместились дополнительные ряды.
+    button_delivery: Callable[[dict[str, str], tuple[str, ...] | None], tuple[str, ...]] | None = field(
+        default=None, repr=False, compare=False)
 
     @classmethod
     def for_callback(cls, outcome: CallbackOutcome) -> IncomingResponse:

@@ -724,9 +724,19 @@ class VkBotTest(unittest.TestCase):
         many_commands = CommandMenu(section_actions=tuple(
             ReplyAction(f"Команда {index}", f"/command_{index}", scope=ActionScope.SECTION) for index in range(50)
         ))
-        many_keyboard = json.loads(_serialize_vk_command_menu(CommandMenuUpdate(address, many_commands)))
-        self.assertEqual(len(many_keyboard["buttons"]), 10)
-        self.assertTrue(all(len(row) == 5 for row in many_keyboard["buttons"]))
+        client = FakeVkClient()
+        handler = _create_vk_menu_update_handler(client, logger=logging.getLogger(__name__))
+        self.assertTrue(handler.send_expiry("request", IncomingResponse(text_content("Истёк срок ввода")),
+                                              CommandMenuUpdate(address, many_commands)))
+        keyboards = [json.loads(value) for value in client.keyboards]
+        bottom = keyboards[-1]
+        self.assertFalse(bottom["inline"])
+        self.assertEqual(len(bottom["buttons"]), 10)
+        self.assertTrue(all(k["inline"] and len(k["buttons"]) <= 6 for k in keyboards[:-1]))
+        shown = [button["action"]["label"] for k in [bottom, *keyboards[:-1]]
+                 for row in k["buttons"] for button in row]
+        self.assertEqual(shown, [item.label for item in many_commands.section_actions])
+        self.assertTrue(all(len(row) <= 2 for k in keyboards for row in k["buttons"]))
 
         oversized = CommandMenu(section_actions=tuple(
             ReplyAction(f"Команда {index}", f"/c{index}", scope=ActionScope.SECTION) for index in range(51)

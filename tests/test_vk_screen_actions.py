@@ -22,7 +22,7 @@ from compadre_assistant.core.presentation.incoming.ports import (
 from compadre_assistant.core.presentation.message_content import text_content
 from compadre_assistant.presentation.vk.bot import (
     VK_ACTION_LAYOUT, VkBotError, _create_vk_menu_update_handler, _handle_update,
-    _safe_send_vk_message, _serialize_vk_command_menu, _serialize_vk_inline_keyboard,
+    _safe_send_vk_message, _send_vk_notification, _serialize_vk_command_menu, _serialize_vk_inline_keyboard,
 )
 from tests.test_screen_actions_core import ActionCapability
 from tests.test_vk_bot import FakeVkClient
@@ -282,6 +282,111 @@ class VkScreenDeliveryTest(unittest.TestCase):
         self.processor.select_action(replace(self.event, callback_message_id=str(sent[-1][1])),
                                      response.bound_actions[0].token)
         self.assertEqual(self.owner.calls[-1][1].text, "/choose first")
+
+    def _wide_card(self, heading="Выбор", *, managed=False):
+        """Готовит реальный ответ с тринадцатью адресными позициями."""
+        self.owner.reply = IncomingResponse(
+            text_content(heading + "\n" + "\n".join(f"{n}. Полное название позиции {n}" for n in range(1, 14))),
+            suggested_actions=tuple(ReplyAction(f"{n}. Позиция", f"/choose {n}", purpose=ActionPurpose.SELECTION)
+                                    for n in range(1, 14)),
+            manual_screen=True, view=ResponseView("wide") if managed else None,
+        )
+        return self.processor(replace(self.event, text="/choose"))
+
+    def test_overflow_buttons_reach_managed_card_only_from_their_delivered_message(self):
+        """Адресная строка за десятым рядом исполняется с её cmid в той же карточке."""
+        response = self._wide_card(managed=True)
+        self.assertTrue(self.deliver(response))
+        sent = [(mid, k) for method, mid, k in self.client.events if method == "send" and k and k["buttons"]]
+        extra_id, extra = next(item for item in sent if item[1]["inline"])
+        main_id, bottom = next(item for item in sent if not item[1]["inline"])
+        self.assertEqual(len(bottom["buttons"]), 10)
+        labels = [r[0]["action"]["label"] for k in (bottom, extra) for r in k["buttons"]]
+        self.assertEqual(labels[:13], [f"{n}. Позиция" for n in range(1, 14)])
+        token = json.loads(extra["buttons"][0][0]["action"]["payload"])["token"]
+        called = len(self.owner.calls)
+        self.press(token, main_id)
+        self.assertEqual(len(self.owner.calls), called)
+        self.owner.reply = IncomingResponse(text_content("Принято"), manual_screen=True)
+        self.press(token, extra_id)
+        self.assertEqual(self.owner.calls[-1][1].text, "/choose 11")
+        self.assertIn((1001, extra_id), self.client.cleared)
+        self.press(token, extra_id)
+        self.assertEqual(len(self.owner.calls), called + 1)
+
+    def test_all_rows_of_native_section_menu_are_available_with_the_same_commands(self):
+        """Все тринадцать длинных действий штатного меню исполняются без листания."""
+        self.owner.reply = IncomingResponse(text_content("Раздел"))
+        choices = tuple(ReplyAction(f"Открыть вариант {n}", f"/choose {n}", scope=ActionScope.SECTION)
+                        for n in range(1, 14))
+        for number, action in enumerate(choices, 1):
+            self.owner.available = tuple(replace(a, menu_revision=f"version-{number}") for a in choices)
+            start = len(self.client.events)
+            self.send()
+            menus = [(mid, k) for method, mid, k in self.client.events[start:]
+                     if method == "send" and k and k["buttons"]]
+            self.assertEqual(len(menus), 2)
+            observed = {b["action"]["label"]: (mid, b["action"]) for mid, k in menus
+                        for row in k["buttons"] for b in row}
+            self.assertEqual(set(observed), {a.label for a in choices} | {"Помощь"})
+            mid, button = observed[action.label]
+            if button["type"] == "callback":
+                self.press(json.loads(button["payload"])["token"], mid)
+            else:
+                self.send(action.label, payload=button["payload"])
+            self.assertEqual(self.owner.calls[-1][1].text, action.command)
+
+    def test_notification_over_full_menu_preserves_original_card_after_failed_and_successful_send(self):
+        """Сводка и строки покупки действуют сразу, неудачная сводка сохраняет старую карточку."""
+        current = self._wide_card(managed=True)
+        self.assertTrue(self.deliver(current))
+        source = next(mid for method, mid, k in self.client.events if method == "send" and k and k["inline"])
+        address = self.event.reply_address
+        notice = IncomingResponse(text_content("Сводка покупок"), bound_actions=(
+            BoundReplyAction("Открыть покупки", "notice.family.ref", "notice", command="/family shopping"),
+        ))
+        self.client.fail_menu = True
+        with self.assertRaises(VkBotError):
+            _send_vk_notification(self.client, address, self.processor._vk_notice_with_screen(address, notice))
+        self.assertNotIn((1001, source), self.client.cleared)
+        self.client.fail_menu = False
+        start = len(self.client.events)
+        _send_vk_notification(self.client, address, self.processor._vk_notice_with_screen(address, notice))
+        sent = [(mid, k) for method, mid, k in self.client.events[start:] if method == "send"]
+        buttons = [(mid, b["action"]) for mid, k in sent for row in k["buttons"] for b in row]
+        self.assertTrue(all(len(row) <= 2 for _, k in sent for row in k["buttons"]))
+        self.assertCountEqual([a["label"] for _, a in buttons], [a.label for a in current.bound_actions] + ["Открыть покупки"])
+        extra_id, pick = next((mid, a) for mid, a in buttons if a["label"] == "11. Позиция")
+        self.owner.reply = IncomingResponse(text_content("Выбрано"), manual_screen=True)
+        self.press(json.loads(pick["payload"])["token"], extra_id)
+        self.assertEqual(self.owner.calls[-1][1].text, "/choose 11")
+        self.assertIn((1001, source), self.client.cleared)
+        self.assertIn((1001, extra_id), self.client.cleared)
+
+    def test_failed_or_late_overflow_never_replaces_newer_delivered_buttons(self):
+        """Неполная и запоздалая доставка снимают только собственные дополнительные ряды."""
+        older = self._wide_card("Старый экран")
+        current = self._wide_card("Текущий экран")
+        self.assertTrue(self.deliver(current))
+        current_id = next(mid for method, mid, k in self.client.events if method == "send" and k and k["inline"])
+        current_token = next(a.token for a in current.bound_actions if a.command == "/choose 11")
+        self.assertTrue(self.deliver(older))
+        late_id = self.client.cleared[-1][1]
+        self.assertNotEqual(late_id, current_id)
+        pending = self._wide_card("Частичная отправка")
+        self.client.fail_after = len(self.client.messages) + 1
+        self.assertFalse(self.deliver(pending))
+        self.client.fail_after = None
+        failed_id = self.client.cleared[-1][1]
+        self.assertNotIn((1001, current_id), self.client.cleared)
+        called = len(self.owner.calls)
+        for card, mid in ((older, late_id), (pending, failed_id)):
+            self.press(next(a.token for a in card.bound_actions if a.command == "/choose 11"), mid)
+        self.assertEqual(len(self.owner.calls), called)
+        self.owner.reply = IncomingResponse(text_content("Принято"), manual_screen=True)
+        self.press(current_token, current_id)
+        self.assertEqual(self.owner.calls[-1][1].text, "/choose 11")
+        self.assertEqual(len(self.owner.calls), called + 1)
 
     def test_failed_new_generation_keeps_old_selection_and_keyboard(self):
         """Неудачная новая отправка не активирует ещё не показанную цель."""

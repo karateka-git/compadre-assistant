@@ -76,6 +76,7 @@ from compadre_assistant.capabilities.obsidian.smoke import (
     run_pipeline_smoke,
     run_sqlite_smoke,
 )
+from compadre_assistant.presentation.shared.keyboard import VK_BOTTOM_MAX_ROWS, keyboard_rows
 from compadre_assistant.core.data.sqlite.connection import connect_database
 from compadre_assistant.core.data.sqlite.chat_mode_repository import SQLiteChatModeRepository
 from compadre_assistant.core.data.sqlite.capability_preference_repository import SQLiteUserCapabilityPreferenceRepository
@@ -311,7 +312,8 @@ class ChannelMessageProcessor:
                 options = replace(response, bound_actions=(), suggested_actions=menu.section_actions or ())
                 actions = dispatcher.bind_response_actions(event, options, self._response_actions,
                                                            view_origin=context).bound_actions
-        return replace(response, bound_actions=(*actions, *response.bound_actions))
+        return replace(response, bound_actions=(*actions, *response.bound_actions),
+                       button_delivery=self._response_actions.button_delivery(event, None))
 
     def _linked_channels(self, app_user_id: int) -> frozenset[str]:
         with connect_database(self._database_path) as connection:
@@ -620,6 +622,14 @@ class ChannelMessageProcessor:
             )
             if known is not None and not service.owns_known_private_chat(*known):
                 return None
+            if owner is not None and address.channel == "vk" and menu.section_actions:
+                rows = keyboard_rows(menu.section_actions)
+                if len(rows) > VK_BOTTOM_MAX_ROWS:
+                    # Дополнительное сообщение остаётся видимым при смене нижнего
+                    # меню. Его кнопки требуют токена именно доставленного снимка.
+                    menu = replace(menu, section_actions=tuple(
+                        replace(action, callback_in_menu=True) if index >= VK_BOTTOM_MAX_ROWS and action.url is None else action
+                        for index, row in enumerate(rows) for action in row))
             if owner is not None and address.channel == "vk" and any(
                 item.callback_in_menu for item in (menu.section_actions or ())
             ):
@@ -772,10 +782,11 @@ class ChannelMessageProcessor:
                 menu_choice = self._claim_menu_callback(incoming_message, token)
             except Exception:
                 LOGGER.exception("Could not validate section menu callback")
-        if token is not None and incoming_message.callback_message_id is None:
-            source_id = action_store.menu_source_message_id(incoming_message, token)
-            if source_id is not None:
-                incoming_message = replace(incoming_message, callback_message_id=source_id)
+        if token is not None:
+            resolved = action_store.callback_source(incoming_message, token)
+            if resolved is None:
+                return IncomingResponse.for_callback(CallbackOutcome.STALE_MENU)
+            incoming_message = resolved
         menu_updates: list[CommandMenuUpdate] = []
         origin = IncomingEvent(
             incoming_message.channel, incoming_message.chat_id, incoming_message.message_id,

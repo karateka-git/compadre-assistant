@@ -523,7 +523,7 @@ class ExpenseEntry:
         actions = [self._button(session, f"{i + 1}. {(item.product or 'Без детализации')[:24]}", "item", str(i))
                    for i, item in enumerate(items, page * _PAGE)]
         # В VK зарезервированы ряды для раздела навигации и возврата.
-        actions = [replace(action, row=i) for i, action in enumerate(actions)]
+        actions = [replace(action, row=i, purpose=ActionPurpose.SELECTION) for i, action in enumerate(actions)]
         actions.extend(replace(action, row=len(items)) for action in nav)
         actions.append(replace(self._button(session, "Добавить позицию", "add-item"), row=len(items)+bool(nav)))
         actions.append(replace(self._button(session, "Назад", "edit"), row=len(items)+bool(nav)))
@@ -595,6 +595,7 @@ class ExpenseEntry:
                         ("Назад" if session.purchase else "Отменить", "back", nav, None)))
         picker.allowed = tuple(operation for _, operation, _, _ in buttons)
         actions = tuple(ReplyAction(label, f"{EXPENSES} category {operation}", row=row,
+                                    purpose=ActionPurpose.SELECTION if category_id is not None else ActionPurpose.ACTION,
                                     action_target=ExpenseTarget(session.token, picker.revision, category_id=category_id))
                         for label, operation, row, category_id in buttons)
         actions = (*actions, replace(_MENU_HELP, row=nav + 1))
