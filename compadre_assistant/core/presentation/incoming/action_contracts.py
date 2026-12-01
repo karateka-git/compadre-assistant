@@ -59,6 +59,7 @@ class ActionLayoutLimits:
     max_rows: int = 0
     max_columns: int = 0
     max_label_length: int = 0
+    compact_menu: bool = False  # Канал поддерживает доставку и листание панелей действий.
 
     def __post_init__(self) -> None:
         """Отклоняет отрицательные и нецелые ограничения."""

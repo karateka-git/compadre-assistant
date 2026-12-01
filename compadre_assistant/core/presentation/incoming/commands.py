@@ -37,6 +37,9 @@ class ChatCommand(StrEnum):
         member.description = description
         return member
 
+    MENU_PAGE = (
+        "/menu_page", CommandSection.BASIC, "<страница>", "перейти на страницу кнопок текущего экрана",
+    )
     CANCEL = (
         "/cancel", CommandSection.BASIC, "", "отменить ожидающий ввод этого чата",
     )

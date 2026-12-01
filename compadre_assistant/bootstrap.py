@@ -304,7 +304,7 @@ class ChannelMessageProcessor:
                 capability_preference_repository=SQLiteUserCapabilityPreferenceRepository(db),
             )
             context = dispatcher.action_context(event)
-            actions = self._response_actions.screen_actions(event, context)
+            actions = self._response_actions.screen_actions(event, context, visible_only=True)
             if not actions:
                 menu, _ = dispatcher.command_menu_snapshot(event, known_user=known[0], preserve_expired=True,
                                                            cleanup_pending=False)

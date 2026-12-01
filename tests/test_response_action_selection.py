@@ -282,6 +282,33 @@ class ResponseActionSelectionTest(unittest.TestCase):
                         self.processor.select_action(self.event, button.token)
                         execute.assert_not_called()
 
+    def test_compact_confirmation_keeps_full_labels_and_checks_version_after_page_turn(self):
+        """Короткие решения на основной панели сохраняют описания и адресную проверку."""
+        from compadre_assistant.core.presentation.incoming.action_contracts import ActionLayoutLimits
+
+        self.event = replace(self.event, action_layout=ActionLayoutLimits(30, 6, 5, 40, compact_menu=True))
+        approve, pending = self.confirmation()
+        approve = replace(approve, label="Принять предложение по статье", button_label="Принять")
+        cancel = replace(approve, action_id="cancel", command="/confirm no", label="Отменить запрос по статье",
+                         button_label="Отменить")
+        pending = replace(pending, actions=(approve, cancel))
+        items = (ReplyAction("Следующий раздел", "/start"), ReplyAction("Выйти из режима", "/exit"),
+                 ReplyAction("Помощь", "/help"))
+        current = ConfirmationQueryResult("complete", (pending,))
+        with patch.object(IncomingMessageDispatcher, "_action_confirmations", return_value=current) as query:
+            response = self.issue(response=IncomingResponse(text_content("Статья и последствия решения"),
+                                  actions=pending.actions, suggested_actions=items, manual_screen=True))
+            response.after_delivery(True)
+            self.assertEqual([a.label for a in response.bound_actions], ["Принять", "Отменить", "Ещё…", "Помощь"])
+            help_text = response_text(self.processor(replace(self.event, text="/help")))
+            self.assertIn(approve.label, help_text)
+            self.assertIn(cancel.label, help_text)
+            more = self.processor.select_action(self.event, response.bound_actions[2].token)
+            more.after_delivery(True)
+            query.return_value = ConfirmationQueryResult("complete", (replace(pending, version=pending.version + 1),))
+            denied = self.processor(replace(self.event, text="/confirm yes", message_id="stale-revision"))
+            self.assertIn("Подтверждение недоступно", response_text(denied))
+
     def test_confirmation_routes_exact_command_and_invalidates_other_response(self):
         action, pending = self.confirmation()
         with patch.object(IncomingMessageDispatcher, "_action_confirmations",

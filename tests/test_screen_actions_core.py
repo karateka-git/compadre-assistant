@@ -81,6 +81,135 @@ class ScreenActionsCoreTest(unittest.TestCase):
         with patch.object(IncomingMessageDispatcher, "execute", return_value=response):
             return self.processor(event or self.event)
 
+    def test_compact_panels_preserve_card_help_waiting_and_target_until_delivery(self):
+        """Перелистывание сохраняет выбор и ввод при сбое, повторе, истечении и в чужом чате."""
+        limits = ActionLayoutLimits(30, 6, 5, 40, compact_menu=True)
+        for channel in ("telegram", "vk"):
+            with self.subTest(channel=channel):
+                event = replace(self.event, channel=channel, action_layout=limits)
+                now = 1500.0
+                self.processor._response_actions = ResponseActionStore(clock=lambda: now)
+                pending = self.processor._pending_inputs.begin(event.reply_address, "selected", "value",
+                                                              required_mode="selected", external_user_id="1001")
+                deliveries = []
+                items = tuple(ReplyAction(f"Длинное действие {i}", f"/choose {i}", action_target=f"row-{i}")
+                              for i in range(1, 8))
+                card = IncomingResponse(text_content("Карточка 4. Все семь действий."), manual_screen=True,
+                                        suggested_actions=(*items, HELP_SECTION_ACTION), after_delivery=deliveries.append,
+                                        png_image=b"original")
+                first = self.issue(card, event=event)
+                first.after_delivery(True)
+                self.assertEqual(deliveries, [True])
+                self.assertEqual([a.label for a in first.bound_actions], [items[0].label, "Ещё…", "Помощь"])
+                more = first.bound_actions[1]
+                before = len(self.owner.calls)
+                foreign = self.processor.select_action(replace(event, external_user_id="2002"), more.token)
+                self.assertFalse(any(a.command.startswith("/menu_page") for a in foreign.bound_actions))
+                second = self.processor.select_action(event, more.token)
+                self.assertIn(response_text(card), response_text(second))
+                self.assertIn(f"панель 2 из 4\n{items[1].label}\n{items[2].label}", response_text(second))
+                self.assertIsNone(second.png_image)
+                self.assertEqual([a.label for a in second.bound_actions], [items[1].label, items[2].label, "Назад", "Ещё…"])
+                second.after_delivery(False)
+                labels = set()
+                for turn, page in enumerate((2, 3, 4, 3, 2, 1)):
+                    reply = self.processor(replace(event, text=f"/menu_page {page}", message_id=f"panel-{turn}"))
+                    if page == 1:
+                        self.assertEqual(response_text(reply), response_text(card))
+                    else:
+                        self.assertIn(response_text(card), response_text(reply))
+                        self.assertIn(f"панель {page} из 4", response_text(reply))
+                        self.assertEqual(response_text(reply).count("Дополнительные действия"), 1)
+                    reply.after_delivery(True)
+                    for button in reply.bound_actions:
+                        if button.command.startswith("/menu_page "):
+                            entry = self.processor._response_actions._entries[button.token]
+                            template = entry.action_target.source
+                            self.assertEqual(template.suggested_actions, card.suggested_actions)
+                            self.assertFalse(template.bound_actions)
+                            self.assertIsNone(template.after_delivery)
+                            self.assertIsNone(template.png_image)
+                            self.assertEqual(entry.expires_at, 2100)
+                    labels.update(a.label for a in reply.bound_actions)
+                    now += 1
+                self.assertTrue(all(item.label in labels for item in items))
+                self.assertEqual(self.processor._pending_inputs.get(event.reply_address), pending)
+                self.assertEqual(deliveries, [True])
+                self.assertEqual(len(self.owner.calls), before)
+                help_text = response_text(self.processor(replace(event, text="/help")))
+                self.assertTrue(all(item.command in help_text for item in items))
+                self.assertIsNotNone(self.processor.select_action(event, more.token).callback_outcome)
+                now = 2101.0
+                expired = self.processor(replace(event, text="/menu_page 2", message_id="expired"))
+                self.assertIn("страница кнопок недоступна", response_text(expired))
+                self.assertEqual(len(self.owner.calls), before)
+
+    def test_compact_menu_does_not_repeat_a_card_with_an_expired_link(self):
+        """Повторная публикация всей карточки требует актуальной ссылки из её текста."""
+        event = replace(self.event, action_layout=ActionLayoutLimits(30, 6, 5, 40, compact_menu=True))
+        items = (ReplyAction("Первое действие", "/choose first"), ReplyAction("Второе действие", "/choose second"),
+                 ReplyAction("Получить доступ", "/choose open", url="https://example.com", url_revision="code-7"),
+                 HELP_SECTION_ACTION)
+        card = self.issue(IncomingResponse(text_content("Код 123, https://example.com"), manual_screen=True,
+                                           suggested_actions=items), event=event)
+        card.after_delivery(True)
+        with patch.object(ActionCapability, "link_available", create=True, return_value=False):
+            denied = self.processor(replace(event, text="/menu_page 2", message_id="expired-url"))
+            self.assertIn("Ссылка на этом экране больше недоступна", response_text(denied))
+            self.assertNotIn("123", response_text(denied))
+            self.assertFalse(denied.bound_actions)
+
+    def test_compact_list_shows_each_position_on_a_row_and_preserves_hidden_choice(self):
+        """Список имеет до двух служебных рядов, полный номер остаётся рабочей командой."""
+        event = replace(self.event, action_layout=ActionLayoutLimits(30, 6, 5, 40, compact_menu=True))
+        items = tuple(ReplyAction(f"{i}. Позиция", f"/choose {i}", purpose=ActionPurpose.SELECTION,
+                                  action_target=f"row-{i}") for i in range(1, 5))
+        other = tuple(ReplyAction(f"Дополнительно {i}", f"/choose option {i}") for i in range(4))
+        card = self.issue(IncomingResponse(text_content("Страница 2 из 3"), manual_screen=True,
+                                           suggested_actions=(*other, *items, HELP_SECTION_ACTION)), event=event)
+        card.after_delivery(True)
+        self.assertEqual([(a.row, a.label) for a in card.bound_actions[:4]], list(enumerate(a.label for a in items)))
+        self.assertLessEqual(len({a.row for a in card.bound_actions}), 6)
+        next_page = self.processor(replace(event, text="/menu_page 2", message_id="next"))
+        next_page.after_delivery(True)
+        self.assertFalse(any(a.command == "/choose 3" for a in next_page.bound_actions))
+        self.processor(replace(event, text="/choose 3", message_id="select"))
+        self.assertEqual(self.owner.calls[-1][1].action_target, "row-3")
+        self.assertEqual(self.owner.calls[-1][1].text, "/choose 3")
+
+    def test_compact_view_edits_original_message_and_preserves_full_decision_labels(self):
+        """Источник остаётся управляемой карточкой, короткая подпись существует только на кнопке."""
+        delivered = []
+        view = ResponseView("choices", on_delivered=lambda: delivered.append("owner"))
+        event = replace(self.event, action_layout=ActionLayoutLimits(30, 6, 5, 40, compact_menu=True))
+        items = (ReplyAction("Принять предложение по статье", "/choose accept", button_label="Принять"),
+                 ReplyAction("Отменить запрос по статье", "/choose reject", button_label="Отменить"),
+                 ReplyAction("Открыть настройки", "/choose settings"),
+                 ReplyAction("Выйти из режима", "/exit"), HELP_SECTION_ACTION)
+        card = self.issue(IncomingResponse(text_content("Исходная статья"), manual_screen=True,
+                                           view=view, suggested_actions=items), event=event)
+        self.assertEqual([(a.row, a.label) for a in card.bound_actions],
+                         [(0, "Принять"), (0, "Отменить"), (1, "Ещё…"), (1, "Помощь")])
+        self.assertTrue(card.view_delivery.start())
+        card.view_delivery.finish("22")
+        card.after_delivery(True)
+        self.assertIn("Принять предложение по статье", response_text(self.processor(replace(event, text="/help"))))
+        callback = replace(event, callback_message_id="22")
+        failed = self.processor.select_action(callback, card.bound_actions[2].token)
+        self.assertTrue(failed.view_delivery.start())
+        failed.view_delivery.finish(None)
+        failed.after_delivery(False)
+        panel = self.processor.select_action(callback, card.bound_actions[2].token)
+        self.assertEqual(panel.view_delivery.target_message_id, "22")
+        self.assertTrue(panel.view_delivery.start())
+        panel.view_delivery.finish("22")
+        panel.after_delivery(True)
+        self.assertEqual(delivered, ["owner"])
+        self.assertIn("Назад", [a.label for a in panel.bound_actions])
+        manual = self.processor(replace(event, text="/choose accept"))
+        self.assertTrue(manual)
+        self.assertEqual(self.owner.calls[-1][1].text, "/choose accept")
+
     def test_screen_snapshot_uses_confirmed_generation_and_owner(self):
         """Сбой и поздние квитанции не меняют выбор, пока новая страница не доставлена."""
         now = [10.0]
