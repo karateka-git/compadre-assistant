@@ -27,6 +27,8 @@ _MESSENGER_NAMES = {"telegram": "Telegram", "vk": "VK"}
 _BACK_TO_SETTINGS = ReplyAction("Назад", "/settings", scope=ActionScope.SECTION, purpose=ActionPurpose.NAVIGATION,
                                destination=ScreenDestination("settings"))
 _PROFILE_CATALOG = ReplyAction("Личные возможности", "/capabilities", scope=ActionScope.SECTION)
+_BACK_TO_CATALOG = ReplyAction("Назад", "/capabilities", scope=ActionScope.SECTION, purpose=ActionPurpose.NAVIGATION,
+                              destination=ScreenDestination("capabilities"))
 _PROFILE_ACTIONS = (
     ReplyAction("Профиль", "/status", scope=ActionScope.SECTION),
     ReplyAction("Изменить имя", "/name", scope=ActionScope.SECTION),
@@ -42,7 +44,8 @@ class _SettingsScreen(Enum):
 
     PROFILE = "profile"  # Начальный экран и сведения профиля.
     MESSENGERS = "messengers"  # Связи, получение и применение кода.
-    CAPABILITIES = "capabilities"  # Список возможностей и личные настройки.
+    CAPABILITIES = "capabilities"  # Обзор личных возможностей.
+    CAPABILITY_CHOICE = "capability_choice"  # Выбор возможности и результат изменения.
 
 
 def _command(command: ChatCommand) -> CapabilityCommand:
@@ -102,7 +105,7 @@ class SettingsCapability(IncomingCapabilityPort, PendingConfirmationQueryPort, S
         if screen is _SettingsScreen.MESSENGERS:
             return frozenset((ChatCommand.CONNECT.value, ChatCommand.LINK.value, ChatCommand.NOTIFICATIONS.value,
                               self.descriptor.entry.name))
-        if screen is _SettingsScreen.CAPABILITIES:
+        if screen in (_SettingsScreen.CAPABILITIES, _SettingsScreen.CAPABILITY_CHOICE):
             return frozenset((ChatCommand.CAPABILITIES.value, ChatCommand.ENABLE.value, ChatCommand.DISABLE.value,
                               self.descriptor.entry.name))
         return frozenset((ChatCommand.STATUS.value, ChatCommand.NAME.value,
@@ -113,13 +116,17 @@ class SettingsCapability(IncomingCapabilityPort, PendingConfirmationQueryPort, S
     ) -> tuple[ReplyAction, ...]:
         """Возвращает действия раздела настроек или отмену текущего ввода."""
         if pending:
+            if pending.owner_id == "core" and pending.input_kind in ("enable", "disable"):
+                return _BACK_TO_CATALOG, CANCEL_SECTION_ACTION, HELP_SECTION_ACTION
             return CANCEL_SECTION_ACTION, HELP_SECTION_ACTION
         screen = self._current_screen(app_user, address, mode_revision)
         if screen is _SettingsScreen.MESSENGERS:
             linked = self._channels(app_user, address)
             return self._messenger_actions(address.channel, linked, app_user.notification_channel)
         if screen is _SettingsScreen.CAPABILITIES:
-            return _PROFILE_CATALOG, _BACK_TO_SETTINGS, HELP_SECTION_ACTION
+            return _BACK_TO_SETTINGS, HELP_SECTION_ACTION
+        if screen is _SettingsScreen.CAPABILITY_CHOICE:
+            return _BACK_TO_CATALOG, HELP_SECTION_ACTION
         return _PROFILE_ACTIONS
 
     def _channels(self, user: AppUser, address: ReplyAddress) -> frozenset[str]:
@@ -233,8 +240,17 @@ class SettingsCapability(IncomingCapabilityPort, PendingConfirmationQueryPort, S
                 screen = (_SettingsScreen.MESSENGERS
                           if is_private_chat_address(event.channel, event.external_user_id, event.chat_id)
                           else _SettingsScreen.PROFILE)
-            elif parsed.command in (ChatCommand.CAPABILITIES, ChatCommand.ENABLE, ChatCommand.DISABLE):
+            elif parsed.command is ChatCommand.CAPABILITIES:
                 screen = _SettingsScreen.CAPABILITIES
+                if not parsed.arguments and context.pending_inputs is not None:
+                    pending = context.pending_inputs.get(event.reply_address)
+                    if (pending is not None and pending.owner_id == "core" and pending.input_kind in ("enable", "disable")
+                            and pending.required_mode == self.descriptor.capability_id
+                            and pending.app_user_id == context.app_user.id
+                            and pending.external_user_id == event.external_user_id):
+                        context.pending_inputs.clear(event.reply_address, pending.request_id)
+            elif parsed.command in (ChatCommand.ENABLE, ChatCommand.DISABLE):
+                screen = _SettingsScreen.CAPABILITY_CHOICE
             else:
                 screen = _SettingsScreen.PROFILE
             self._screens[(context.app_user.id, event.reply_address)] = (context.mode_revision or 0, screen)
