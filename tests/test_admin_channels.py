@@ -183,10 +183,10 @@ class AdminChannelsTest(unittest.TestCase):
             self.assertNotIn("Текущий месяц —", today)
             self.assertNotIn("/llm_costs", today)
             other_periods = _vk_buttons(vk.keyboards[-1], inline=False)
-            self.assertTrue({"Текущий месяц", "Текущий год", "Сводка"} <= set(other_periods))
+            self.assertEqual(set(other_periods), {"Текущий месяц", "Текущий год", "Назад", "Часовой пояс", "Помощь"})
             self.assertNotIn("Сегодня", other_periods)
             self.assertEqual(len(requests), 14)
-            self.assertEqual(self.select_vk(processor, vk, other_periods["Сводка"]["payload"], publish=publish),
+            self.assertEqual(self.select_vk(processor, vk, other_periods["Назад"]["payload"], publish=publish),
                              moscow)
             self.assertEqual(len(requests), 18)
 
@@ -390,8 +390,8 @@ class AdminChannelsTest(unittest.TestCase):
             self.vk(processor, "/llm_costs DAY", client=vk_client, publish=publish)
             periods = _vk_buttons(vk_client.keyboards[-1], inline=False)
             payload = periods["Текущий месяц"]["payload"]
-            self.assert_channel_menus(processor, {"Текущий месяц", "Текущий год", "Сводка", "Часовой пояс",
-                                                  "Выйти из режима", "Помощь"}, vk_client=vk_client)
+            self.assert_channel_menus(processor, {"Текущий месяц", "Текущий год", "Назад", "Часовой пояс",
+                                                  "Помощь"}, vk_client=vk_client)
             # Активность в группе не должна скрывать ранее сохранённый личный чат
             # от фоновой сверки меню нового процесса.
             self.telegram(processor, "/admin", chat=-404)
