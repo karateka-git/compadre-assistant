@@ -119,7 +119,7 @@ class ResponseActionSelectionTest(unittest.TestCase):
         """Кнопка выбора выполняет точную команду и не действует повторно."""
         disable = self.processor(replace(self.event, text="/disable"))
         self.assertEqual(tuple(action.command for action in disable.suggested_actions),
-                         ("/disable selected", "/cancel", "/help"))
+                         ("/disable selected", "/capabilities", "/cancel", "/help"))
         self.assertTrue(disable.view_delivery.start())
         disable.view_delivery.finish("42")
         disable.after_delivery(True)
@@ -131,7 +131,7 @@ class ResponseActionSelectionTest(unittest.TestCase):
 
         enable = self.processor(replace(self.event, text="/enable"))
         self.assertEqual(tuple(action.command for action in enable.suggested_actions),
-                         ("/enable selected", "/cancel", "/help"))
+                         ("/enable selected", "/capabilities", "/cancel", "/help"))
         self.assertTrue(enable.view_delivery.start())
         enable.view_delivery.finish("43")
         enable.after_delivery(True)
