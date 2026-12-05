@@ -601,6 +601,24 @@ class PendingInputResult:
 
 
 @runtime_checkable
+class PendingInputCancellationPort(Protocol):
+    """Восстанавливает актуальный родительский экран после явной отмены ввода."""
+
+    def cancel_input(self, context: HandlerContext, pending: PendingInput, event: IncomingEvent) -> IncomingResponse:
+        """Возвращает экран владельца и при необходимости начинает родительский ввод.
+
+        Args:
+            context: Профиль и режим после повторной проверки доступа.
+            pending: Отменённое ожидание исходного чата.
+            event: Событие отмены с адресом ответа.
+
+        Returns:
+            Ответ предыдущего экрана или доступный переход при смене контекста.
+        """
+        ...
+
+
+@runtime_checkable
 class PendingInputContinuationPort(Protocol):
     """Дополняет вход возможности публичным продолжением ожидаемого ввода."""
 
