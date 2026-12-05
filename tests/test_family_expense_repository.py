@@ -368,6 +368,41 @@ class FamilyExpenseRepositoryTest(unittest.TestCase):
             with self.assertRaises(FamilyAccessEnded):
                 query()
 
+    def test_all_time_search_and_product_history_share_scope_across_pages(self) -> None:
+        """Сверяет выдачу и вклад товара за несколько месяцев и отделяет покупки соседней семьи."""
+        milk = ExpenseItem("Продукты", "Молоко", 3000)
+        first = replace(self.purchase, purchase_date=date(2020, 3, 10), receipt_total=None,
+                        items=(milk, ExpenseItem("Продукты", "Хлеб", 5000)))
+        second = replace(first, purchase_date=date(2026, 11, 1),
+                         items=(milk, replace(milk, amount=1000), replace(milk, product="Молоко сухое")))
+        first_id = self.repo.save(self.owner, "first", 1, first)
+        second_id = self.repo.save(self.author, "second", 1, second)
+        self.repo.save(self.other, "foreign", 1, first)
+        with connect_database(self.path) as reopened:
+            repo = SQLiteExpenseRepository(reopened)
+            page = repo.search(self.author, None, "  мОЛо  ", 0, 1)
+            self.assertEqual((page.count, page.total), (2, 10000))
+            found, = page.rows
+            self.assertEqual((found.name, found.amount), ("Молоко", 7000))
+            next_page = repo.search(self.author, None, "моло", 1, 1)
+            self.assertEqual([(row.name, row.amount) for row in next_page.rows], [("Молоко сухое", 3000)])
+            selection = ProductSelection(found.id)
+            for offset, key, amount in ((0, second_id, 4000), (1, first_id, 3000)):
+                purchases = repo.history(self.author, None, offset, 1, selection)
+                self.assertEqual((purchases.count, purchases.total), (2, found.amount))
+                self.assertEqual([(row.id, row.amount) for row in purchases.rows], [(key, amount)])
+            self.assertEqual(repo.history(self.owner, None, 2, 1, selection).rows, ())
+            month = ExpensePeriod(date(2026, 11, 1), date(2026, 12, 1))
+            self.assertEqual(repo.history(self.owner, month, 0, 4, selection).total, 4000)
+            self.assertEqual(repo.summary(self.owner, month).total, 7000)
+            self.assertEqual(repo.search(self.other, None, "моло", 0, 4).total, 3000)
+            self.assertEqual(repo.history(self.other, None, 0, 4, selection).count, 0)
+        self.members.leave(2, self.owner.family_id, actor_joined_at=self.author.joined_at)
+        with self.assertRaises(FamilyAccessEnded):
+            self.repo.search(self.author, None, "Молоко", 0, 4)
+        with self.assertRaises(FamilyAccessEnded):
+            self.repo.history(self.author, None, 0, 4, selection)
+
     def test_two_connections_confirm_once_and_independent_purchases_survive(self) -> None:
         """Параллельные подтверждения возвращают один ID, разные операции — разные."""
         barrier = Barrier(2)

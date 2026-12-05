@@ -116,16 +116,16 @@ class SQLiteExpenseRepository(ExpenseRepository):
             return query_rows(self._db, access.family_id, period, group="product",
                               category_id=category_id, offset=offset, limit=limit)
 
-    def search(self, access: ExpenseAccess, period: ExpensePeriod, query: str,
+    def search(self, access: ExpenseAccess, period: ExpensePeriod | None, query: str,
                offset: int, limit: int) -> ReportPage:
-        """Ищет подстроку русского или иного названия без учёта регистра."""
+        """Ищет товары семьи без учёта регистра за заданный период или за всё время."""
         with self._access(access):
             return query_rows(self._db, access.family_id, period, group="product",
                               search=query, offset=offset, limit=limit)
 
-    def history(self, access: ExpenseAccess, period: ExpensePeriod, offset: int, limit: int,
+    def history(self, access: ExpenseAccess, period: ExpensePeriod | None, offset: int, limit: int,
                 product: ProductSelection | None = None) -> ReportPage:
-        """Выдаёт покупки или вклад выбранного товара в каждую покупку."""
+        """Выдаёт покупки семьи или вклад товара в каждую покупку, включая все даты при period=None."""
         with self._access(access):
             return query_rows(self._db, access.family_id, period, group="purchase",
                               product=product, offset=offset, limit=limit)

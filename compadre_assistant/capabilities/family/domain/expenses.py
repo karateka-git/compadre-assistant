@@ -149,14 +149,14 @@ class ExpenseRepository(Protocol):
         """Читает товары категории, включая группу без детализации."""
         ...
 
-    def search(self, access: ExpenseAccess, period: ExpensePeriod, query: str,
+    def search(self, access: ExpenseAccess, period: ExpensePeriod | None, query: str,
                offset: int, limit: int) -> ReportPage:
-        """Ищет товары по части нормализованного названия в заданном периоде."""
+        """Ищет товары по части названия за период или за всю историю семьи при period=None."""
         ...
 
-    def history(self, access: ExpenseAccess, period: ExpensePeriod, offset: int, limit: int,
+    def history(self, access: ExpenseAccess, period: ExpensePeriod | None, offset: int, limit: int,
                 product: ProductSelection | None = None) -> ReportPage:
-        """Читает покупки в обратной хронологии, при выборе товара суммирует его строки."""
+        """Читает покупки за период или всю историю, при выборе товара суммирует только его строки."""
         ...
 
     def save(self, access: ExpenseAccess, operation_id: str, revision: int, purchase: ExpensePurchase) -> int:
