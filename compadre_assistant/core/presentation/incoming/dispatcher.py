@@ -381,8 +381,8 @@ class IncomingMessageDispatcher:
                 )
             return replace(response, bound_actions=bound, view_delivery=delivery, after_delivery=receipt,
                            button_delivery=buttons)
-        except Exception:
-            LOGGER.exception("Could not bind response actions")
+        except Exception as error:
+            LOGGER.error("Could not bind response actions error_type=%s", type(error).__name__)
             return unavailable(view) if view is not None else response
 
     @staticmethod
@@ -466,8 +466,8 @@ class IncomingMessageDispatcher:
             if entry is not None and entry.command == "/cancel" and entry.confirmation is None:
                 try:
                     valid = self.action_context(event) == entry.context
-                except Exception:
-                    LOGGER.exception("Could not validate cancellation")
+                except Exception as error:
+                    LOGGER.error("Could not validate cancellation error_type=%s", type(error).__name__)
                     valid = False
                 if not valid:
                     return rejected()
@@ -497,8 +497,8 @@ class IncomingMessageDispatcher:
                 return rejected()
             # Открытие списка — безопасное чтение даже после сбоя источника.
             # Адресное решение выше по-прежнему требует полного актуального снимка.
-        except Exception:
-            LOGGER.exception("Could not validate selected response action")
+        except Exception as error:
+            LOGGER.error("Could not validate selected response action error_type=%s", type(error).__name__)
             return rejected()
         # Команда берётся только из серверной записи, никогда из callback/подписи.
         # Для ручного выбора управляемой карточки владелец получает тот же
@@ -533,8 +533,8 @@ class IncomingMessageDispatcher:
                     if isinstance(capability, ReplyActionRecoveryPort):
                         revision = mode.revision if mode_id == mode.capability_id else None
                         return capability.reply_action_recovery(user, event.reply_address, revision)
-            except Exception:
-                LOGGER.exception("Could not resolve response action recovery")
+            except Exception as error:
+                LOGGER.error("Could not resolve response action recovery error_type=%s", type(error).__name__)
         return None
 
     def _suggestion_allowed(self, text: str, context: ActionContext) -> bool:
@@ -634,8 +634,8 @@ class IncomingMessageDispatcher:
             try:
                 context = self.action_context(event)
                 actions = store.screen_actions(event, context)
-            except Exception:
-                LOGGER.warning("Could not verify manual screen context", exc_info=True)
+            except Exception as error:
+                LOGGER.warning("Could not verify manual screen context: error_type=%s", type(error).__name__)
 
         def hint(content: MessageContent) -> IncomingResponse:
             return IncomingResponse(content, preserve_source_actions=True, preserve_manual_screen=True,
@@ -663,8 +663,8 @@ class IncomingMessageDispatcher:
                 try:
                     available = (isinstance(owner, ScreenLinkQueryPort) and context.app_user_id and action.url and
                                  owner.link_available(context.app_user_id, event.reply_address, action.url, action.url_revision))
-                except Exception:
-                    LOGGER.exception("Could not verify screen link")
+                except Exception as error:
+                    LOGGER.error("Could not verify screen link error_type=%s", type(error).__name__)
                     available = False
                 if not available:
                     if name == entered:
@@ -723,8 +723,8 @@ class IncomingMessageDispatcher:
                 return ()
             return tuple(action for action in self._notification_actions(known[0].id, event.reply_address)
                          if action.command and self.notification_destination(event, action.token) is not None)
-        except Exception:
-            LOGGER.exception("Could not read delivered notification actions")
+        except Exception as error:
+            LOGGER.error("Could not read delivered notification actions error_type=%s", type(error).__name__)
             return ()
 
     def _notification_help(self, event: IncomingEvent, response: IncomingResponse) -> IncomingResponse:
@@ -753,6 +753,13 @@ class IncomingMessageDispatcher:
         from compadre_assistant.core.presentation.responses import format_incoming_message_result
 
         parsed = ParsedChatCommand.parse(event.text)
+        if parsed is not None:
+            LOGGER.info("event=command_received command=%s", parsed.command.value)
+        elif event.text.startswith("/"):
+            name = event.text.split(maxsplit=1)[0]
+            if (self._registry.by_command(name) or self._registry.disabled_by_command(name)
+                    or self._registry.mode_command_owner(name)):
+                LOGGER.info("event=command_received command=%s", name)
         if event.text.startswith("/") and event.action_target is None:
             screen = self._manual_screen_response(event, parsed, completion_handler, menu_update_handler)
             if screen is not None:
@@ -779,8 +786,8 @@ class IncomingMessageDispatcher:
                 previous_user = self._user_identity_service.resolve(_incoming_identity_from_event(event))
                 if previous_user is not None:
                     previous_preferences = self._capability_preference_repository.get_for_user(previous_user.id)
-            except Exception:
-                LOGGER.exception("Could not read command menu before incoming action")
+            except Exception as error:
+                LOGGER.error("Could not read command menu before incoming action error_type=%s", type(error).__name__)
 
         pending_before = self._pending_for_event(event)
         result = self._execute(event, completion_handler)
@@ -864,8 +871,8 @@ class IncomingMessageDispatcher:
                     affected = {user.id: user for user in (previous_user, current_user) if user is not None}
                     for user in affected.values():
                         self._update_linked_chat_menus(user, event.reply_address, menu_update_handler)
-            except Exception:
-                LOGGER.exception("Could not refresh linked chat menus after incoming action")
+            except Exception as error:
+                LOGGER.error("Could not refresh linked chat menus after incoming action error_type=%s", type(error).__name__)
         return response
 
     def resume_navigation(self, event: IncomingEvent, response: IncomingResponse) -> IncomingResponse:
@@ -897,8 +904,8 @@ class IncomingMessageDispatcher:
     def _reply_section_actions(self, event: IncomingEvent) -> tuple[ReplyAction, ...] | None:
         try:
             return self._command_context(event, cleanup_pending=False, include_menu=True)[-1]
-        except Exception:
-            LOGGER.exception("Could not read current section actions")
+        except Exception as error:
+            LOGGER.error("Could not read current section actions error_type=%s", type(error).__name__)
             return None
 
     def _update_current_menu(self, event: IncomingEvent, handler: CommandMenuUpdateHandler,
@@ -908,8 +915,8 @@ class IncomingMessageDispatcher:
             menu = self.command_menu(event)
             if menu != previous_menu:
                 handler(CommandMenuUpdate(event.reply_address, menu))
-        except Exception:
-            LOGGER.exception("Could not update command menu for current chat")
+        except Exception as error:
+            LOGGER.error("Could not update command menu for current chat error_type=%s", type(error).__name__)
 
     def _update_linked_chat_menus(
         self, user: AppUser, origin: ReplyAddress, handler: CommandMenuUpdateHandler,
@@ -917,8 +924,8 @@ class IncomingMessageDispatcher:
         """Пересчитывает каждый связанный адрес с его режимом и ожиданием."""
         try:
             identities = self._user_identity_service.list_known_private_chats(user)
-        except Exception:
-            LOGGER.exception("Could not enumerate linked chats for menu update")
+        except Exception as error:
+            LOGGER.error("Could not enumerate linked chats for menu update error_type=%s", type(error).__name__)
             return
         for identity in identities:
             address = ReplyAddress(identity.channel, identity.external_chat_id)
@@ -934,8 +941,8 @@ class IncomingMessageDispatcher:
                 menu, _ = self.command_menu_snapshot(event, known_user=user, preserve_expired=address.channel == "vk")
                 if self._user_identity_service.owns_known_private_chat(user, identity):
                     handler(CommandMenuUpdate(address, menu))
-            except Exception:
-                LOGGER.exception("Could not update command menu for linked chat")
+            except Exception as error:
+                LOGGER.error("Could not update command menu for linked chat error_type=%s", type(error).__name__)
 
     def _execute(
         self, event: IncomingEvent,
@@ -967,7 +974,7 @@ class IncomingMessageDispatcher:
                     return self._run_immediately(event, result.cancellable_action)
                 return result.action() if result.action is not None else result.response
             except Exception as error:
-                LOGGER.exception("Accepted pending input action failed")
+                LOGGER.error("Accepted pending input action failed error_type=%s", type(error).__name__)
                 return IncomingResponse(text_content(
                     "Не удалось обработать ввод. Проверь состояние действия перед повторной отправкой."
                 ), error)
@@ -979,8 +986,8 @@ class IncomingMessageDispatcher:
             return None
         try:
             menu, _ = self._command_menu_snapshot(event, cleanup_pending=False)
-        except Exception:
-            LOGGER.exception("Could not resolve command menu choice")
+        except Exception as error:
+            LOGGER.error("Could not resolve command menu choice error_type=%s", type(error).__name__)
             return None
         matches = tuple(action for action in (menu.section_actions or ())
                         if not action.callback_in_menu and action.label == event.text
@@ -1408,7 +1415,7 @@ class IncomingMessageDispatcher:
                 ), error)
             except Exception as error:
                 self._pending_inputs.clear(event.reply_address, pending.request_id)
-                LOGGER.exception("Registration failed")
+                LOGGER.error("Registration failed error_type=%s", type(error).__name__)
                 return IncomingResponse(text_content(
                     "Не удалось завершить регистрацию. Выбери «Создать профиль», чтобы начать заново."
                 ), error)
@@ -1459,7 +1466,7 @@ class IncomingMessageDispatcher:
         except Exception as error:
             # При неизвестном исходе внешнего действия повтор опасен: закрываем ввод.
             self._pending_inputs.clear(event.reply_address, pending.request_id)
-            LOGGER.exception("Pending input failed: owner_id=%s", pending.owner_id)
+            LOGGER.error("Pending input failed: owner_id=%s error_type=%s", pending.owner_id, type(error).__name__)
             return IncomingResponse(text_content(
                 "Не удалось обработать ввод. Проверь состояние действия перед повторной отправкой."
             ), error)
@@ -1576,7 +1583,7 @@ class IncomingMessageDispatcher:
                 result = IncomingResponse(text_content("Этот ввод больше недоступен. Выбери актуальное действие."),
                                           suggested_actions=(_HELP_SCREEN_ACTION,))
         except Exception as error:
-            LOGGER.exception("Core pending input failed: kind=%s", pending.input_kind)
+            LOGGER.error("Core pending input failed: kind=%s error_type=%s", pending.input_kind, type(error).__name__)
             result = IncomingResponse(text_content(
                 "Не удалось обработать ввод. Проверь состояние действия перед повторной отправкой."
             ), error)
@@ -1668,7 +1675,7 @@ class IncomingMessageDispatcher:
                 self._capability_preference_repository, self._capability_defaults()
             ).execute(user.id, parts[0], enabled)
         except Exception as error:
-            LOGGER.exception("Could not change user capability: capability_id=%s", parts[0])
+            LOGGER.error("Could not change user capability: error_type=%s", type(error).__name__)
             return IncomingResponse(compose_content('Не удалось сохранить выбор. Попробуй позже.'), error)
         actions = self._capability_switches(self._personal_registry(user, event))
         if enabled and descriptor.display_name:
@@ -1732,9 +1739,9 @@ class IncomingMessageDispatcher:
                 entry_context = replace(context, mode_revision=state.revision + 1) if event.action_target is not None else context
                 result = entry.enter(entry_context, event, parts[1] if len(parts) > 1 else "")
             except Exception as error:
-                LOGGER.exception(
-                    "Capability entry failed: capability_id=%s",
-                    entry.descriptor.capability_id,
+                LOGGER.error(
+                    "Capability entry failed: capability_id=%s error_type=%s",
+                    entry.descriptor.capability_id, type(error).__name__,
                 )
                 return IncomingResponse(
                     text_content("Не удалось открыть раздел. Попробуй ещё раз."), error,
@@ -1814,9 +1821,9 @@ class IncomingMessageDispatcher:
                         result.cancellable_action, completion_handler,
                     )
         except Exception as error:
-            LOGGER.exception(
-                "Capability handling failed: capability_id=%s",
-                capability.descriptor.capability_id,
+            LOGGER.error(
+                "Capability handling failed: capability_id=%s error_type=%s",
+                capability.descriptor.capability_id, type(error).__name__,
             )
             return IncomingResponse(
                 compose_content(
@@ -1835,8 +1842,8 @@ class IncomingMessageDispatcher:
         user = self._user_identity_service.resolve(_incoming_identity_from_event(event))
         try:
             context = self._command_context(event, known_user=user, include_menu=True)
-        except Exception:
-            LOGGER.exception("Could not read section actions for contextual help")
+        except Exception as error:
+            LOGGER.error("Could not read section actions for contextual help error_type=%s", type(error).__name__)
             context = self._command_context(event, known_user=user)
         personal, mode_id, pending, snapshot, active_help, section_actions = context
         response = format_contextual_help(
@@ -2031,8 +2038,8 @@ class IncomingMessageDispatcher:
             if entry.name in names and not any(item.name == entry.name for section in sections for item in section.commands):
                 sections += (HelpSection("Навигация", (entry,)),)
             return replace(catalog, sections=sections)
-        except Exception:
-            LOGGER.exception("Could not read contextual commands: capability_id=%s", capability.descriptor.capability_id)
+        except Exception as error:
+            LOGGER.error("Could not read contextual commands: capability_id=%s error_type=%s", capability.descriptor.capability_id, type(error).__name__)
             return CapabilityHelp()
 
     def _pending_is_applicable(
@@ -2074,8 +2081,8 @@ class IncomingMessageDispatcher:
                 if mode.capability_id is not None:
                     active = personal.by_id(mode.capability_id)
                     mode_revision = mode.revision
-        except Exception:
-            LOGGER.exception("Could not resolve confirmation context")
+        except Exception as error:
+            LOGGER.error("Could not resolve confirmation context error_type=%s", type(error).__name__)
             complete = False
         return self._confirmation_snapshot(event, user, active, complete, mode_revision=mode_revision)
 
@@ -2096,8 +2103,8 @@ class IncomingMessageDispatcher:
                     "core", "identity", pending.id, pending.version, event.reply_address, actions,
                     "Перенести аккаунт этого чата в профиль, выдавший код привязки.",
                 ))
-        except Exception:
-            LOGGER.exception("Could not query identity confirmations")
+        except Exception as error:
+            LOGGER.error("Could not query identity confirmations error_type=%s", type(error).__name__)
             complete = False
         try:
             # Недоступный режим не является источником: его действия нельзя выполнить.
@@ -2112,8 +2119,8 @@ class IncomingMessageDispatcher:
                     confirmations.extend(item for item in result.confirmations
                                          if item.origin == event.reply_address
                                          and item.owner_id == capability.descriptor.capability_id)
-        except Exception:
-            LOGGER.exception("Could not query active capability confirmations")
+        except Exception as error:
+            LOGGER.error("Could not query active capability confirmations error_type=%s", type(error).__name__)
             complete = False
         return ConfirmationQueryResult("complete" if complete else "unavailable", tuple(confirmations))
 

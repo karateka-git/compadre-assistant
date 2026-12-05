@@ -1,5 +1,6 @@
 """Экраны проверки и исправления семейной покупки в исходном чате."""
 
+import logging
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
@@ -14,7 +15,7 @@ from zoneinfo import ZoneInfo
 from ..domain.expenses import ExpenseAccess, ExpenseCategoryUnavailable, ExpenseItem, ExpensePurchase, ExpenseRepository, ExpenseSource, InvalidExpense
 from ..domain.membership import FamilyAccessEnded
 from ..domain.expense_categories import InvalidCategory, StaleCategory, category_name
-from ..domain.recognition import ExpenseRecognitionError, ExpenseRecognizer
+from ..domain.recognition import ExpenseRecognitionError, ExpenseRecognizer, RecognitionFailure
 from compadre_assistant.core.presentation.incoming.action_contracts import ActionPurpose, ActionScope, ScreenDestination
 from compadre_assistant.core.presentation.incoming.events import ImageLoadError, IncomingEvent, ReplyAddress
 from compadre_assistant.core.presentation.incoming.menu import HELP_SECTION_ACTION
@@ -28,6 +29,7 @@ from .expense_browser import ExpenseBrowser, ExpenseTarget, ReportScreen
 from .expense_receipt import item_details, money as _money, receipt_header, receipt_pages
 
 
+_LOGGER = logging.getLogger(__name__)
 EXPENSES = "/family_expenses"  # Один вход и адресные действия раздела.
 _TTL = 600  # Десять минут после показа редакции.
 _PAGE = 4  # Страница выбора с отдельной кнопкой для каждого варианта.
@@ -808,17 +810,49 @@ class ExpenseEntry:
             session.request = None
             session.manual_available = False
             session.recognizing = True
+        started = stage_started = monotonic()
+        source = "photo" if event.images else "text"
+        _LOGGER.info("event=expense_recognition_started source=%s", source)
+        purchase = None
+        outcome, stage, cause = "succeeded", "recognition", "none"
+        level, stage_ms, status = logging.INFO, None, None
         try:
-            if self._recognizer is None or cancelled():
-                raise ExpenseRecognitionError
+            if cancelled():
+                outcome = "cancelled"
+                return PreparedResult(lambda foreground: self._finish_recognition(session, None, foreground))
+            if self._recognizer is None:
+                raise ExpenseRecognitionError(RecognitionFailure.UNAVAILABLE)
+            stage = "categories"
             with self._repository() as repo:
                 categories = repo.categories(session.access)
+            stage, stage_started = "input_load", monotonic()
             value = event.images[0].read_bytes() if event.images else event.text
+            stage, stage_started = "recognition", monotonic()
             purchase = self._recognizer.recognize(value, today, categories)
+            stage, stage_started = "purchase_validation", monotonic()
             purchase.reconciled_items()
-        except (ImageLoadError, ExpenseRecognitionError, FamilyAccessEnded, InvalidExpense):
+        except ImageLoadError:
+            level, outcome, stage, cause = logging.WARNING, "failed", "photo_load", "image_load_failed"
+        except ExpenseRecognitionError as error:
+            level, outcome = logging.WARNING, "failed"
+            stage, cause = error.reason.value
+            stage_ms, status = error.stage_ms, error.http_status
+        except FamilyAccessEnded:
+            outcome, cause = "access_ended", "access_ended"
+        except InvalidExpense:
             purchase = None
+            level, outcome, cause = logging.WARNING, "failed", "invalid_purchase"
+        except Exception as error:
+            level, outcome, cause = logging.ERROR, "failed", type(error).__name__
+            raise
         finally:
+            finished = monotonic()
+            if stage_ms is None:
+                stage_ms = (finished - stage_started) * 1000
+            status_field = f" http_status={status}" if type(status) is int else ""
+            _LOGGER.log(level, "event=expense_recognition_finished source=%s outcome=%s stage=%s "
+                        "error_type=%s stage_ms=%.1f total_ms=%.1f%s",
+                        source, outcome, stage, cause, stage_ms, (finished - started) * 1000, status_field)
             with self._lock:
                 session.recognizing = False
                 if not cancelled():

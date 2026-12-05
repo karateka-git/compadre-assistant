@@ -374,8 +374,8 @@ class ChannelMessageProcessor:
                 with connect_database(self._database_path) as connection:
                     service = create_user_identity_service(connection)
                     identities = service.list_all_known_private_chats()
-            except Exception:
-                LOGGER.exception("Could not enumerate known chats for menu reconciliation")
+            except Exception as error:
+                LOGGER.error("Could not enumerate known chats for menu reconciliation: error_type=%s", type(error).__name__)
                 return
             events = {
                 ReplyAddress(identity.channel, identity.external_chat_id):
@@ -459,7 +459,7 @@ class ChannelMessageProcessor:
                     self._menu_failures[address] = "Не удалось доставить уведомление об истечении"
             except Exception as error:
                 self._menu_failures[address] = str(error)
-                LOGGER.exception("Could not notify about expired pending input")
+                LOGGER.error("Could not notify about expired pending input: error_type=%s", type(error).__name__)
             return True
 
     def _reconcile_menu_event(
@@ -505,7 +505,7 @@ class ChannelMessageProcessor:
             self._record_menu_delivery(delivery)
         except Exception as error:
             self._menu_failures[address] = str(error)
-            LOGGER.exception("Could not deliver reconciled command menu")
+            LOGGER.error("Could not deliver reconciled command menu: error_type=%s", type(error).__name__)
 
     @staticmethod
     def _same_menu_projection(published: CommandMenuUpdate | None, current: CommandMenuUpdate) -> bool:
@@ -681,14 +681,14 @@ class ChannelMessageProcessor:
                         snapshot = self._read_menu_snapshot(event, allow_unknown=True)
                         if snapshot is not None:
                             self._screen_menu_snapshots[address] = snapshot
-                    except Exception:
-                        LOGGER.exception("Could not read section menu after screen delivery")
+                    except Exception as error:
+                        LOGGER.error("Could not read section menu after screen delivery: error_type=%s", type(error).__name__)
                 return delivered
             if preserve_screen_menu and address in self._screen_menu_snapshots:
                 try:
                     snapshot = self._read_menu_snapshot(event, allow_unknown=True)
-                except Exception:
-                    LOGGER.exception("Could not verify active screen menu")
+                except Exception as error:
+                    LOGGER.error("Could not verify active screen menu: error_type=%s", type(error).__name__)
                     snapshot = None
                 if snapshot is not None and self._same_menu_snapshot(self._screen_menu_snapshots[address], snapshot):
                     return send(None)[0]
@@ -780,8 +780,8 @@ class ChannelMessageProcessor:
         if section_callback:
             try:
                 menu_choice = self._claim_menu_callback(incoming_message, token)
-            except Exception:
-                LOGGER.exception("Could not validate section menu callback")
+            except Exception as error:
+                LOGGER.error("Could not validate section menu callback: error_type=%s", type(error).__name__)
         if token is not None:
             resolved = action_store.callback_source(incoming_message, token)
             if resolved is None:
@@ -847,8 +847,8 @@ class ChannelMessageProcessor:
                             else:
                                 response = replace(response, manual_screen=False, suggested_actions=(), actions=(),
                                                    preserve_manual_screen=True, preserve_source_actions=True)
-                    except Exception:
-                        LOGGER.exception("Could not bind background response actions")
+                    except Exception as error:
+                        LOGGER.error("Could not bind background response actions: error_type=%s", type(error).__name__)
                         return
                 response = replace(response, suggested_actions=tuple(
                     action for action in response.suggested_actions if action.url is None
@@ -899,8 +899,8 @@ class ChannelMessageProcessor:
                         close_views = (current.app_user_id, current.mode_id, current.mode_revision) != (
                             original_context.app_user_id, original_context.mode_id, original_context.mode_revision,
                         )
-                    except Exception:
-                        LOGGER.exception("Could not validate managed view transition")
+                    except Exception as error:
+                        LOGGER.error("Could not validate managed view transition: error_type=%s", type(error).__name__)
                 if close_views:
                     response = replace(response, retire_views_after_delivery=lambda: action_store.retire_views(
                         origin, original_context, generation,

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+from contextvars import copy_context
 import random
 import time
 from collections import OrderedDict, deque
@@ -11,7 +12,7 @@ from functools import partial
 from hashlib import blake2s
 from random import randint
 from threading import Condition, Event, Lock, Thread
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
@@ -32,6 +33,8 @@ from compadre_assistant.core.presentation.notifications import NotificationDecli
 from compadre_assistant.presentation.shared.keyboard import VK_BOTTOM_MAX_ROWS, keyboard_rows
 from compadre_assistant.presentation.shared.notifications import start_notification_worker
 from compadre_assistant.presentation.vk.rendering import VkChunk, render_vk_content
+from compadre_assistant.core.presentation.operation_logging import log_attempt
+from compadre_assistant.presentation.shared.processing import process_with_logging
 from compadre_assistant.presentation.shared.safe_send import (
     exponential_retry_delay,
     safe_send,
@@ -303,7 +306,7 @@ class _VkUpdateWorkers:
             try:
                 self._handler(update)
             except Exception as error:
-                self._logger.error("VK update handling failed: %s", error)
+                self._logger.error("VK update handling failed: error_type=%s", type(error).__name__)
             finally:
                 with self._condition:
                     if self._queues[chat_id]:
@@ -688,6 +691,15 @@ def _handle_update(
         return
     if update.get("type") != "message_new":
         return
+    with log_attempt("vk", "message"):
+        _handle_new_message(update, incoming_message_processor, client, logger, empty_message_reply, menu_update_handler)
+
+
+def _handle_new_message(
+    update: dict[str, Any], incoming_message_processor: IncomingMessageProcessor,
+    client: VkApiClient, logger: logging.Logger, empty_message_reply: str,
+    menu_update_handler: CommandMenuUpdateHandler | None,
+) -> None:
     object_data = update.get("object")
     if not isinstance(object_data, dict):
         return
@@ -730,15 +742,14 @@ def _handle_update(
         deliver_menu=deliver_menu,
     )
     if menu_update_handler is None:
-        result = incoming_message_processor(incoming_message, completion_handler)  # type: ignore[call-arg]
+        result = process_with_logging(incoming_message_processor, incoming_message, completion_handler)  # type: ignore[call-arg]
     elif deliver_menu is None:
-        result = incoming_message_processor(incoming_message, completion_handler, menu_update_handler)
+        result = process_with_logging(incoming_message_processor, incoming_message, completion_handler, menu_update_handler)
     else:
-        result = incoming_message_processor(  # type: ignore[call-arg]
-            incoming_message, completion_handler, menu_update_handler, defer_origin_menu=True,
+        result = process_with_logging(
+            incoming_message_processor, incoming_message, completion_handler, menu_update_handler,
+            defer_origin_menu=True,
         )
-    if result.error is not None:
-        logger.error("VK incoming message processing failed: %s", result.error)
     _safe_send_vk_message(
         client,
         peer_id=peer_id,
@@ -764,6 +775,7 @@ def _vk_menu_choice(payload: object) -> tuple[bool, str | None]:
     return False, None
 
 
+@log_attempt("vk", "callback")
 def _handle_message_event(
     update: dict[str, Any], *, incoming_message_processor: IncomingMessageProcessor,
     client: VkApiClient, logger: logging.Logger,
@@ -840,11 +852,11 @@ def _handle_message_event(
 
     try:
         if menu_update_handler is None:
-            result = select_action(event, token, completion_handler)
+            result = process_with_logging(select_action, event, token, completion_handler)
         elif deliver_menu is None:
-            result = select_action(event, token, completion_handler, menu_update_handler)
+            result = process_with_logging(select_action, event, token, completion_handler, menu_update_handler)
         else:
-            result = select_action(event, token, completion_handler, menu_update_handler, defer_origin_menu=True)
+            result = process_with_logging(select_action, event, token, completion_handler, menu_update_handler, defer_origin_menu=True)
     except Exception:
         acknowledge()
         raise
@@ -853,8 +865,6 @@ def _handle_message_event(
             acknowledge(notice)
         return
     acknowledge()
-    if result.error is not None:
-        logger.error("VK action selection failed: %s", result.error)
     managed_target = result.view_delivery.target_message_id if result.view_delivery is not None else None
     delivered = _safe_send_vk_message(client, peer_id=peer_id, response=result, logger=logger,
                                      callback_trace=trace_id, deliver_menu=_menu_delivery_for_event(deliver_menu, event, result))
@@ -862,7 +872,7 @@ def _handle_message_event(
         try:
             client.clear_inline_keyboard(peer_id=peer_id, conversation_message_id=int(source_id))
         except VkBotError as error:
-            logger.warning("VK inline keyboard cleanup failed: %s", error)
+            logger.warning("VK inline keyboard cleanup failed: error_type=%s", type(error).__name__)
 
 
 _SendWithMenu = Callable[[CommandMenuUpdate | None], tuple[bool, bool | None]]
@@ -1071,8 +1081,8 @@ def _start_vk_menu_reconciliation(
         """Сверяет меню до завершения VK runtime."""
         try:
             reconcile(handler, stop, notify_expiry=handler.send_expiry)
-        except Exception:
-            logger.exception("VK menu reconciliation stopped unexpectedly")
+        except Exception as error:
+            logger.error("VK menu reconciliation stopped unexpectedly: error_type=%s", type(error).__name__)
 
     thread = Thread(target=run, name="vk-menu-reconciliation", daemon=True)
     thread.start()
@@ -1090,8 +1100,10 @@ def _safe_send_vk_message(
     include_bound_actions: bool | None = None,
     deliver_menu: Callable[[_SendWithMenu], bool] | None = None,
     callback_trace: str | None = None,
+    delivery_path: Literal["direct", "completion"] = "direct",
 ) -> bool:
     """Доставляет VK-ответ и возвращает успех независимо от публикации меню."""
+    started = time.monotonic()
     extra = _VkExtraRows(client, peer_id, logger)
     delivered = False
     replacement_confirmed = False
@@ -1147,9 +1159,11 @@ def _safe_send_vk_message(
         if extra.messages and response.view_delivery is None:
             delivered = delivered and replacement_confirmed
     except VkBotError as error:
-        logger.warning("VK additional keyboard delivery failed: %s", error)
+        logger.warning("VK additional keyboard delivery failed: error_type=%s", type(error).__name__)
         delivered = False
     finally:
+        logger.info("event=reply_delivery delivery_path=%s outcome=%s duration_ms=%.1f",
+                    delivery_path, "completed" if delivered else "unconfirmed", (time.monotonic() - started) * 1000)
         try:
             if response.after_delivery is not None:
                 response.after_delivery(delivered)
@@ -1174,7 +1188,7 @@ def _clear_vk_managed_keyboards(client: Any, peer_id: int, message_ids: tuple[st
         try:
             client.clear_inline_keyboard(peer_id=peer_id, conversation_message_id=int(message_id), managed=True)
         except VkBotError as error:
-            logger.warning("VK inline keyboard removal failed: %s", error)
+            logger.warning("VK inline keyboard removal failed: error_type=%s", type(error).__name__)
 
 
 def _send_vk_view(
@@ -1389,12 +1403,6 @@ def _send_vk_message(
     has_menu = menu_keyboard is not None and menu_index >= 0
     menu_delivered = False if has_menu else None
     main_confirmed = True
-    started_at = time.monotonic()
-    logger.info(
-        "VK response send started: peer_id=%s chunk_count=%s",
-        peer_id,
-        len(chunks),
-    )
     for index, chunk in enumerate(chunks):
         random_id = randint(1, 2_147_483_647)
         chunk_keyboard = (menu_keyboard if has_menu and index == menu_index
@@ -1420,22 +1428,12 @@ def _send_vk_message(
             sleeper=sleeper,
         )
         if not sent:
-            logger.error(
-                "VK response send failed: peer_id=%s duration_seconds=%.3f",
-                peer_id,
-                time.monotonic() - started_at,
-            )
             # Сбой отдельной подсказки не отменяет уже доставленный ответ.
             return index >= reply_chunk_count, menu_delivered
         if has_menu and index == menu_index:
             menu_delivered = True
         if index == reply_chunk_count - 1 and main_confirmed and on_confirmed_reply is not None:
             on_confirmed_reply()
-    logger.info(
-        "VK response send completed: peer_id=%s duration_seconds=%.3f",
-        peer_id,
-        time.monotonic() - started_at,
-    )
     return bool(chunks), menu_delivered
 
 
@@ -1559,6 +1557,8 @@ def _create_vk_completion_handler(
 ) -> ChannelCompletionHandler:
     """Создаёт callback фонового результата в исходный VK peer."""
 
+    origin_context = copy_context()
+
     def notify(reply: BackgroundReply) -> None:
         """Доставляет нейтральный ответ в сохранённый VK-адрес."""
         if reply.address.channel != "vk":
@@ -1569,11 +1569,12 @@ def _create_vk_completion_handler(
             peer_id=int(reply.address.chat_id),
             response=reply.response,
             logger=logger,
+            delivery_path="completion",
             callback_trace=callback_trace if same_address else None,
             deliver_menu=_menu_delivery_for_event(deliver_menu, origin, reply.response) if same_address else None,
         )
 
-    return notify
+    return lambda reply: origin_context.copy().run(notify, reply)
 
 
 def _recover_long_poll(

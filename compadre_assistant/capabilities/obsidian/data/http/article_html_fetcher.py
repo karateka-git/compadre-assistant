@@ -108,13 +108,12 @@ class UrllibArticleHtmlFetcher(ArticleHtmlFetcher):
                     ) from error
                 delay = self._retry_base_delay_seconds * (2 ** (attempt - 1))
                 LOGGER.warning(
-                    "Article fetch failed; retrying: failed_attempt=%s/%s "
-                    "retry_delay_seconds=%.3f error_type=%s error=%s",
+                    "event=article_fetch_retry failed_attempt=%s max_attempts=%s "
+                    "retry_delay_seconds=%.3f error_type=%s",
                     attempt,
                     self._max_attempts,
                     delay,
                     type(error).__name__,
-                    error,
                 )
                 self._sleeper(delay)
                 continue

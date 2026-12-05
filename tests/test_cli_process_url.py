@@ -263,7 +263,7 @@ class ProcessUrlCliTest(unittest.TestCase):
         try:
             configure_debug_logging(True)
 
-            self.assertEqual(root_logger.level, logging.DEBUG)
+            self.assertEqual(root_logger.level, old_root_level)
             self.assertEqual(app_logger.level, logging.DEBUG)
         finally:
             root_logger.setLevel(old_root_level)

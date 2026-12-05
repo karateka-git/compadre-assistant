@@ -2,13 +2,37 @@
 
 from dataclasses import replace
 from datetime import date
+from enum import Enum
 from typing import Protocol
 
 from .expenses import ExpenseItem, ExpensePurchase, InvalidExpense
 from .expense_categories import ExpenseCategory
 
+class RecognitionFailure(Enum):
+    """Задаёт безопасную пару этапа и наблюдаемой причины сбоя."""
+
+    UNKNOWN = ("recognition", "unknown")  # Реализация не сообщила причину.
+    UNAVAILABLE = ("configuration", "unavailable")  # Распознаватель не настроен.
+    INVALID_INPUT = ("input_validation", "invalid_input")  # Размер или формат входа недопустим.
+    CONFIGURATION = ("configuration", "invalid_configuration")  # Невозможно подготовить клиент.
+    TIMEOUT = ("provider_call", "timeout")  # Клиент исчерпал время ожидания.
+    HTTP = ("provider_call", "http_error")  # Провайдер вернул HTTP-ошибку.
+    TRANSPORT = ("provider_call", "transport_error")  # Ответ сервера не получен.
+    REQUEST = ("provider_call", "request_error")  # Причину сбоя вызова уточнить не удалось.
+    PROVIDER_RESPONSE = ("provider_call", "invalid_response")  # Клиент не смог прочитать ответ.
+    RESPONSE = ("response_validation", "invalid_response")  # Ответ не даёт допустимого черновика.
+
+
 class ExpenseRecognitionError(Exception):
-    """Сервис недоступен или результат требует нового ввода."""
+    """Передаёт диагностический итог без текста запроса или исключения SDK."""
+
+    def __init__(self, reason: RecognitionFailure = RecognitionFailure.UNKNOWN, *,
+                 stage_ms: float | None = None, http_status: int | None = None) -> None:
+        """Принимает категорию сбоя, длительность его этапа и известный HTTP-статус."""
+        super().__init__("Не удалось разобрать расход")
+        self.reason = reason
+        self.stage_ms = stage_ms
+        self.http_status = http_status
 
 
 class ExpenseRecognizer(Protocol):
