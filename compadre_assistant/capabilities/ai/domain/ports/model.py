@@ -2,31 +2,31 @@
 
 from typing import Protocol
 
+from compadre_assistant.capabilities.ai.domain.memory import AskHistory
 from compadre_assistant.capabilities.ai.domain.ocr import OcrImage, OcrResult
 
 
 class AskModel(Protocol):
     """Отвечает на текущий вопрос без накопления истории между вызовами."""
 
-    def answer(self, *, question: str, instruction: str) -> str:
-        """Получает текст ответа только по вопросу и фиксированной инструкции.
-
-        Реализация не добавляет прежние вопросы, ответы, материалы vault или
-        инструменты. Ошибки провайдера преобразуются в ошибки domain без ключей,
-        тела ответа провайдера и других чувствительных деталей в сообщении.
+    def answer(self, *, question: str, instruction: str, history: AskHistory) -> str:
+        """Получает ответ по истории и текущему вопросу.
 
         Args:
-            question: Непустой вопрос, проверенный сценарием вопроса.
-            instruction: Фиксированная инструкция сценария вопроса.
+            question: Непустой вопрос.
+            instruction: Системная инструкция сценария.
+            history: Резюме и реплики диалога в хронологическом порядке.
 
         Returns:
-            Непустой текст ответа модели.
+            Непустой текст модели.
 
         Raises:
-            AiModelTimeoutError: Если истекло время ожидания ответа.
-            AiModelUnavailableError: Если API или соединение недоступны.
-            InvalidAskAnswerError: Если провайдер вернул некорректный ответ.
+            ContextOverflowError: Провайдер отклонил длину входа.
+            AiModelError: Получить корректный ответ не удалось.
         """
+
+    def summarize(self, history: AskHistory) -> str:
+        """Объединяет прежнее резюме и переданные пары в краткое резюме."""
 
 
 class OcrModel(Protocol):

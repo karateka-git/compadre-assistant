@@ -14,9 +14,10 @@ from compadre_assistant.capabilities.ai.bootstrap import create_ai_runtime
 from compadre_assistant.capabilities.ai.data.configuration import AiConfig, AiConfigError, load_ai_config
 from compadre_assistant.capabilities.ai.data.llm.openai_model import OpenAIModel
 from compadre_assistant.capabilities.ai.domain.errors import (
-    AiModelTimeoutError, AiModelUnavailableError, InvalidAskAnswerError,
+    AiModelTimeoutError, AiModelUnavailableError, ContextOverflowError, InvalidAskAnswerError,
     InvalidOcrAnswerError, InvalidOcrImageError, QuestionTooLongError,
 )
+from compadre_assistant.capabilities.ai.domain.memory import AskHistory, AskTurn
 from compadre_assistant.capabilities.ai.domain.ocr import OcrImage, OcrResult
 from compadre_assistant.capabilities.ai.domain.use_cases.ask_question import ASK_INSTRUCTION, AskQuestion
 from compadre_assistant.capabilities.ai.domain.use_cases.extract_image_text import (
@@ -96,6 +97,39 @@ class AiApiTest(unittest.TestCase):
             self.assertEqual(str(request.url), "https://ask.example/v1/chat/completions")
             self.assertEqual(request.headers["authorization"], "Bearer ask-secret")
             self.assertEqual(request.extensions["timeout"]["read"], 60)
+
+    def test_gateway_input_range_error_is_distinct_from_other_bad_requests(self) -> None:
+        """Реальный SDK декодирует вложенную ошибку Timeweb в безопасное исключение."""
+        for message, expected in (("Range of input length should be [1, 995904]", ContextOverflowError),
+                                  ("Range of input length should be [1, 99]", ContextOverflowError),
+                                  ("Range of output length should be [1, 99]", AiModelUnavailableError),
+                                  ("Invalid request", AiModelUnavailableError)):
+            with self.subTest(message=message), self.assertRaises(expected):
+                self._run(lambda _: httpx.Response(400, json={"error": {
+                    "message": message, "type": "None", "param": "None", "code": "400",
+                }}))
+
+    def test_answer_and_summary_use_ordered_history_as_conversation(self) -> None:
+        """Резюме и реплики остаются данными, запрос сжатия имеет отдельный лимит."""
+        requests = []
+        def handler(request):
+            requests.append(json.loads(request.content))
+            return httpx.Response(200, json={"choices": [{"message": {"content": "Текст"}}]})
+        config = _config()
+        history = AskHistory("Ранее", (AskTurn("Первый", "Ответ"),))
+        with httpx.Client(transport=httpx.MockTransport(handler)) as http_client, OpenAI(
+            base_url=config.base_url, api_key=config.api_key, http_client=http_client,
+        ) as client:
+            adapter = OpenAIModel(config, client=client)
+            adapter.answer(question="Дальше?", instruction=ASK_INSTRUCTION, history=history)
+            adapter.summarize(history)
+        for body in requests:
+            messages = body["messages"]
+            self.assertEqual([m["role"] for m in messages], ["system", "assistant", "user", "assistant", "user"])
+            self.assertIn("Ранее", messages[1]["content"])
+            self.assertEqual([m["content"] for m in messages[2:4]], ["Первый", "Ответ"])
+        self.assertEqual(requests[0]["messages"][-1]["content"], "Дальше?")
+        self.assertLess(requests[1]["max_tokens"], requests[0]["max_tokens"])
 
     def test_timeout_and_api_errors_do_not_expose_provider_details_or_retry(self) -> None:
         """Тип ошибки сохранён, тело провайдера исключено из traceback."""

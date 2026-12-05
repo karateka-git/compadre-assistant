@@ -29,7 +29,7 @@ class FakeAskModel(AskModel):
         self.response = "Ответ модели"
         self.error: AiModelError | None = None
 
-    def answer(self, *, question: str, instruction: str) -> str:
+    def answer(self, *, question: str, instruction: str, history) -> str:
         """Записывает запрос и возвращает подменный ответ либо ошибку."""
         self.calls.append({"question": question, "instruction": instruction})
         if self.error is not None:

@@ -1573,7 +1573,7 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 entered_second, release_second = Event(), Event()
                 model = Mock()
 
-                def answer(question, instruction):
+                def answer(question, instruction, history):
                     if question == "Первый вопрос":
                         entered.set()
                         release.wait(5)

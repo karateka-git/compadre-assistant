@@ -5,6 +5,7 @@ from compadre_assistant.capabilities.ai.domain.errors import (
     InvalidAskAnswerError,
     QuestionTooLongError,
 )
+from compadre_assistant.capabilities.ai.domain.memory import AskHistory
 from compadre_assistant.capabilities.ai.domain.ports.model import AskModel
 
 
@@ -56,7 +57,7 @@ class AskQuestion:
         """
         question = self.validate_question(question)
 
-        answer = self._model.answer(question=question, instruction=ASK_INSTRUCTION)
+        answer = self._model.answer(question=question, instruction=ASK_INSTRUCTION, history=AskHistory())
         if not isinstance(answer, str) or not answer.strip():
             raise InvalidAskAnswerError("Модель не вернула непустой текст ответа.")
         return answer

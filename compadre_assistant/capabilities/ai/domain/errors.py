@@ -17,6 +17,10 @@ class AiModelError(AiError):
     """Базовая ожидаемая ошибка получения ответа через port модели."""
 
 
+class ContextOverflowError(AiModelError):
+    """Провайдер отклонил длину непустого входа модели."""
+
+
 class AiModelTimeoutError(AiModelError):
     """Модель не ответила за отведённое время."""
 
