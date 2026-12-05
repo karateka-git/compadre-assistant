@@ -2,6 +2,8 @@
 
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+from time import monotonic
 from dataclasses import dataclass, field
 import logging
 from threading import Event, Lock
@@ -101,11 +103,13 @@ class DeferredActions:
             if action not in self._slots or action.cancelled.is_set() or action.submitted:
                 return
             if not delivered:
+                _LOGGER.info("event=deferred_submit outcome=receipt_unconfirmed")
                 self._cancel_locked(action)
             else:
                 action.submitted = True
                 try:
-                    self._executor.submit(self._run, action, work, finish, on_released)
+                    self._executor.submit(copy_context().run, self._run, action, work, finish, on_released)
+                    _LOGGER.info("event=deferred_submit outcome=submitted")
                     return
                 except RuntimeError:
                     self._cancel_locked(action)
@@ -129,13 +133,20 @@ class DeferredActions:
     def _run(self, action: DeferredAction, work: CancellableAction,
              finish: Callable[[IncomingResponse | PreparedResult], None], on_released: Callable[[], None] | None) -> None:
         try:
+            started = monotonic()
             if action.cancelled.is_set():
+                _LOGGER.info("event=deferred_work outcome=cancelled")
                 return
+            _LOGGER.info("event=deferred_work outcome=started")
             try:
                 response = work(action.cancelled.is_set)
             except Exception as error:
-                _LOGGER.error("Deferred input action failed: error_type=%s", type(error).__name__)
+                _LOGGER.error("event=deferred_work outcome=failed duration_ms=%.1f error_type=%s",
+                              (monotonic() - started) * 1000, type(error).__name__)
                 response = IncomingResponse(text_content("Не удалось обработать ввод. Попробуй ещё раз."))
+            else:
+                _LOGGER.info("event=deferred_work outcome=%s duration_ms=%.1f",
+                             "cancelled" if action.cancelled.is_set() else "returned", (monotonic() - started) * 1000)
             if not action.cancelled.is_set():
                 finish(response)
         except Exception as error:

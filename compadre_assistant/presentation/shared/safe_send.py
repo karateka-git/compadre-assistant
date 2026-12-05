@@ -53,7 +53,6 @@ def safe_send(
                 _log_final_failure(
                     logger,
                     channel=channel,
-                    target_id=target_id,
                     attempt=attempt,
                     error=error,
                 )
@@ -61,7 +60,6 @@ def safe_send(
             _log_retry(
                 logger,
                 channel=channel,
-                target_id=target_id,
                 attempt=attempt,
                 max_attempts=max_attempts,
                 delay=delay,
@@ -112,7 +110,6 @@ async def safe_send_async(
                 _log_final_failure(
                     logger,
                     channel=channel,
-                    target_id=target_id,
                     attempt=attempt,
                     error=error,
                 )
@@ -120,7 +117,6 @@ async def safe_send_async(
             _log_retry(
                 logger,
                 channel=channel,
-                target_id=target_id,
                 attempt=attempt,
                 max_attempts=max_attempts,
                 delay=delay,
@@ -161,17 +157,15 @@ def _log_retry(
     logger: logging.Logger,
     *,
     channel: str,
-    target_id: str,
     attempt: int,
     max_attempts: int,
     delay: float,
     error: Exception,
 ) -> None:
     logger.warning(
-        "%s message send retry: target_id=%s failed_attempt=%s/%s "
+        "%s message send retry: failed_attempt=%s/%s "
         "delay_seconds=%.2f error_type=%s",
         channel,
-        target_id,
         attempt,
         max_attempts,
         delay,
@@ -183,15 +177,12 @@ def _log_final_failure(
     logger: logging.Logger,
     *,
     channel: str,
-    target_id: str,
     attempt: int,
     error: Exception,
 ) -> None:
     logger.error(
-        "%s message send failed: target_id=%s attempts=%s error_type=%s error=%s",
+        "%s message send failed: attempts=%s error_type=%s",
         channel,
-        target_id,
         attempt,
         type(error).__name__,
-        error,
     )

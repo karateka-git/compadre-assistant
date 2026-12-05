@@ -25,6 +25,7 @@ def log_attempt(
     """
     token = _attempt_fields.set(f"attempt_id={uuid4().hex} channel={channel} action={action} ")
     try:
+        logging.getLogger(__name__).info("event=attempt_started")
         yield
     finally:
         _attempt_fields.reset(token)

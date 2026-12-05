@@ -5,6 +5,7 @@ import logging
 import re
 import sqlite3
 import tempfile
+from time import monotonic
 from pathlib import Path
 
 from compadre_assistant import __version__
@@ -39,7 +40,7 @@ from compadre_assistant.core.data.config import (
 from compadre_assistant.core.data.sqlite.connection import connect_database
 from compadre_assistant.core.data.sqlite.migration_runner import MigrationError, apply_migrations
 from compadre_assistant.core.data.sqlite.runtime_schema import prepare_runtime_schema
-from compadre_assistant.core.presentation.operation_logging import OperationFormatter
+from compadre_assistant.core.presentation.operation_logging import OperationFormatter, log_attempt
 from compadre_assistant.presentation.telegram.bot import TelegramBotError, run_telegram_bot
 from compadre_assistant.presentation.vk.bot import VkBotError, run_vk_bot
 
@@ -600,6 +601,7 @@ def run_analysis_smoke_command(logger: logging.Logger) -> int:
     return 0
 
 
+@log_attempt("cli", "process_url")
 def run_process_url_command(
     *,
     database_path: Path,
@@ -618,23 +620,26 @@ def run_process_url_command(
     Returns:
         Ноль при успешной обработке, иначе единицу.
     """
+    started = monotonic()
+    logger.info("event=article_pipeline outcome=started")
     try:
         with connect_database(database_path) as connection:
             prepare_runtime_schema(connection)
             result = process_url_for_cli(connection, source_url, use_case_factory)
     except (MigrationError, OSError, sqlite3.Error) as error:
-        logger.error("Could not prepare article pipeline: %s", error)
+        logger.error("event=article_pipeline outcome=failed duration_ms=%.1f error_type=%s",
+                     (monotonic() - started) * 1000, type(error).__name__)
         return 1
     if result.error is not None:
-        logger.error("Article pipeline failed: %s", result.error)
+        logger.error("event=article_pipeline stage=processing outcome=failed duration_ms=%.1f error_type=article_processing",
+                     (monotonic() - started) * 1000)
         return 1
 
-    logger.info("Article pipeline passed")
+    logger.info("event=article_pipeline stage=processing outcome=completed duration_ms=%.1f", (monotonic() - started) * 1000)
     logger.info("Article id: %s", result.article_id)
     logger.info("Article status: %s", result.status)
     logger.info("Article created: %s", result.created)
     logger.info("Article extracted: %s", result.extracted)
-    logger.info("Article title: %s", result.title or "missing")
     logger.info(
         "Article cleaned text length: %s",
         result.cleaned_text_length,
