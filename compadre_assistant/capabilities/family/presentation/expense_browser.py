@@ -65,9 +65,9 @@ class ExpenseBrowser:
         return ExpensePeriod(self.month, last.replace(day=1))
 
     def select_month(self, month: date) -> None:
-        """Возвращает в сводку за выбранный месяц."""
+        """Открывает меню истории за выбранный месяц."""
         self.month = month.replace(day=1)
-        self.stack = [ReportScreen("home")]
+        self.stack = [ReportScreen("home"), ReportScreen("history menu")]
 
     def navigate(self, target: ReportScreen) -> None:
         """Меняет страницу внутри экрана или переходит между уровнями."""
@@ -89,7 +89,7 @@ class ExpenseBrowser:
             self.navigate(ReportScreen("results", title=query))
 
     def render(
-        self, repo: ExpenseRepository, access: ExpenseAccess, token: str, *, can_resume: bool, in_menu: bool = False,
+        self, repo: ExpenseRepository, access: ExpenseAccess, token: str, *, in_menu: bool = False,
     ) -> IncomingResponse:
         """Формирует отчёт за выбранный месяц и привязывает действия к его снимку.
 
@@ -97,7 +97,6 @@ class ExpenseBrowser:
             repo: Хранилище отчётов и покупок семьи.
             access: Доступ действующего участника семьи.
             token: Идентификатор открытого раздела расходов.
-            can_resume: У автора есть доступный черновик.
             in_menu: Действия текущей карточки показаны в нижнем меню VK.
 
         Returns:
@@ -156,17 +155,19 @@ class ExpenseBrowser:
                 button("Назад", ReportScreen("back"), 1)
                 return IncomingResponse(text_content("\n".join(lines)), suggested_actions=tuple(actions), png_image=png)
             button("Добавить расход", ReportScreen("add"), 0)
-            if can_resume:
-                button("Продолжить черновик", ReportScreen("resume"), 0)
-            button("По категориям", ReportScreen("by-category"), 1)
-            button("История покупок", ReportScreen("history"), 1)
-            button("Выбрать период", ReportScreen("period"), 2)
-            button("Часовой пояс", ReportScreen("timezone"), 2)
-            button("Найти товар", ReportScreen("search"), 3)
-            button("Диаграмма", ReportScreen("chart"), 3)
-            button("Настроить категории", ReportScreen("categories"), 4)
-            button("Назад", ReportScreen("family"), 5)
+            button("История", ReportScreen("history menu"), 1)
+            button("Категории", ReportScreen("categories"), 1)
+            button("Назад", ReportScreen("family"), 2)
             return IncomingResponse(text_content("\n".join(lines)), suggested_actions=tuple(actions))
+
+        if screen.kind == "history menu":
+            button("Список", ReportScreen("history"), 0)
+            button("Диаграмма", ReportScreen("chart"), 0)
+            button("Сменить месяц", ReportScreen("period"), 1)
+            button("Найти товар", ReportScreen("search"), 1)
+            button("Часовой пояс семьи", ReportScreen("timezone"), 2)
+            button("Назад", ReportScreen("back"), 3)
+            return IncomingResponse(text_content(f"История · {heading}"), suggested_actions=tuple(actions))
 
         if screen.kind in ("categories", "category hidden"):
             hidden = screen.kind == "category hidden"
@@ -238,7 +239,7 @@ class ExpenseBrowser:
             last = max(1, (count + self.size - 1) // self.size)
             if screen.page >= last:
                 self.stack[-1] = replace(screen, page=last - 1)
-                return self.render(repo, access, token, can_resume=can_resume, in_menu=in_menu)
+                return self.render(repo, access, token, in_menu=in_menu)
             row = len(actions)
             if last > 1:
                 lines.extend(("", pages(last, row)))
@@ -304,7 +305,7 @@ class ExpenseBrowser:
             last = max(1, (results.count + self.size - 1) // self.size)
             if screen.page >= last:
                 self.stack[-1] = replace(screen, page=last - 1)
-                return self.render(repo, access, token, can_resume=can_resume, in_menu=in_menu)
+                return self.render(repo, access, token, in_menu=in_menu)
             lines = [f"{title} · {heading}"]
             if results.count:
                 lines.extend((f"{total_label} {money(results.total)}", ""))

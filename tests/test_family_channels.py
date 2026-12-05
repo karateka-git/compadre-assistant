@@ -105,7 +105,7 @@ class FamilyChannelsTest(unittest.TestCase):
 
             def catalog(who):
                 home = self._send(processor, who, "/family_expenses")
-                return choose(who, home, "Настроить категории")
+                return choose(who, home, "Категории")
 
             def open_category(who, screen, name):
                 while True:
@@ -344,21 +344,22 @@ class FamilyChannelsTest(unittest.TestCase):
             self._send(processor, self.guest, "/family_shopping")
             clock[0] += 599
             home = self._send(processor, self.guest, "/family_expenses")
-            resumed = self._choose(processor, self.guest, home, "Продолжить черновик")
+            resumed = self._choose(processor, self.guest, home, "Добавить расход")
             stale = save_command(resumed)
             clock[0] += 1
             self.assertIn("закрыт", response_text(self._send(processor, self.guest, stale)))
             def assert_no_draft(runtime, who):
                 home = self._send(runtime, who, "/family_expenses")
                 self.assertIn("Расходы семьи", response_text(home))
-                self.assertNotIn("Продолжить черновик", [a.label for a in home.bound_actions])
+                prompt = self._choose(runtime, who, home, "Добавить расход")
+                self.assertIn("одно фото чека", response_text(prompt))
             assert_no_draft(processor, self.guest)
             draft()
             clock[0] += 599
             home = self._send(processor, self.guest, "/family_expenses")
             clock[0] += 1
-            expired = self._choose(processor, self.guest, home, "Продолжить черновик")
-            self.assertIn("закрыт", response_text(expired))
+            expired = self._choose(processor, self.guest, home, "Добавить расход")
+            self.assertIn("одно фото чека", response_text(expired))
             stale = save_command(draft())
             self._rejoin_guest()
             self.assertIn("закрыт", response_text(self._send(processor, self.guest, stale)))
@@ -392,10 +393,10 @@ class FamilyChannelsTest(unittest.TestCase):
             def choose(who, response, name):
                 return self._choose(processor, who, response, name)
             home = self._send(processor, self.owner_tg, "/family_expenses")
-            empty = choose(self.owner_tg, home, "Диаграмма")
+            empty = choose(self.owner_tg, choose(self.owner_tg, home, "История"), "Диаграмма")
             self.assertIsNone(empty.png_image)
             self.assertIn("За этот месяц расходов пока нет.", response_text(empty))
-            home = choose(self.owner_tg, empty, "Назад")
+            home = choose(self.owner_tg, choose(self.owner_tg, empty, "Назад"), "Назад")
             choose(self.owner_tg, home, "Добавить расход")
             review = processor(replace(self._event(self.owner_tg, "Фото"), text="",
                                        images=(ImageAttachment(lambda: b"receipt"),)))
@@ -412,10 +413,10 @@ class FamilyChannelsTest(unittest.TestCase):
             choose(self.guest, taxi, "Сохранить")
             for who in (self.owner_tg, self.guest):
                 home = self._send(processor, who, "/family_expenses")
-                periods = choose(who, home, "Выбрать период")
+                periods = choose(who, choose(who, home, "История"), "Сменить месяц")
                 choose(who, periods, "Другой месяц")
                 home = self._send(processor, who, "11.2026")
-                self.assertIn("Расходы семьи · ноябрь 2026\nВсего 1139 ₽\n\n", response_text(home))
+                self.assertIn("История · ноябрь 2026", response_text(home))
                 chart = choose(who, home, "Диаграмма")
                 self.assertTrue(chart.png_image.startswith(b"\x89PNG\r\n\x1a\n"))
                 self.assertIn("Всего 1139 ₽", response_text(chart))
@@ -438,7 +439,7 @@ class FamilyChannelsTest(unittest.TestCase):
                 home = choose(who, chart, "Назад")
                 self.assertIn("ноябрь 2026", response_text(home))
                 self.assertIn("Найти товар", [a.label for a in home.suggested_actions])
-                groups = choose(who, home, "По категориям")
+                groups = choose(who, choose(who, home, "Диаграмма"), "По категориям")
                 stale = groups.suggested_actions[0].command
                 following, previous = ("Далее", "Ранее") if who.channel == "vk" else ("Далее →", "← Ранее")
                 next_page = choose(who, groups, following)
@@ -466,12 +467,12 @@ class FamilyChannelsTest(unittest.TestCase):
                 card = choose(who, last_page, previous)
                 self.assertEqual(response_text(choose(who, card, "Назад")), response_text(history))
             home = self._send(processor, self.guest, "/family_expenses")
-            zone = choose(self.guest, home, "Часовой пояс")
+            zone = choose(self.guest, choose(self.guest, home, "История"), "Часовой пояс семьи")
             choose(self.guest, zone, "Изменить пояс")
             self.assertIn("не найден", response_text(self._send(processor, self.guest, "Wrong/Town")))
             self._send(processor, self.guest, "Europe/Moscow")
             home = self._send(processor, self.owner_tg, "/family_expenses")
-            self.assertIn("Europe/Moscow", response_text(choose(self.owner_tg, home, "Часовой пояс")))
+            self.assertIn("Europe/Moscow", response_text(choose(self.owner_tg, choose(self.owner_tg, home, "История"), "Часовой пояс семьи")))
 
     def test_long_receipt_rows_fit_channel_messages(self) -> None:
         """Длинные строки переходят целиком с заголовком группы; обе версии помещаются в канал."""
@@ -527,10 +528,10 @@ class FamilyChannelsTest(unittest.TestCase):
                     self.assertNotIn("149,99", text)
                     self._choose(processor, who, draft, "Сохранить")
                     home = self._send(processor, who, "/family_expenses")
-                    period = self._choose(processor, who, home, "Выбрать период")
+                    period = self._choose(processor, who, self._choose(processor, who, home, "История"), "Сменить месяц")
                     self._choose(processor, who, period, "Другой месяц")
                     home = self._send(processor, who, "11.2026")
-                    history = self._choose(processor, who, home, "История покупок")
+                    history = self._choose(processor, who, home, "Список")
                     card = self._choose(processor, who, history, "1. 23.11 Магнит · 556,76 ₽")
                     text = response_text(card)
                     self.assertIn("Всего 556,76 ₽", text)
@@ -560,9 +561,9 @@ class FamilyChannelsTest(unittest.TestCase):
                 def choose(screen, label):
                     return self._choose(processor, who, screen, label)
                 home = self._send(processor, who, "/family_expenses")
-                choose(choose(home, "Выбрать период"), "Другой месяц")
+                choose(choose(choose(home, "История"), "Сменить месяц"), "Другой месяц")
                 home = self._send(processor, who, "11.2026")
-                groups = choose(home, "По категориям")
+                groups = choose(choose(home, "Диаграмма"), "По категориям")
                 products = choose(groups, next(a.label for a in groups.suggested_actions if ". Дом и быт" in a.label))
                 history = choose(products, next(a.label for a in products.suggested_actions if ". Наполнитель" in a.label))
                 last = choose(history, "Далее" if who.channel == "vk" else "Далее →")
@@ -589,8 +590,7 @@ class FamilyChannelsTest(unittest.TestCase):
                 if index == 2:
                     self.assertIn("Дом · ноябрь 2026", response_text(products))
                 groups = choose(products, "Назад")
-                home = choose(groups, "Назад")
-                chart = choose(home, "Диаграмма")
+                chart = choose(groups, "Назад")
                 self.assertIn(f"Питомцы — {index * 440} ₽", response_text(chart))
                 self.assertTrue(chart.png_image.startswith(b"\x89PNG"))
 
@@ -615,10 +615,10 @@ class FamilyChannelsTest(unittest.TestCase):
                     save(day)
                 for index, who in enumerate((self.owner_tg, self.guest)):
                     home = self._send(processor, who, "/family_expenses")
-                    period = self._choose(processor, who, home, "Выбрать период")
+                    period = self._choose(processor, who, self._choose(processor, who, home, "История"), "Сменить месяц")
                     self._choose(processor, who, period, "Другой месяц")
                     home = self._send(processor, who, "11.2026")
-                    history = self._choose(processor, who, home, "История покупок")
+                    history = self._choose(processor, who, home, "Список")
                     next_label = "Далее →" if who.channel == "telegram" else "Далее"
                     second = self._choose(processor, who, history, next_label)
                     source = second.view_delivery.target_message_id
@@ -652,7 +652,7 @@ class FamilyChannelsTest(unittest.TestCase):
                 messages = []
                 for page in range(2):
                     browser.navigate(ReportScreen("receipt", purchase=1, page=page))
-                    text = response_text(browser.render(repo, access, "token", can_resume=False))
+                    text = response_text(browser.render(repo, access, "token"))
                     self.assertIn("Продукты — 8 ₽", text)
                     self.assertIn("По позициям — 8,50 ₽", text)
                     self.assertIn("Без детализации — " + ("−" if difference < 0 else "") + "0,17 ₽", text)
@@ -678,7 +678,7 @@ class FamilyChannelsTest(unittest.TestCase):
             self._choose(processor, self.owner_tg, draft, "Сохранить")
             for who in (self.guest, self.owner_tg):
                 home = self._send(processor, who, "/family_expenses")
-                period = self._choose(processor, who, home, "Выбрать период")
+                period = self._choose(processor, who, self._choose(processor, who, home, "История"), "Сменить месяц")
                 self._choose(processor, who, period, "Другой месяц")
                 home = self._send(processor, who, "11.2026")
                 self._choose(processor, who, home, "Найти товар")
@@ -687,7 +687,8 @@ class FamilyChannelsTest(unittest.TestCase):
                 chosen = self._choose(processor, who, matches, "2. Молоко · 95 ₽")
                 self.assertIn("По этой позиции 95 ₽", response_text(chosen))
                 home = self._send(processor, who, "/family_expenses")
-                self._choose(processor, who, home, "Найти товар")
+                history = self._choose(processor, who, home, "История")
+                self._choose(processor, who, history, "Найти товар")
                 empty = self._send(processor, who, "кофе")
                 self.assertIn("Поиск «кофе»", response_text(empty))
                 self.assertIn("Товаров с таким названием за этот месяц нет.", response_text(empty))
@@ -735,13 +736,12 @@ class FamilyChannelsTest(unittest.TestCase):
                         home = self._choose(processor, identity, menu, "Расходы")
                         rows = _serialize_telegram_inline_keyboard(home, aiogram).inline_keyboard
                         labels = [[button.text for button in row] for row in rows[:2]]
-                    self.assertEqual(labels, [["Добавить расход"], ["Продолжить черновик"]])
-                    groups = self._choose(processor, identity, home, "По категориям")
-                    home = self._choose(processor, identity, groups, "Назад")
-                    self.assertIn("Продолжить черновик", [a.label for a in home.bound_actions])
-                    period = self._choose(processor, identity, home, "Выбрать период")
-                    home = self._choose(processor, identity, period, "Предыдущий месяц")
-                    resumed = self._choose(processor, identity, home, "Продолжить черновик")
+                    self.assertEqual(labels, [["Добавить расход"], ["История", "Категории"]])
+                    history = self._choose(processor, identity, home, "История")
+                    period = self._choose(processor, identity, history, "Сменить месяц")
+                    history = self._choose(processor, identity, period, "Предыдущий месяц")
+                    home = self._choose(processor, identity, history, "Назад")
+                    resumed = self._choose(processor, identity, home, "Добавить расход")
                     self.assertEqual(response_text(resumed), response_text(updated))
                     self.assertIn("закрыт", response_text(self._send(processor, identity, old_save.command)))
                     old_event = replace(self._event(identity, "callback"),
@@ -819,7 +819,7 @@ class FamilyChannelsTest(unittest.TestCase):
             with patch.object(SQLiteExpenseRepository, "save", lose_result):
                 self._choose(processor, identity, draft, "Сохранить")
             home = self._send(processor, identity, "/family_expenses")
-            resumed = self._choose(processor, identity, home, "Продолжить черновик")
+            resumed = self._choose(processor, identity, home, "Добавить расход")
             saved = self._choose(processor, identity, resumed, "Сохранить")
             self.assertIn("сохранён", response_text(saved))
             with connect_database(self.database_path) as conn:
@@ -843,7 +843,7 @@ class FamilyChannelsTest(unittest.TestCase):
             def add():
                 return self._choose(processor, identity, home(), "Добавить расход")
             def resume():
-                return self._choose(processor, identity, home(), "Продолжить черновик")
+                return self._choose(processor, identity, home(), "Добавить расход")
 
             add()
             original = self._send(processor, identity, "Хлеб 59")
@@ -854,15 +854,15 @@ class FamilyChannelsTest(unittest.TestCase):
                 self.assertIn("Расходы семьи", response_text(summary))
                 self.assertNotIn("Продолжить черновик", [a.label for a in summary.bound_actions])
                 self.assertIn("закрыт", response_text(self._send(processor, who, old_save)))
-            add()
+            self._choose(processor, identity, add(), "Начать новый расход")
             failed = self._send(processor, identity, "Не удалось прочитать")
             self.assertIn("Не удалось", response_text(failed))
             self.assertEqual(response_text(resume()), response_text(original))
-            self._choose(processor, identity, add(), "Ввести пошагово")
+            self._choose(processor, identity, self._choose(processor, identity, add(), "Начать новый расход"), "Ввести пошагово")
             self._send(processor, identity, "Такси")
             self._send(processor, identity, "/cancel")
             self.assertEqual(response_text(resume()), response_text(original))
-            self._choose(processor, identity, add(), "Ввести пошагово")
+            self._choose(processor, identity, self._choose(processor, identity, add(), "Начать новый расход"), "Ввести пошагово")
             self._send(processor, identity, "Такси")
             groups = self._send(processor, identity, "450")
             replacement = self._choose(processor, identity, groups, "Транспорт")

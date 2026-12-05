@@ -1000,7 +1000,7 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
 
                 for text in ("/family", "/family_create", "Дом", "/family_expenses"):
                     await self.send(channel, text)
-                await action("Настроить категории")
+                await action("Категории")
                 self.assertRegex(self.last(channel)[0], r"1\. [^\n]+")
                 await self.send(channel, "/family_expenses category 1")
                 await action("Назад")
@@ -1014,6 +1014,11 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertRegex(self.last(channel)[0], r"1\. [^\n]+")
                 await self.send(channel, "/family_expenses category 1")
                 self.assertIn("Такси — 450,50 ₽", self.last(channel)[0])
+                await action("Начать новый расход")
+                self.assertIn("одно фото чека", self.last(channel)[0])
+                await self.send(channel, "/family_expenses")
+                await action("Добавить расход")
+                self.assertIn("Такси — 450,50 ₽", self.last(channel)[0])
                 await action("Исправить")
                 await action("Позиции")
                 self.assertIn("1. Такси — 450,50 ₽", self.last(channel)[0])
@@ -1023,6 +1028,7 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 await action("Сохранить")
                 self.assertIn("Расход сохранён", self.last(channel)[0])
                 await self.send(channel, "/family_expenses")
+                await action("История")
                 await action("Найти товар")
                 await self.send(channel, "Такси")
                 self.assertIn("480 ₽", self.last(channel)[0])

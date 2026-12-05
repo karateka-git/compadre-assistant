@@ -170,7 +170,7 @@ class ExpenseEntry:
     def _report(self, session, repo, notice="", *, update=False):
         in_menu = session.address.channel == "vk"
         response = session.browser.render(
-            repo, session.access, session.token, can_resume=self._available_draft(session) is not None, in_menu=in_menu,
+            repo, session.access, session.token, in_menu=in_menu,
         )
         kind = session.browser.stack[-1].kind
         if kind == "history":
@@ -320,20 +320,17 @@ class ExpenseEntry:
                 if operation == "family":
                     self._sessions.pop(session.address)
                     return session.screen(family_home(), update=True)
-                if operation == "resume":
-                    draft = self._available_draft(session)
-                    if draft is None:
-                        return self._expired(access, event.reply_address)
-                    self._latest_entry[session.address] = session
-                    session.draft = draft
-                    session.deadline = draft.deadline
-                    session.browser = None
-                    return self._show_draft(session, _DraftScreen("review"), update=True)
-                session.deadline = self._clock() + _TTL
                 if operation == "add":
                     self._latest_entry[session.address] = session
-                    session.browser = None
-                    return self._ask(context, event, session, "recognize", _RECOGNIZE_PROMPT, images=True, update=True)
+                    draft = self._available_draft(session)
+                    if draft is None:
+                        session.browser.revision += 1
+                        return self._ask(context, event, session, "recognize", _RECOGNIZE_PROMPT,
+                                         images=True, update=True)
+                    session.draft = draft
+                    session.deadline = draft.deadline
+                    return self._show_draft(session, _DraftScreen("review"), update=True)
+                session.deadline = self._clock() + _TTL
                 if operation in ("category create", "category rename"):
                     prompt = ("Введи название новой категории." if operation == "category create"
                               else f"{target.selected_category.label}\n\nВведи новое название. Оно появится и в прошлых чеках.")
@@ -397,6 +394,11 @@ class ExpenseEntry:
     def _draft_action(self, context, event, session, verb, args, family_home):
         draft = session.draft
         purchase = draft.purchase
+        if verb == "new":
+            session.draft = None
+            session.draft_commands = frozenset()
+            session.review_page = 0
+            return self._ask(context, event, session, "recognize", _RECOGNIZE_PROMPT, images=True, update=True)
         if verb == "cancel":
             return self._finish(session, family_home, "Ввод расхода отменён.")
         if verb == "save":
@@ -553,12 +555,12 @@ class ExpenseEntry:
             text += f"\nСтраница {page + 1} из {len(pages)}"
         actions = self._review_actions(session)
         if in_menu:
-            actions = tuple(replace(action, row=1) for action in actions)
+            actions = tuple(replace(action, row=2 if action.command.endswith(" draft new") else 1) for action in actions)
         return _reply(text, *nav, *actions)
 
     def _review_actions(self, session):
         return (self._button(session, "Сохранить", "save"), self._button(session, "Исправить", "edit"),
-                self._button(session, "Отменить", "cancel"))
+                self._button(session, "Отменить", "cancel"), self._button(session, "Начать новый расход", "new"))
 
     def _categories(self, session, *, notice="", update=False):
         picker = session.picker
@@ -644,7 +646,7 @@ class ExpenseEntry:
         purchase.reconciled_items()
         session.deadline = self._clock() + _TTL
         previous = session.draft
-        session.draft = _Draft(session.access, session.mode, previous.operation_id if previous else session.token,
+        session.draft = _Draft(session.access, session.mode, previous.operation_id if previous else uuid4().hex,
                                previous.revision + 1 if previous else 1, purchase, session.deadline)
         self._drafts[session.address] = session.draft
         session.request = None
@@ -712,7 +714,7 @@ class ExpenseEntry:
                             session.browser.select_month(month)
                         else:
                             repo.set_timezone(access, event.text.strip())
-                            session.browser = ExpenseBrowser.open(repo.timezone(access), event.reply_address.channel)
+                            session.browser.select_month(datetime.now(ZoneInfo(repo.timezone(access))).date())
                         response = self._report(session, repo)
                 except FamilyAccessEnded:
                     raise
@@ -840,6 +842,6 @@ class ExpenseEntry:
             if in_menu:
                 actions = (actions[0], replace(expenses, scope=ActionScope.SCREEN), _MENU_HELP)
             response = _reply("Не удалось разобрать расход.\n\n"
-                              "Выбери «Ввести пошагово» или открой «Расходы» → «Добавить расход», чтобы отправить его ещё раз.",
+                              "Выбери «Ввести пошагово» или вернись в «Расходы».",
                               *actions)
             return session.screen(response, actions_in_menu=True) if in_menu else response
