@@ -39,16 +39,19 @@ from compadre_assistant.core.data.config import (
 from compadre_assistant.core.data.sqlite.connection import connect_database
 from compadre_assistant.core.data.sqlite.migration_runner import MigrationError, apply_migrations
 from compadre_assistant.core.data.sqlite.runtime_schema import prepare_runtime_schema
+from compadre_assistant.core.presentation.operation_logging import OperationFormatter
 from compadre_assistant.presentation.telegram.bot import TelegramBotError, run_telegram_bot
 from compadre_assistant.presentation.vk.bot import VkBotError, run_vk_bot
 
 
 def configure_logging() -> None:
     """Настраивает единый формат логов приложения."""
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
+    handler = logging.StreamHandler()
+    handler.setFormatter(OperationFormatter(
+        "%(asctime)s.%(msecs)03dZ %(levelname)s %(name)s: %(attempt_fields)s%(message)s",
+        datefmt="%Y-%m-%dT%H:%M:%S",
+    ))
+    logging.basicConfig(level=logging.INFO, handlers=[handler])
     # httpx пишет redirect URL целиком, а временная codeload-ссылка приватного
     # archive содержит credential в query string.
     logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -240,11 +243,8 @@ def run_migrations_command(
 
 
 def configure_debug_logging(enabled: bool) -> None:
-    """Включает расширенный debug-лог приложения по конфигурации."""
-    if not enabled:
-        return
-    logging.getLogger().setLevel(logging.DEBUG)
-    logging.getLogger("compadre_assistant").setLevel(logging.DEBUG)
+    """Выбирает детализацию приложения, сохраняя уровни сторонних SDK."""
+    logging.getLogger("compadre_assistant").setLevel(logging.DEBUG if enabled else logging.INFO)
 
 
 TELEGRAM_TOKEN_PATTERN = re.compile(r"^\d+:[A-Za-z0-9_-]{20,}$")
