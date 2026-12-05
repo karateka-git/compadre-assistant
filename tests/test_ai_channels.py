@@ -56,7 +56,7 @@ class AiChannelsTest(unittest.TestCase):
         self.path = Path(directory.name) / "app.db"
         with connect_database(self.path) as connection:
             apply_migrations(connection)
-        self.config = AiConfig(base_url="https://example.com/v1", api_key="test", model="ask", max_question_chars=100)
+        self.config = AiConfig(base_url="https://example.com/v1", api_key="test", model="ask")
         self.logger = logging.getLogger("ai-channel-test")
         self.logger.disabled = True
         self.addCleanup(setattr, self.logger, "disabled", False)
@@ -410,7 +410,7 @@ class AiChannelsTest(unittest.TestCase):
             reconcile()
             self.assertEqual(client.messages[start:], [])
 
-    def test_registered_questions_require_ai_mode_and_remain_independent(self) -> None:
+    def test_registered_questions_require_ai_mode_and_share_history(self) -> None:
         """Оба канала требуют регистрацию и явный вход в режим ИИ."""
         for channel in ("telegram", "vk"):
             with self.subTest(channel=channel), patch("compadre_assistant.capabilities.ai.bootstrap.OpenAIModel") as model_type:
@@ -436,8 +436,8 @@ class AiChannelsTest(unittest.TestCase):
                         self.send(channel, processor, text)
                     self.assertEqual(model.answer.call_count, 2)
                     self.assertIn("Введи один вопрос", self.send(channel, processor, "/ask"))
-                    self.assertIn("100", self.send(channel, processor, "/ask " + "я" * 101))
-                    self.assertEqual(model.answer.call_count, 2)
+                    self.assertIn("Ответ", self.send(channel, processor, "/ask " + "я" * 101))
+                    self.assertEqual(model.answer.call_count, 3)
                     with connect_database(self.path) as connection:
                         self.assertEqual(connection.execute(
                             "SELECT capability_id FROM active_chat_modes WHERE channel = ?", (channel,)
@@ -446,7 +446,7 @@ class AiChannelsTest(unittest.TestCase):
                     denied = self.send(channel, processor, "/ask после выхода")
                     self.assertIn("Открой раздел", denied)
                     self.assertNotIn("/ai", denied)
-                    self.assertEqual(model.answer.call_count, 2)
+                    self.assertEqual(model.answer.call_count, 3)
                 model.close.assert_called_once_with()
 
     def test_pending_question_accepts_retry_from_both_channels(self) -> None:
@@ -462,9 +462,7 @@ class AiChannelsTest(unittest.TestCase):
                     self.send(channel, processor, "/ai")
                     self.send(channel, processor, "/ask")
                     self.assertIn("Вопрос пуст", self.send(channel, processor, "  "))
-                    self.assertIn("Сократи вопрос", self.send(channel, processor, "x" * 101))
-                    model.answer.assert_not_called()
-                    self.assertEqual(self.send(channel, processor, "вопрос"), "Ответ")
+                    self.assertEqual(self.send(channel, processor, "x" * 101), "Ответ")
                     self.assertEqual(model.answer.call_count, 1)
 
     def test_ai_can_be_disabled_and_enabled_without_restart(self) -> None:
@@ -1439,8 +1437,6 @@ class AiChannelsTest(unittest.TestCase):
                     self.send(channel, incoming_message_processor, "Тест")
                     self.send(channel, incoming_message_processor, "/ai")
                     self.send(channel, incoming_message_processor, "/ask")
-                    self.assertIn("Сократи вопрос", self.send(channel, incoming_message_processor, "x" * 101))
-                    self.assertEqual(requests, [])
                     self.assertEqual(self.send(channel, incoming_message_processor, "ожидаемый вопрос"), "Ответ")
                     self.assertIn("Не удалось получить ответ", self.send(channel, incoming_message_processor, "/ask пустой"))
                     self.assertIn("Не удалось получить ответ", self.send(channel, incoming_message_processor, "/ask сбой"))

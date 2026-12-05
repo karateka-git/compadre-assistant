@@ -23,7 +23,6 @@ class AiConfig:
         api_key: Отдельный ключ доступа для ИИ.
         model: Идентификатор модели у провайдера.
         timeout_seconds: Таймаут сетевых операций SDK в секундах.
-        max_question_chars: Максимальная длина нормализованного вопроса.
         max_response_tokens: Лимит генерации, передаваемый API.
         max_response_chars: Максимальная допустимая длина текста ответа.
 
@@ -35,7 +34,6 @@ class AiConfig:
     api_key: str = field(repr=False)
     model: str
     timeout_seconds: float = 60.0
-    max_question_chars: int = 12_000
     max_response_tokens: int = 2_000
     max_response_chars: int = 16_000
 
@@ -59,7 +57,7 @@ class AiConfig:
         if (type(self.timeout_seconds) not in (int, float)
                 or not math.isfinite(self.timeout_seconds) or self.timeout_seconds <= 0):
             raise AiConfigError("ASK_TIMEOUT_SECONDS должен быть положительным конечным числом.")
-        for name in ("max_question_chars", "max_response_tokens", "max_response_chars"):
+        for name in ("max_response_tokens", "max_response_chars"):
             value = getattr(self, name)
             if type(value) is not int or value <= 0:
                 raise AiConfigError(f"ASK_{name.upper()} должен быть положительным целым.")
@@ -81,7 +79,6 @@ def load_ai_config(environ: Mapping[str, str] | None = None) -> AiConfig:
     values = {}
     for key, default, converter in (
         ("timeout_seconds", "60", float),
-        ("max_question_chars", "12000", int),
         ("max_response_tokens", "2000", int),
         ("max_response_chars", "16000", int),
     ):

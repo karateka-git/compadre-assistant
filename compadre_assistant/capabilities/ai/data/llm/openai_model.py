@@ -50,8 +50,10 @@ class OpenAIModel(AskModel, OcrModel):
         if history.summary:
             messages.append({"role": "assistant", "content": "Резюме прошлой беседы:\n" + history.summary})
         for turn in history.turns:
-            messages.append({"role": "user", "content": turn.question})
-            messages.append({"role": "assistant", "content": turn.answer})
+            if turn.question:
+                messages.append({"role": "user", "content": turn.question})
+            if turn.answer:
+                messages.append({"role": "assistant", "content": turn.answer})
         return messages
 
     def summarize(self, history: AskHistory) -> str:
@@ -66,7 +68,11 @@ class OpenAIModel(AskModel, OcrModel):
         messages.append({"role": "user", "content": "Верни только обновлённое краткое резюме."})
         # Резюме передаётся при каждом вопросе, поэтому его объём ограничен отдельно.
         response = self._complete(messages, max_tokens=min(800, self._config.max_response_tokens))
-        return self._response_text(response, min(4000, self._config.max_response_chars))
+        summary = self._response_text(response, min(4000, self._config.max_response_chars))
+        choice = response.choices[0]
+        if choice.finish_reason != "stop" or getattr(choice.message, "refusal", None):
+            raise InvalidAskAnswerError("Модель не завершила резюме диалога.")
+        return summary
 
     @staticmethod
     def _response_text(response: ChatCompletion, max_chars: int) -> str:

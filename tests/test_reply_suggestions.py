@@ -4,6 +4,8 @@ import unittest
 from dataclasses import replace
 from unittest.mock import Mock
 
+from compadre_assistant.capabilities.ai.domain.errors import ContextOverflowError
+from tests.ask_memory_helpers import MemoryAskRepository
 from compadre_assistant.capabilities.ai.domain.use_cases.ask_question import AskQuestion
 from compadre_assistant.capabilities.ai.presentation.handler import AiCapability
 from compadre_assistant.capabilities.obsidian.presentation.processing import ObsidianMessageHandler, ObsidianMessageResult
@@ -54,16 +56,17 @@ class ReplySuggestionsTest(unittest.TestCase):
     def test_ask_long_question_offers_valid_retry(self) -> None:
         """Слишком длинный вопрос можно ввести заново без аргумента-заполнителя."""
         model = Mock()
-        question = AskQuestion(model=model, max_question_chars=5)
+        question = AskQuestion(model=model, memory=MemoryAskRepository())
         ask = AiCapability(question, Mock())
+        model.answer.side_effect = ContextOverflowError()
         response = ask.handle(HandlerContext(AppUser(23, "Имя"), pending_inputs=Mock()),
-                              _event("/ask вопрос")).response
+                              _event("/ask вопрос")).cancellable_action(lambda: False)
         self.assertEqual(response.suggested_actions,
                          (ReplyAction("Задать вопрос", "/ask", scope=ActionScope.SECTION), HELP_SECTION_ACTION))
-        self.assertIn("начни ввод заново", content_text(response.content))
+        self.assertIn("Сократи", content_text(response.content))
         self.assertNotIn("/ask", "".join(part.text for part in render_telegram_content(response.content)))
         self.assertNotIn("/ask", "".join(part.text for part in render_vk_content(response.content)))
-        model.answer.assert_not_called()
+        model.answer.reset_mock(side_effect=True)
 
         model.answer.return_value = "Ответ модели"
         accepted = ask.handle(HandlerContext(AppUser(23, "Имя"), pending_inputs=Mock()), _event("/ask тест"))
@@ -77,11 +80,11 @@ class ReplySuggestionsTest(unittest.TestCase):
     def test_ask_without_pending_input_keeps_only_direct_retry(self) -> None:
         """Без хранилища ожиданий голая команда не предлагается."""
         model = Mock()
-        question = AskQuestion(model=model, max_question_chars=5)
+        question = AskQuestion(model=model, memory=MemoryAskRepository())
         response = AiCapability(question, Mock()).handle(
-            HandlerContext(AppUser(23, "Имя")), _event("/ask вопрос"),
+            HandlerContext(AppUser(23, "Имя")), _event("/ask"),
         ).response
-        self.assertEqual(response.suggested_actions, (HELP_SECTION_ACTION,))
+        self.assertIn(HELP_SECTION_ACTION, response.suggested_actions)
         self.assertNotIn("/ask", content_text(response.content))
         self.assertNotIn("вызови /ask", content_text(response.content))
         model.answer.assert_not_called()

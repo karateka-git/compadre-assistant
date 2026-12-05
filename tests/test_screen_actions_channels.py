@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import aiogram
 
+from tests.ask_memory_helpers import MemoryAskRepository
 from compadre_assistant.bootstrap import ChannelMessageProcessor, create_channel_message_processor, create_user_identity_service
 from compadre_assistant.capabilities.family.bootstrap import create_family_capability
 from compadre_assistant.capabilities.ai.domain.errors import AiModelError
@@ -483,7 +484,7 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 reader = Mock()
                 reader.read_period.return_value = CostStatistics(Decimal("3.50"))
                 report = GetGatewayCostReport(reader, currency="RUB", clock=lambda: datetime(2026, 1, 2, tzinfo=UTC))
-                self.open_channels({}, capabilities=(AiCapability(AskQuestion(model=model, max_question_chars=100), Mock()),
+                self.open_channels({}, capabilities=(AiCapability(AskQuestion(model=model, memory=MemoryAskRepository()), Mock()),
                                                      AdminCapability(report)), profile_access={"admin": lambda _: True})
                 await self.send(channel, "/ai")
                 await self.send(channel, "/help")
@@ -1392,7 +1393,7 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(channel=channel):
                 model = Mock()
                 model.answer.return_value = "Ответ на групповой вопрос"
-                self.open_channels({}, capabilities=(AiCapability(AskQuestion(model=model, max_question_chars=100), Mock()),))
+                self.open_channels({}, capabilities=(AiCapability(AskQuestion(model=model, memory=MemoryAskRepository()), Mock()),))
 
                 async def press(label, *, author="1001"):
                     await self.press(channel, *self.inline_action(channel, label), chat=chat, author=author)
@@ -1441,7 +1442,7 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                     return OcrResult("Текст фото с /ask как данными")
 
                 model.recognize_text.side_effect = recognize
-                self.open_channels({}, capabilities=(AiCapability(AskQuestion(model=Mock(), max_question_chars=100), ExtractImageText(model=model)),))
+                self.open_channels({}, capabilities=(AiCapability(AskQuestion(model=Mock(), memory=MemoryAskRepository()), ExtractImageText(model=model)),))
                 delivered = Event()
                 run = self.processor._deferred_actions._run
                 def deliver_and_signal(*args):
@@ -1539,7 +1540,7 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                     release.wait(5)
                     return "Ответ прежнему владельцу"
                 model.answer.side_effect = answer
-                self.open_channels({}, capabilities=(AiCapability(AskQuestion(model=model, max_question_chars=100), Mock()),))
+                self.open_channels({}, capabilities=(AiCapability(AskQuestion(model=model, memory=MemoryAskRepository()), Mock()),))
                 run = self.processor._deferred_actions._run
                 def observe(*args):
                     try:
@@ -1586,7 +1587,7 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                     return "Ответ модели с /ask как данными"
 
                 model.answer.side_effect = answer
-                use_case = AskQuestion(model=model, max_question_chars=100)
+                use_case = AskQuestion(model=model, memory=MemoryAskRepository())
                 self.open_channels({}, capabilities=(AiCapability(use_case, Mock()),))
 
                 async def wait_for_reply(fragment):

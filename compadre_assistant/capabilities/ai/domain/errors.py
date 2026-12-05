@@ -10,7 +10,7 @@ class EmptyQuestionError(AiError):
 
 
 class QuestionTooLongError(AiError):
-    """Вопрос после удаления внешних пробелов превышает допустимую длину."""
+    """Провайдер отклонил длину вопроса даже при пустой истории."""
 
 
 class AiModelError(AiError):
