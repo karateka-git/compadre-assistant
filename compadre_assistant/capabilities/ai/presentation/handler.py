@@ -25,9 +25,10 @@ from compadre_assistant.core.presentation.incoming.ports import (
 _OCR_COMMAND = "/get_text_from_image"
 _OCR_INPUT_KIND = "ocr_image"
 _ASK_ACTION = ReplyAction("Задать вопрос", "/ask", scope=ActionScope.SECTION)
+_CLEAR_ACTION = ReplyAction("Очистить историю", "/ask_clear", scope=ActionScope.SECTION)
 _OCR_ACTION = ReplyAction("Извлечь текст с фото", _OCR_COMMAND, scope=ActionScope.SECTION)
 _AI_ACTIONS = (
-    _ASK_ACTION, _OCR_ACTION,
+    _ASK_ACTION, _OCR_ACTION, _CLEAR_ACTION,
     ReplyAction("Выйти из режима", "/exit", scope=ActionScope.SECTION,
                 purpose=ActionPurpose.NAVIGATION, destination=ScreenDestination("main")),
     HELP_SECTION_ACTION,
@@ -37,14 +38,15 @@ _QUESTION_RECEIPT = IncomingResponse(text_content("Вопрос принят. Г
 
 
 class AiCapability(IncomingCapabilityPort, PendingInputContinuationPort, SectionActionsQueryPort):
-    """Открывает режим ИИ для независимых вопросов и распознавания текста."""
+    """Обрабатывает вопросы с памятью диалога, его очистку и распознавание текста."""
 
     descriptor = CapabilityDescriptor(
         "ai", CapabilityCommand("/ai", (), "войти в режим ИИ"),
         CapabilityHelp(sections=(HelpSection("Режим ИИ", (
             CapabilityCommand("/ask", (CommandParameter("вопрос", "<question>", False),),
-                              "задать один вопрос модели без истории"),
+                              "задать вопрос с историей этого диалога"),
             CapabilityCommand(_OCR_COMMAND, (), "получить текст с одного фото"),
+            CapabilityCommand("/ask_clear", (), "очистить историю вопросов в этом чате"),
         )),)),
         enabled_by_default=True,
         accepts_images=True,
@@ -108,6 +110,13 @@ class AiCapability(IncomingCapabilityPort, PendingInputContinuationPort, Section
                 "Выбери «Извлечь текст с фото» и пришли фото следующим сообщением.",
             ), manual_screen=True, suggested_actions=(_OCR_ACTION, HELP_SECTION_ACTION)))
         parts = event.text.split(maxsplit=1)
+        if parts and parts[0] == "/ask_clear":
+            if len(parts) != 1:
+                return CapabilityResult(IncomingResponse(text_content("Чтобы очистить этот диалог, нажми «Очистить историю»."),
+                                                        manual_screen=True, suggested_actions=_AI_ACTIONS))
+            self._question.clear(ChatModeKey(context.app_user.id, event.channel, event.chat_id))
+            return CapabilityResult(IncomingResponse(text_content("История твоих вопросов в этом чате очищена."),
+                                                    manual_screen=True, suggested_actions=_AI_ACTIONS))
         if parts and parts[0] == _OCR_COMMAND:
             return CapabilityResult(self._begin_ocr(context, event, parts[1] if len(parts) > 1 else ""))
         if not parts or parts[0] != "/ask":

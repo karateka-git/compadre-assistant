@@ -75,7 +75,7 @@ class ReplySuggestionsTest(unittest.TestCase):
         answered = accepted.cancellable_action(lambda: False)
         self.assertEqual(content_text(answered.content), "Ответ модели")
         self.assertEqual({action.command for action in answered.suggested_actions},
-                         {"/ask", "/get_text_from_image", "/exit", "/help"})
+                         {"/ask", "/ask_clear", "/get_text_from_image", "/exit", "/help"})
 
     def test_ask_without_pending_input_keeps_only_direct_retry(self) -> None:
         """Без хранилища ожиданий голая команда не предлагается."""

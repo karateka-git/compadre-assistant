@@ -6,6 +6,7 @@ from unittest.mock import Mock
 import unittest
 
 from compadre_assistant.capabilities.obsidian.presentation.commands import obsidian_descriptor
+from compadre_assistant.capabilities.ai.domain.use_cases.ask_question import AskAnswer
 from compadre_assistant.capabilities.ai.presentation.handler import AiCapability
 from compadre_assistant.capabilities.settings.presentation.handler import SettingsCapability
 from compadre_assistant.core.domain.chat_modes import ChatMode, ChatModeKey
@@ -43,7 +44,9 @@ class ContextualHelpTest(unittest.TestCase):
         self.identity.list_known_private_chats.return_value = ()
         self.obsidian = HelpCapability()
         self.obsidian._descriptor = replace(obsidian_descriptor(), enabled_by_default=True)
-        self.ask = AiCapability(Mock(), Mock())
+        question = Mock()
+        question.execute.return_value = AskAnswer("Ответ модели", False)
+        self.ask = AiCapability(question, Mock())
         self.other = FakeCapability("other", "/other")
         self.settings = SettingsCapability(linked_channels=lambda _user_id: frozenset())
         self.preferences = MemoryCapabilityPreferences()
