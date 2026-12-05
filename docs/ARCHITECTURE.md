@@ -28,9 +28,9 @@ flowchart TB
     subgraph AI["Модуль ai"]
         AP["presentation<br/>Режим ИИ"]
         AD["domain<br/>Вопросы и распознавание текста на фото"]
-        AT["data<br/>Клиент LLM"]
+        AT["data<br/>Клиент LLM и история в SQLite"]
         AP --> AD
-        AT -. реализует порт .-> AD
+        AT -. реализует порты .-> AD
     end
 
     subgraph Obs["Модуль obsidian"]
@@ -68,6 +68,7 @@ flowchart TB
     SP -->|операция профиля через HandlerContext| CP
 
     CT --> DB[(Общая SQLite-БД)]
+    AT --> DB
     OT --> DB
     FT --> DB
     OT --> GH["GitHub App и Obsidian vault"]
@@ -120,7 +121,7 @@ Obsidian через её точки входа.
   меню, кнопки и адаптеры каналов.
 - [Obsidian](architecture/OBSIDIAN.md) — подключение vault, индекс, анализ
   статей и подтверждённая запись в GitHub.
-- [ИИ](architecture/AI.md) — обработка отдельных вопросов и распознавание фото.
+- [ИИ](architecture/AI.md) — память диалога, обработка вопросов и распознавание фото.
 - [Admin](architecture/ADMIN.md) — доступ доверенных профилей и отчёт по Timeweb.
 - [Семья](architecture/FAMILY.md) — членство, приглашения, покупки и обновление ответа.
 
