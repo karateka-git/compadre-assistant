@@ -140,6 +140,8 @@ class ExpenseEntry:
         self._clock = clock
         self._lock = RLock()
         self._sessions: dict[ReplyAddress, _Session] = {}
+        # Выбор месяца переживает истечение снимка экрана и закрывается при выходе из раздела.
+        self._months: dict[ReplyAddress, tuple[ExpenseAccess, int | None, date]] = {}
         self._drafts: dict[ReplyAddress, _Draft] = {}
         # Поколение доступно, пока сеанс удерживает текущий экран или исполнитель.
         self._latest_entry: WeakValueDictionary[ReplyAddress, _Session] = WeakValueDictionary()
@@ -159,6 +161,7 @@ class ExpenseEntry:
         """Завершает навигацию расходов при переходе в другой раздел семьи."""
         with self._lock:
             self._sessions.pop(address, None)
+            self._months.pop(address, None)
 
     def _available_draft(self, session: _Session) -> _Draft | None:
         draft = self._drafts.get(session.address)
@@ -172,6 +175,7 @@ class ExpenseEntry:
         response = session.browser.render(
             repo, session.access, session.token, in_menu=in_menu,
         )
+        self._months[session.address] = (session.access, session.mode, session.browser.month)
         kind = session.browser.stack[-1].kind
         if kind == "history":
             response = replace(response, content=compose_content(f"Семья «{session.family_name}»\n\n", response.content))
@@ -287,6 +291,11 @@ class ExpenseEntry:
                 session = self._fresh(event.reply_address, access, context.mode_revision, family_name)
                 with self._repository() as repo:
                     session.browser = ExpenseBrowser.open(repo.timezone(access), event.reply_address.channel)
+                    selection = self._months.get(session.address)
+                    if selection is not None:
+                        owner, mode_revision, month = selection
+                        if owner == access and mode_revision == session.mode:
+                            session.browser.month = month
                     return self._report(session, repo)
             session = self._current(event, context, access)
             bound = event.action_target
@@ -318,7 +327,7 @@ class ExpenseEntry:
                 if operation != target.kind:
                     return self._expired(access, event.reply_address)
                 if operation == "family":
-                    self._sessions.pop(session.address)
+                    self.leave(session.address)
                     return session.screen(family_home(), update=True)
                 if operation == "add":
                     self._latest_entry[session.address] = session
@@ -449,7 +458,7 @@ class ExpenseEntry:
         return self._expired(session.access, session.address)
 
     def _finish(self, session: _Session, family_home: Callable[[], IncomingResponse], message: str) -> IncomingResponse:
-        self._sessions.pop(session.address)
+        self.leave(session.address)
         if session.draft is not None:
             self._drafts.pop(session.address)
         home = family_home()

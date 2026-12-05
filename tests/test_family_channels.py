@@ -376,6 +376,56 @@ class FamilyChannelsTest(unittest.TestCase):
             with connect_database(self.database_path) as conn:
                 self.assertEqual(conn.execute("SELECT count(*) FROM family_expenses").fetchone()[0], 1)
 
+    def test_expense_month_belongs_to_the_visit_in_one_chat(self) -> None:
+        """Выбранный месяц переживает старую карточку, а новый вход снова учитывает пояс семьи."""
+        from datetime import UTC, datetime
+        from compadre_assistant.capabilities.family.presentation.expense_entry import ExpenseEntry
+
+        # В UTC ещё ноябрь, в исходном семейном поясе Asia/Omsk уже декабрь.
+        now = datetime(2026, 11, 30, 20, tzinfo=UTC)
+        age = [0]
+        initialize = ExpenseEntry.__init__
+
+        def with_clock(entry, repository, recognizer):
+            initialize(entry, repository, recognizer, lambda: age[0])
+
+        with (
+            patch.object(ExpenseEntry, "__init__", with_clock),
+            patch("compadre_assistant.capabilities.family.presentation.expense_browser.datetime") as browser_clock,
+            patch("compadre_assistant.capabilities.family.presentation.expense_entry.datetime", wraps=datetime) as entry_clock,
+            self._runtime("family") as processor,
+        ):
+            browser_clock.now.side_effect = entry_clock.now.side_effect = now.astimezone
+            self._joined_family(processor)
+            self._send(processor, self.owner_vk, "/family")
+
+            def open_home(who):
+                return self._send(processor, who, "/family_expenses")
+
+            def press(who, screen, *labels):
+                for label in labels:
+                    screen = self._choose(processor, who, screen, label)
+                return screen
+
+            tg, vk = self.owner_tg, self.owner_vk
+            home = open_home(tg)
+            self.assertIn("декабрь 2026", response_text(home))
+            history = press(tg, home, "История", "Сменить месяц", "Предыдущий месяц")
+            self.assertIn("История · ноябрь 2026", response_text(history))
+            home = press(tg, history, "Список", "Назад", "Назад")
+            self.assertIn("Расходы семьи · ноябрь 2026", response_text(home))
+            chart = press(tg, home, "История", "Диаграмма")
+            self.assertIn("ноябрь 2026", response_text(chart))
+
+            age[0] += 601
+            self.assertIn("декабрь 2026", response_text(open_home(vk)))
+            stale = press(tg, chart, "Назад")
+            self.assertIn("закрыт", response_text(stale))
+            recovered = open_home(tg)
+            self.assertIn("ноябрь 2026", response_text(recovered))
+            family = press(tg, recovered, "Назад")
+            self.assertIn("декабрь 2026", response_text(press(tg, family, "Расходы")))
+
     def test_expense_reports_on_both_channels_and_shared_timezone(self) -> None:
         """Оба канала открывают чек из категории и видят общий пояс после смены."""
         from datetime import date
