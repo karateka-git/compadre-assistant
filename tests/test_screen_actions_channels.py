@@ -2233,7 +2233,6 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(check_page(4), last_text)
                 await choose("Создать категорию")
                 await choose("Отмена")
-                await choose("Вернуться")
                 self.assertEqual(check_page(4), last_text)
                 await choose(f"14. {second_name}"[:40])
                 self.assertIn(second_name, unescape(self.last(channel)[0]))
