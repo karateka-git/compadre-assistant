@@ -29,6 +29,7 @@ class ReportScreen:
     product: ProductSelection | None = None
     purchase: int | None = None
     title: str = ""
+    all_time: bool = False  # Результаты поиска и покупки найденного товара охватывают все даты.
     selected_category: ExpenseCategory | None = None
     line: ExpenseLineRef | None = None
 
@@ -81,18 +82,18 @@ class ExpenseBrowser:
             self.stack.append(target)
 
     def find(self, repo: ExpenseRepository, access: ExpenseAccess, query: str) -> None:
-        """Открывает покупки единственного совпадения либо список результатов."""
-        found = repo.search(access, self.period, query, 0, 1)
+        """Ищет по всей истории и открывает покупки единственного товара либо список совпадений."""
+        found = repo.search(access, None, query, 0, 1)
         if found.count == 1:
             item = found.rows[0]
-            self.navigate(ReportScreen("history", product=ProductSelection(item.id), title=item.name))
+            self.navigate(ReportScreen("history", product=ProductSelection(item.id), title=item.name, all_time=True))
         else:
-            self.navigate(ReportScreen("results", title=query))
+            self.navigate(ReportScreen("results", title=query, all_time=True))
 
     def render(
         self, repo: ExpenseRepository, access: ExpenseAccess, token: str, *, in_menu: bool = False,
     ) -> IncomingResponse:
-        """Формирует отчёт за выбранный месяц и привязывает действия к его снимку.
+        """Формирует отчёт за период экрана и привязывает действия к его снимку.
 
         Args:
             repo: Хранилище отчётов и покупок семьи.
@@ -306,11 +307,12 @@ class ExpenseBrowser:
                         title = category.label
                 total_label = "В категории"
             elif screen.kind == "results":
-                results = repo.search(access, self.period, screen.title, start, self.size)
+                results = repo.search(access, None, screen.title, start, self.size)
                 title = f"Поиск «{screen.title}»"
                 total_label = "По найденным товарам"
             else:
-                results = repo.history(access, self.period, start, self.size, screen.product)
+                period = None if screen.all_time else self.period
+                results = repo.history(access, period, start, self.size, screen.product)
                 title = screen.title or "История покупок"
                 if screen.product is not None:
                     total_label = "По этой позиции"
@@ -318,7 +320,7 @@ class ExpenseBrowser:
             if screen.page >= last:
                 self.stack[-1] = replace(screen, page=last - 1)
                 return self.render(repo, access, token, in_menu=in_menu)
-            lines = [f"{title} · {heading}"]
+            lines = [f"{title} · {'за всё время' if screen.all_time else heading}"]
             if results.count:
                 lines.extend((f"{total_label} {money(results.total)}", ""))
             for index, item in enumerate(results.rows):
@@ -328,18 +330,25 @@ class ExpenseBrowser:
                         name = category_label(name)
                     target = ReportScreen("products", category=item.id, title=name)
                 elif screen.kind in ("products", "results"):
-                    target = ReportScreen("history", product=ProductSelection(item.id, screen.category), title=item.name)
+                    target = ReportScreen("history", product=ProductSelection(item.id, screen.category),
+                                          title=item.name, all_time=screen.all_time)
                 else:
                     target = ReportScreen("receipt", purchase=item.id)
-                prefix = f"{item.purchase_date:%d.%m} " if item.purchase_date else ""
-                day = f"{day_label(item.purchase_date)} · " if item.purchase_date else ""
+                prefix = day = ""
+                if item.purchase_date:
+                    date_format = "%d.%m.%Y " if screen.all_time else "%d.%m "
+                    prefix = item.purchase_date.strftime(date_format)
+                    year = f" {item.purchase_date.year}" if screen.all_time else ""
+                    day = f"{day_label(item.purchase_date)}{year} · "
                 number = start + index + 1
                 lines.append(f"{number}. {day}{name} — {money(item.amount)}")
                 button(f"{number}. {prefix}{name}", target, index, suffix=f" · {money(item.amount)}",
                        number=number)
             if not results.count:
-                empty = ("Товаров с таким названием за этот месяц нет."
-                         if screen.kind == "results" else "За этот месяц покупок нет.")
+                empty = "За этот месяц покупок нет."
+                if screen.all_time:
+                    empty = ("В истории трат семьи нет товаров с таким названием."
+                             if screen.kind == "results" else "В истории трат семьи нет покупок этого товара.")
                 lines.extend(("", empty))
             nav = len(actions)
             if results.count > self.size:

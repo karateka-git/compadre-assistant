@@ -1265,7 +1265,7 @@ class VkFamilyShoppingTest(unittest.TestCase):
         self.assertEqual(back["message"], second["message"])
         self._expense_menu_edit("Назад", cmid, "История · ноябрь 2026")
 
-        for query, result in (("кофе", "Товаров с таким названием за этот месяц нет."),
+        for query, result in (("кофе", "В истории трат семьи нет товаров с таким названием."),
                               ("сгущённое", "По этой позиции 150 ₽"),
                               ("молоко", "По найденным товарам 1050 ₽")):
             self._expense_menu_edit("Найти товар", cmid, "Введи название товара")

@@ -773,12 +773,13 @@ class FamilyChannelsTest(unittest.TestCase):
                     self.assertEqual(combined.count(item.product + " —"), 1)
 
     def test_find_expense_only_after_search_action_in_both_messengers(self) -> None:
-        """Поиск требует явного действия и использует выбранный месяц в обоих каналах."""
+        """Находит товары прошлых лет, возвращает страницу результатов и сохраняет месяц в обоих чатах."""
         from datetime import date
         from compadre_assistant.capabilities.family.domain.expenses import ExpenseItem, ExpensePurchase, ExpenseSource
 
         purchase = ExpensePurchase(date(2026, 11, 3), ExpenseSource.TEXT,
-            (ExpenseItem("Продукты", "Молоко", 9500), ExpenseItem("Продукты", "Молоко сгущённое", 12000)))
+            (ExpenseItem("Продукты", "Молоко", 9500), *(
+                ExpenseItem("Продукты", f"Молоко {index}", 12000 + index) for index in range(5))))
         with self._runtime("family") as processor, patch(
                 "compadre_assistant.bootstrap.ReceiptRecognizer.recognize", return_value=purchase) as model:
             self._joined_family(processor)
@@ -790,19 +791,33 @@ class FamilyChannelsTest(unittest.TestCase):
                 home = self._send(processor, who, "/family_expenses")
                 period = self._choose(processor, who, self._choose(processor, who, home, "История"), "Сменить месяц")
                 self._choose(processor, who, period, "Другой месяц")
-                home = self._send(processor, who, "11.2026")
-                self._choose(processor, who, home, "Найти товар")
+                home = self._send(processor, who, "05.2024")
+                prompt = self._choose(processor, who, home, "Найти товар")
+                self.assertIn("Введи название товара или его часть. Поищу по всей истории трат семьи. "
+                              "На ввод 10 минут.", response_text(prompt))
                 matches = self._send(processor, who, "МОЛОКО")
-                self.assertIn("Молоко сгущённое", response_text(matches))
-                chosen = self._choose(processor, who, matches, "2. Молоко · 95 ₽")
+                self.assertIn("Поиск «МОЛОКО» · за всё время", response_text(matches))
+                page = self._choose(processor, who, matches, "Далее" if who.channel == "vk" else "Далее →")
+                chosen = self._choose(processor, who, page, "6. Молоко · 95 ₽")
                 self.assertIn("По этой позиции 95 ₽", response_text(chosen))
-                home = self._send(processor, who, "/family_expenses")
-                history = self._choose(processor, who, home, "История")
+                self.assertIn("3 ноября 2026", response_text(chosen))
+                receipt = self._choose(processor, who, chosen, chosen.suggested_actions[0].label)
+                self.assertIn("Молоко 4", response_text(receipt))
+                purchases = self._choose(processor, who, receipt, "Назад")
+                back = self._choose(processor, who, purchases, "Назад")
+                self.assertEqual(response_text(page), response_text(back))
+                history = self._choose(processor, who, back, "Назад")
+                self.assertIn("История · май 2024", response_text(history))
                 self._choose(processor, who, history, "Найти товар")
                 empty = self._send(processor, who, "кофе")
                 self.assertIn("Поиск «кофе»", response_text(empty))
-                self.assertIn("Товаров с таким названием за этот месяц нет.", response_text(empty))
+                self.assertIn("В истории трат семьи нет товаров с таким названием.", response_text(empty))
                 self.assertNotIn("Страница", response_text(empty))
+                history = self._choose(processor, who, empty, "Назад")
+                self._choose(processor, who, history, "Найти товар")
+                unique = self._send(processor, who, "Молоко 4")
+                self.assertIn("Молоко 4 · за всё время", response_text(unique))
+                self.assertIn("По этой позиции 120,04 ₽", response_text(unique))
             model.assert_called_once()
 
     def test_resume_edited_receipt_after_leaving_review_in_both_messengers(self) -> None:

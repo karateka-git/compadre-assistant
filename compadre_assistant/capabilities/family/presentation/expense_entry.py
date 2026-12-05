@@ -346,7 +346,8 @@ class ExpenseEntry:
                     return self._ask_report(context, event, session, operation, prompt)
                 if operation == "search":
                     return self._ask_report(context, event, session, operation,
-                                            "Введи название товара или его часть, например «молоко».")
+                                            "Введи название товара или его часть. Поищу по всей истории трат семьи. "
+                                            "На ввод 10 минут.")
                 if operation in ("month", "timezone set"):
                     prompt = (_MONTH_PROMPT if operation == "month"
                               else "Введи часовой пояс IANA, например Asia/Omsk.")

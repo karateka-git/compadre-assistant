@@ -1031,9 +1031,17 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 await action("История")
                 await action("Найти товар")
                 await self.send(channel, "Такси")
+                self.assertIn("Такси · за всё время", self.last(channel)[0])
                 self.assertIn("480 ₽", self.last(channel)[0])
-                await self.send(channel, "/family_expenses receipt 1")
+                await self.send(channel, "/help")
+                receipt_command = re.search(r"(/family_expenses receipt 1)(?:</code>)? — 1\.", self.last(channel)[0])
+                self.assertIsNotNone(receipt_command, self.last(channel)[0])
+                await self.send(channel, receipt_command[1])
                 self.assertIn("Такси — 480 ₽", self.last(channel)[0])
+                await action("Назад")
+                self.assertIn("По этой позиции 480 ₽", self.last(channel)[0])
+                await action("Назад")
+                self.assertIn("История ·", self.last(channel)[0])
 
     async def test_family_buttons_help_and_membership_decisions_in_both_channels(self):
         """Проходит семью без команд, сохраняя исходные кнопки при открытии справки."""
