@@ -139,8 +139,12 @@ class FamilyChannelsTest(unittest.TestCase):
             again = open_category(vk, catalog(vk), "Зоотовары")
             self.assertIn("Доступна для новых трат", response_text(again))
             choose(vk, again, "Переименовать")
+            other_card = open_category(tg, catalog(tg), "Зоотовары")
+            choose(tg, other_card, "Переименовать")
+            self._send(processor, tg, "Для питомцев")
             returned = self._send(processor, vk, "/cancel")
-            self.assertIn("Зоотовары", response_text(returned))
+            self.assertIn("Для питомцев", response_text(returned))
+            self.assertNotIn("Зоотовары", response_text(returned))
             fallback = open_category(tg, catalog(tg), "Прочее")
             self.assertEqual([a.label for a in fallback.suggested_actions], ["Назад", "Помощь"])
             self._send(processor, self.other, "/family")
@@ -148,7 +152,7 @@ class FamilyChannelsTest(unittest.TestCase):
             self._send(processor, self.other, "Другая семья")
             other = catalog(self.other)
             while True:
-                self.assertNotIn("Зоотовары", response_text(other))
+                self.assertNotIn("Для питомцев", response_text(other))
                 if not any(a.label == "Далее →" for a in other.suggested_actions):
                     break
                 other = choose(self.other, other, "Далее →")

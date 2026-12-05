@@ -1603,6 +1603,10 @@ class VkFamilyShoppingTest(unittest.TestCase):
         self.assertTrue(sent[1].startswith("Не удалось разобрать расход."))
         self.assertEqual(list(self._visible_menu()), ["Ввести пошагово", "Расходы", "Помощь"])
         self._expense_menu_edit("Ввести пошагово", self.last_cmid, "название покупки")
+        self._single_reply(lambda: self._send("/cancel"), "Не удалось разобрать расход.",
+                           labels=["Ввести пошагово", "Расходы", "Помощь"])
+        self._expense_menu_edit("Ввести пошагово", self.last_cmid, "название покупки")
+        self._single_reply(lambda: self._send("Чай"), "Введи сумму")
 
     def test_expense_review_uses_versioned_bottom_menu(self) -> None:
         """Фоновый чек и меню приходят вместе; старая кнопка не сохраняет новый чек."""
