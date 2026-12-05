@@ -7,11 +7,12 @@ from base64 import b64encode
 from collections.abc import Callable
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
+from time import monotonic
 
-from openai import OpenAI
+from openai import APIConnectionError, APIResponseValidationError, APIStatusError, APITimeoutError, OpenAI
 
 from ..domain.expenses import ExpenseItem, ExpensePurchase, ExpenseSource
-from ..domain.recognition import ExpenseRecognitionError, ExpenseRecognizer, allocate_discount
+from ..domain.recognition import ExpenseRecognitionError, ExpenseRecognizer, RecognitionFailure, allocate_discount
 from ..domain.expense_categories import ExpenseCategory, FALLBACK_CATEGORY
 
 
@@ -134,6 +135,8 @@ class ReceiptRecognizer(ExpenseRecognizer):
         Raises:
             ExpenseRecognitionError: Некорректный вход, сбой API или неполный ответ.
         """
+        failure = RecognitionFailure.INVALID_INPUT
+        started = monotonic()
         try:
             if isinstance(value, bytes):
                 if len(value) > 10 * 1024 * 1024:
@@ -151,17 +154,38 @@ class ReceiptRecognizer(ExpenseRecognizer):
                 if not value.strip() or len(value) > 12000:
                     raise ValueError
                 source, content = ExpenseSource.TEXT, value
+            failure = RecognitionFailure.CONFIGURATION
+            started = monotonic()
             endpoint, key, model, timeout = self._settings()
             active = tuple(item for item in categories if not item.hidden)
             with OpenAI(base_url=endpoint, api_key=key, timeout=timeout, max_retries=0) as client:
-                answer = client.chat.completions.create(model=model, max_tokens=4000, messages=[
+                failure = RecognitionFailure.REQUEST
+                started = monotonic()
+                response = client.chat.completions.create(model=model, max_tokens=4000, messages=[
                     {"role": "system", "content": f"{_INSTRUCTION} Сегодня {today.isoformat()}."},
                     {"role": "user", "content": json.dumps([item.name for item in active], ensure_ascii=False)},
                     {"role": "user", "content": content},
-                ]).choices[0]
+                ])
+            failure = RecognitionFailure.RESPONSE
+            started = monotonic()
+            answer = response.choices[0]
             if answer.finish_reason != "stop" or not isinstance(answer.message.content, str):
                 raise ValueError
             return _purchase(answer.message.content, today, source, active)
-        except Exception:
-            # SDK может помещать входное фото и ключ в подробности HTTP-ошибки.
-            raise ExpenseRecognitionError("Не удалось разобрать расход") from None
+        except Exception as error:
+            status = None
+            if failure is RecognitionFailure.REQUEST:
+                # APITimeoutError наследуется от APIConnectionError.
+                if isinstance(error, (APITimeoutError, TimeoutError)):
+                    failure = RecognitionFailure.TIMEOUT
+                elif isinstance(error, APIStatusError):
+                    failure = RecognitionFailure.HTTP
+                    status = error.status_code
+                elif isinstance(error, APIConnectionError):
+                    failure = RecognitionFailure.TRANSPORT
+                elif isinstance(error, (APIResponseValidationError, json.JSONDecodeError)):
+                    # SDK обнаружил некорректный ответ до возврата из вызова.
+                    failure = RecognitionFailure.PROVIDER_RESPONSE
+            # В первичном исключении SDK могут находиться фото, key и тело ответа.
+            raise ExpenseRecognitionError(failure, stage_ms=(monotonic() - started) * 1000,
+                                          http_status=status) from None
