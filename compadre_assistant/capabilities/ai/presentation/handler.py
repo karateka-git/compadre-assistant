@@ -7,8 +7,9 @@ from compadre_assistant.core.presentation.message_content import text_content
 from compadre_assistant.capabilities.ai.domain.errors import (
     AiModelError, AiModelTimeoutError, EmptyQuestionError, InvalidOcrImageError, QuestionTooLongError,
 )
-from compadre_assistant.capabilities.ai.domain.use_cases.ask_question import AskQuestion
+from compadre_assistant.capabilities.ai.domain.use_cases.ask_question import AskQuestion, PreparedQuestion
 from compadre_assistant.capabilities.ai.domain.use_cases.extract_image_text import ExtractImageText
+from compadre_assistant.core.domain.chat_modes import ChatModeKey
 from compadre_assistant.core.domain.users.entities import AppUser
 from compadre_assistant.core.presentation.incoming.action_contracts import ActionPurpose, ActionScope, ScreenDestination
 from compadre_assistant.core.presentation.incoming.events import ImageAttachment, ImageLoadError, IncomingEvent, ReplyAddress
@@ -24,9 +25,10 @@ from compadre_assistant.core.presentation.incoming.ports import (
 _OCR_COMMAND = "/get_text_from_image"
 _OCR_INPUT_KIND = "ocr_image"
 _ASK_ACTION = ReplyAction("Задать вопрос", "/ask", scope=ActionScope.SECTION)
+_CLEAR_ACTION = ReplyAction("Очистить историю", "/ask_clear", scope=ActionScope.SECTION)
 _OCR_ACTION = ReplyAction("Извлечь текст с фото", _OCR_COMMAND, scope=ActionScope.SECTION)
 _AI_ACTIONS = (
-    _ASK_ACTION, _OCR_ACTION,
+    _ASK_ACTION, _OCR_ACTION, _CLEAR_ACTION,
     ReplyAction("Выйти из режима", "/exit", scope=ActionScope.SECTION,
                 purpose=ActionPurpose.NAVIGATION, destination=ScreenDestination("main")),
     HELP_SECTION_ACTION,
@@ -36,14 +38,15 @@ _QUESTION_RECEIPT = IncomingResponse(text_content("Вопрос принят. Г
 
 
 class AiCapability(IncomingCapabilityPort, PendingInputContinuationPort, SectionActionsQueryPort):
-    """Открывает режим ИИ для независимых вопросов и распознавания текста."""
+    """Обрабатывает вопросы с памятью диалога, его очистку и распознавание текста."""
 
     descriptor = CapabilityDescriptor(
         "ai", CapabilityCommand("/ai", (), "войти в режим ИИ"),
         CapabilityHelp(sections=(HelpSection("Режим ИИ", (
             CapabilityCommand("/ask", (CommandParameter("вопрос", "<question>", False),),
-                              "задать один вопрос модели без истории"),
+                              "задать вопрос с историей этого диалога"),
             CapabilityCommand(_OCR_COMMAND, (), "получить текст с одного фото"),
+            CapabilityCommand("/ask_clear", (), "очистить историю вопросов в этом чате"),
         )),)),
         enabled_by_default=True,
         accepts_images=True,
@@ -107,6 +110,13 @@ class AiCapability(IncomingCapabilityPort, PendingInputContinuationPort, Section
                 "Выбери «Извлечь текст с фото» и пришли фото следующим сообщением.",
             ), manual_screen=True, suggested_actions=(_OCR_ACTION, HELP_SECTION_ACTION)))
         parts = event.text.split(maxsplit=1)
+        if parts and parts[0] == "/ask_clear":
+            if len(parts) != 1:
+                return CapabilityResult(IncomingResponse(text_content("Чтобы очистить этот диалог, нажми «Очистить историю»."),
+                                                        manual_screen=True, suggested_actions=_AI_ACTIONS))
+            self._question.clear(ChatModeKey(context.app_user.id, event.channel, event.chat_id))
+            return CapabilityResult(IncomingResponse(text_content("История твоих вопросов в этом чате очищена."),
+                                                    manual_screen=True, suggested_actions=_AI_ACTIONS))
         if parts and parts[0] == _OCR_COMMAND:
             return CapabilityResult(self._begin_ocr(context, event, parts[1] if len(parts) > 1 else ""))
         if not parts or parts[0] != "/ask":
@@ -118,18 +128,12 @@ class AiCapability(IncomingCapabilityPort, PendingInputContinuationPort, Section
         if not question.strip() and context.pending_inputs is not None:
             return CapabilityResult(self._begin_input(context, event, image=False))
         try:
-            question = self._question.validate_question(question)
+            request = self._question.prepare(ChatModeKey(context.app_user.id, event.channel, event.chat_id), question)
         except EmptyQuestionError as error:
             return CapabilityResult(IncomingResponse(text_content(
                 "Выбери «Задать вопрос» и пришли непустой вопрос следующим сообщением."
             ), error, manual_screen=True, suggested_actions=(_ASK_ACTION, HELP_SECTION_ACTION)))
-        except QuestionTooLongError as error:
-            return CapabilityResult(IncomingResponse(
-                text_content(str(error) + " Сократи вопрос и начни ввод заново."), error,
-                manual_screen=True, suggested_actions=(_ASK_ACTION, HELP_SECTION_ACTION)
-                if context.pending_inputs is not None else (HELP_SECTION_ACTION,),
-            ))
-        return CapabilityResult(_QUESTION_RECEIPT, cancellable_action=self._question_action(question))
+        return CapabilityResult(_QUESTION_RECEIPT, cancellable_action=self._question_action(request))
 
     def _begin_ocr(self, context: HandlerContext, event: IncomingEvent, arguments: str) -> IncomingResponse:
         """Запоминает профиль и режим, в которых можно принять одно фото."""
@@ -181,19 +185,23 @@ class AiCapability(IncomingCapabilityPort, PendingInputContinuationPort, Section
         return IncomingResponse(text_content(failure + "Начни распознавание заново и пришли фото."),
                                 manual_screen=True, suggested_actions=(_OCR_ACTION, HELP_SECTION_ACTION))
 
-    def _question_action(self, question: str) -> CancellableAction:
-        """Передаёт исполнителю только уже проверенный вопрос."""
-        def answer(is_cancelled: Callable[[], bool]) -> IncomingResponse:
-            if is_cancelled():
-                return IncomingResponse(text_content(""))
-            return self._answer(question)
+    def _question_action(self, request: PreparedQuestion) -> CancellableAction:
+        """Передаёт фоновому исполнителю вопрос со снимком памяти до запуска."""
+        return lambda is_cancelled: self._answer(request, is_cancelled)
 
-        return answer
-
-    def _answer(self, question: str) -> IncomingResponse:
-        """Выполняет проверенный вопрос и преобразует ошибки модели в ответы чата."""
+    def _answer(self, request: PreparedQuestion, is_cancelled: Callable[[], bool]) -> IncomingResponse:
+        """Преобразует результат или типизированную ошибку модели в ответ чата."""
         try:
-            response = IncomingResponse(text_content(self._question.execute(question)), manual_screen=True, suggested_actions=_AI_ACTIONS)
+            answer = self._question.execute(request, is_cancelled)
+            if answer is None:
+                return IncomingResponse(text_content(""))
+            text = answer.text
+            if answer.omitted_history:
+                text = "Ответил без истории диалога: она не поместилась в запрос.\n\n" + text
+            response = IncomingResponse(text_content(text), manual_screen=True, suggested_actions=_AI_ACTIONS)
+        except QuestionTooLongError as error:
+            response = IncomingResponse(text_content("Вопрос слишком длинный. Сократи его или отправь по частям."),
+                                        error, manual_screen=True, suggested_actions=(_ASK_ACTION, HELP_SECTION_ACTION))
         except AiModelTimeoutError as error:
             response = IncomingResponse(text_content('Модель не успела ответить. Попробуй задать вопрос позже.'),
                                         error, manual_screen=True, suggested_actions=(_ASK_ACTION, HELP_SECTION_ACTION))
@@ -229,14 +237,10 @@ class AiCapability(IncomingCapabilityPort, PendingInputContinuationPort, Section
                 "Ожидание вопроса недоступно. Начни ввод заново."
             ), manual_screen=True, suggested_actions=(_ASK_ACTION, HELP_SECTION_ACTION)), PendingInputOutcome.COMPLETE)
         try:
-            question = self._question.validate_question(event.text)
+            request = self._question.prepare(ChatModeKey(context.app_user.id, event.channel, event.chat_id), event.text)
         except EmptyQuestionError as error:
             return PendingInputResult(IncomingResponse(text_content(
                 "Вопрос пуст. Пришли непустой вопрос или нажми «Отмена»."
             ), error, manual_screen=True, suggested_actions=_WAITING_ACTIONS), PendingInputOutcome.RETRY)
-        except QuestionTooLongError as error:
-            return PendingInputResult(IncomingResponse(text_content(
-                str(error) + " Сократи вопрос и пришли его ещё раз или нажми «Отмена»."
-            ), error, manual_screen=True, suggested_actions=_WAITING_ACTIONS), PendingInputOutcome.RETRY)
         return PendingInputResult(_QUESTION_RECEIPT, PendingInputOutcome.COMPLETE,
-                                  cancellable_action=self._question_action(question))
+                                  cancellable_action=self._question_action(request))

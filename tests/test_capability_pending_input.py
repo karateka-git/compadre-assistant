@@ -6,6 +6,7 @@ from threading import Event
 from unittest.mock import Mock
 import unittest
 
+from tests.ask_memory_helpers import MemoryAskRepository
 from compadre_assistant.capabilities.ai.domain.errors import AiModelTimeoutError
 from compadre_assistant.capabilities.ai.domain.use_cases.ask_question import AskQuestion
 from compadre_assistant.capabilities.ai.presentation.handler import AiCapability
@@ -32,7 +33,7 @@ class CapabilityPendingInputTest(unittest.TestCase):
         self.identity = FakeIdentity()
         self.model = Mock()
         self.model.answer.return_value = 'Ответ'
-        self.ask = AiCapability(AskQuestion(model=self.model, max_question_chars=40), Mock())
+        self.ask = AiCapability(AskQuestion(model=self.model, memory=MemoryAskRepository()), Mock())
         self.articles = FakeArticleUrlUseCase()
         self.analysis = FakeAnalysisUseCase()
         self.obsidian = ObsidianMessageHandler(
@@ -65,7 +66,7 @@ class CapabilityPendingInputTest(unittest.TestCase):
         self.assertIn('Введи один вопрос', response_text(self.send('/ask')))
         pending = self.store.get(_event('x').reply_address)
         self.now += timedelta(minutes=9)
-        for invalid in ('  ', 'x' * 41):
+        for invalid in ('  ', '\t'):
             self.send(invalid)
             self.assertEqual(self.store.get(pending.chat_key), pending)
             self.model.answer.assert_not_called()

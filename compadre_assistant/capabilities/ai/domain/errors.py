@@ -10,11 +10,15 @@ class EmptyQuestionError(AiError):
 
 
 class QuestionTooLongError(AiError):
-    """Вопрос после удаления внешних пробелов превышает допустимую длину."""
+    """Провайдер отклонил длину вопроса даже при пустой истории."""
 
 
 class AiModelError(AiError):
     """Базовая ожидаемая ошибка получения ответа через port модели."""
+
+
+class ContextOverflowError(AiModelError):
+    """Провайдер отклонил длину непустого входа модели."""
 
 
 class AiModelTimeoutError(AiModelError):

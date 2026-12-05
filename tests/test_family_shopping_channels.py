@@ -52,6 +52,22 @@ from tests.response_assertions import response_text
 from tests.test_telegram_bot import FakeAiogram
 
 
+_EXPENSE_HOME_COMMANDS = {
+    "Добавить расход": "/family_expenses add",
+    "История": "/family_expenses history menu",
+    "Категории": "/family_expenses categories",
+    "Назад": "/family_expenses family",
+    "Помощь": "/help",
+}
+_EXPENSE_HISTORY_COMMANDS = {
+    "Список": "/family_expenses history",
+    "Диаграмма": "/family_expenses chart",
+    "Сменить месяц": "/family_expenses period",
+    "Найти товар": "/family_expenses search",
+    "Часовой пояс семьи": "/family_expenses timezone",
+    "Назад": "/family_expenses back",
+    "Помощь": "/help",
+}
 _SHOPPING_TEXT_DUPLICATES = (
     "/add", "/buy", "/delete", "/family_clear_bought", "/family_shopping page", "/family_shopping home",
     "/family_shopping item",
@@ -280,14 +296,23 @@ class TelegramFamilyShoppingTest(unittest.IsolatedAsyncioTestCase):
         """В Telegram даты и номера из сообщения однозначно открывают одинаковые чеки."""
         await self._open()
         await self._send("/family_expenses")
-        await self._send("/help")
-        await self._send(_help_command(self.bot.send_message.await_args.kwargs["text"], "История покупок"))
+        for screen, call, next_label in (
+            (_EXPENSE_HOME_COMMANDS, self.bot.send_message, "История"),
+            (_EXPENSE_HISTORY_COMMANDS, self.bot.edit_message_text, "Список"),
+        ):
+            self.assertEqual(list(self._actions(call.await_args)), list(screen))
+            await self._send("/help")
+            help_text = self.bot.send_message.await_args.kwargs["text"]
+            self.assertEqual({label: _help_command(help_text, label) for label in screen}, screen)
+            await self._send(_help_command(help_text, next_label))
         self.assertIn("За этот месяц покупок нет.", self.bot.edit_message_text.await_args.kwargs["text"])
         _seed_receipt_pages(self.database)
         await self._send("/family_expenses")
         card_id = self.last_sent
         await self._send("/help")
-        await self._send(_help_command(self.bot.send_message.await_args.kwargs["text"], "История покупок"))
+        await self._send(_help_command(self.bot.send_message.await_args.kwargs["text"], "История"))
+        await self._send("/help")
+        await self._send(_help_command(self.bot.send_message.await_args.kwargs["text"], "Список"))
         for page, number in enumerate((1, 6, 11), 1):
             displayed = self.bot.edit_message_text.await_args
             text = displayed.kwargs["text"]
@@ -348,9 +373,6 @@ class TelegramFamilyShoppingTest(unittest.IsolatedAsyncioTestCase):
         edit = self.bot.edit_message_text.await_args
         await self._press(self._actions(edit)["Дата"], review_id)
         await self._press(self._actions(self.bot.send_message.await_args)["Отмена"], self.last_sent)
-        notice = self.bot.send_message.await_args
-        self.assertIn("Ввод отменён", notice.kwargs["text"])
-        await self._press(self._actions(notice)["Вернуться"], self.last_sent)
         returned = self.bot.send_message.await_args
         self.assertEqual(returned.kwargs["text"], edit.kwargs["text"])
         await self._press(self._actions(returned)["Назад"], self.last_sent)
@@ -842,7 +864,8 @@ class VkFamilyShoppingTest(unittest.TestCase):
             SQLiteExpenseRepository(db).save(access, "chart-data", 1, ExpensePurchase(
                 date(2026, 11, 12), ExpenseSource.MANUAL, (ExpenseItem("Продукты", "Молоко", 10000),), "Магазин",
             ))
-        self._menu_press("Выбрать период")
+        self._menu_press("История")
+        self._menu_press("Сменить месяц")
         self._menu_press("Другой месяц")
         self._send("11.2026")
         return self.last_cmid
@@ -858,7 +881,12 @@ class VkFamilyShoppingTest(unittest.TestCase):
         self._send("/family_create")
         self._send("Дом")
         self._send("/family_expenses")
-        self._menu_press("История покупок")
+        for screen, next_label in ((_EXPENSE_HOME_COMMANDS, "История"), (_EXPENSE_HISTORY_COMMANDS, "Список")):
+            self.assertEqual(list(self._visible_menu()), list(screen))
+            self._send("/help")
+            help_text = self.sent_messages[self.last_cmid]["text"]
+            self.assertEqual({label: _help_command(help_text, label) for label in screen}, screen)
+            self._menu_press(next_label)
         self.assertIn("За этот месяц покупок нет.", self._latest_edit()["message"])
         _seed_receipt_pages(self.database)
         self._send("/family_expenses")
@@ -867,7 +895,8 @@ class VkFamilyShoppingTest(unittest.TestCase):
             self._send("/help")
             self._send(_help_command(self.sent_messages[self.last_cmid]["text"], label))
 
-        by_help("История покупок")
+        by_help("История")
+        by_help("Список")
         for page, number in enumerate((1, 5, 9), 1):
             shown = self._latest_edit()["message"]
             day = 13 - number
@@ -900,14 +929,15 @@ class VkFamilyShoppingTest(unittest.TestCase):
         self._send("Дом")
         self._menu_press("Расходы")
         cmid = self.last_cmid
+        self._menu_press("История")
         empty = self._expense_menu_edit("Диаграмма", cmid, "За этот месяц расходов пока нет.")
         self.assertEqual(empty["attachment"], "")
         self._check_chart_menu()
         self._expense_menu_edit("По категориям", cmid, "За этот месяц покупок нет.")
         self._expense_menu_edit("Назад", cmid, "За этот месяц расходов пока нет.")
         self._check_chart_menu()
-        self._expense_menu_edit("Назад", cmid, "Расходы семьи")
-        self.assertIn("История покупок", self._visible_menu())
+        self._expense_menu_edit("Назад", cmid, "История")
+        self.assertIn("Список", self._visible_menu())
 
     def test_expense_chart_edits_attachment_and_clears_it_on_returns(self) -> None:
         """PNG, суммы и меню приходят одной редакцией и сбрасываются при переходе."""
@@ -932,7 +962,7 @@ class VkFamilyShoppingTest(unittest.TestCase):
                     groups = self._expense_menu_edit("По категориям", cmid, "Продукты — 100 ₽")
                     self.assertEqual(groups["attachment"], "")
                     self.assertEqual(self.sent_messages[cmid]["attachment"], "")
-        summary = self._expense_menu_edit("Назад", cmid, "Расходы семьи · ноябрь 2026")
+        summary = self._expense_menu_edit("Назад", cmid, "История · ноябрь 2026")
         self.assertEqual(summary["attachment"], "")
         self.assertEqual(self.sent_messages[cmid]["attachment"], "")
 
@@ -944,7 +974,7 @@ class VkFamilyShoppingTest(unittest.TestCase):
             broken = self._expense_menu_edit("Диаграмма", cmid, "Не удалось построить изображение.")
         self.assertIn("Всего 100 ₽", broken["message"])
         self._check_chart_menu()
-        self._expense_menu_edit("Назад", cmid, "Расходы семьи")
+        self._expense_menu_edit("Назад", cmid, "История")
 
         before = len(self.calls)
         with (
@@ -982,7 +1012,7 @@ class VkFamilyShoppingTest(unittest.TestCase):
             self.assertEqual((first["attachment"], fallback["attachment"]), ("photo-2_3_key", ""))
             self.assertIn("Изображение не удалось доставить.", fallback["message"])
             self._check_chart_menu()
-            self._expense_menu_edit("Назад", cmid, "Расходы семьи")
+            self._expense_menu_edit("Назад", cmid, "История")
 
             before = len(self.calls)
             self.reject_photo_edits = False
@@ -1007,7 +1037,7 @@ class VkFamilyShoppingTest(unittest.TestCase):
         self._send("Дом")
         self._menu_press("Расходы")
         cmid = self.last_cmid
-        self._expense_menu_edit("Настроить категории", cmid, "Страница 1 из")
+        self._expense_menu_edit("Категории", cmid, "Страница 1 из")
         old_selection = json.loads(next(value for label, value in self._visible_menu().items()
                                         if label.startswith("1. ")))["token"]
         self._expense_menu_edit("Далее", cmid, "Страница 2 из")
@@ -1017,7 +1047,7 @@ class VkFamilyShoppingTest(unittest.TestCase):
                                labels=["Расходы", "Помощь"])
         self._single_reply(lambda: self._menu_press("Расходы"), "Расходы семьи")
         self.assertIsNone(self.processor._pending_inputs.get(ReplyAddress("vk", "201")))
-        self._menu_press("Настроить категории")
+        self._menu_press("Категории")
         self._menu_press("Далее")
         current = self._visible_menu().copy()
         self._notice(old_selection, "Действие уже выбрано")
@@ -1033,7 +1063,7 @@ class VkFamilyShoppingTest(unittest.TestCase):
         self._send("/family_create")
         self._send("Дом")
         self._menu_press("Расходы")
-        self._menu_press("Настроить категории")
+        self._menu_press("Категории")
         self._menu_press(next(label for label in self._visible_menu() if label.endswith(". Транспорт")))
         with connect_database(self.database) as db:
             revision = db.execute("SELECT revision FROM family_expense_categories WHERE name='Транспорт'").fetchone()[0]
@@ -1126,7 +1156,7 @@ class VkFamilyShoppingTest(unittest.TestCase):
         self._send("Дом")
         self._menu_press("Расходы")
         cmid = self.last_cmid
-        self._expense_menu_edit("Настроить категории", cmid, "Категории семьи")
+        self._expense_menu_edit("Категории", cmid, "Категории семьи")
         page = self._expense_menu_edit("Далее", cmid, "Страница 2 из")
         menu = self._visible_menu()
         help_reply = self._single_reply(lambda: self._menu_press("Помощь"), "/family_expenses category 5")
@@ -1182,15 +1212,19 @@ class VkFamilyShoppingTest(unittest.TestCase):
         self._send("/family")
         self._send("/family_create")
         self._send("Дом")
-        home_actions = ["Добавить расход", "По категориям", "История покупок", "Выбрать период",
-                        "Часовой пояс", "Найти товар", "Диаграмма", "Настроить категории", "Назад", "Помощь"]
+        home_actions = list(_EXPENSE_HOME_COMMANDS)
+        history_actions = list(_EXPENSE_HISTORY_COMMANDS)
         self._single_reply(lambda: self._menu_press("Расходы"), "За этот месяц расходов пока нет.", labels=home_actions)
         self.assertTrue(all("token" in json.loads(payload) for payload in self._visible_menu().values()))
         cmid = self.last_cmid
+        self._expense_menu_edit("История", cmid, "История ·")
+        self.assertEqual(list(self._visible_menu()), history_actions)
+        self._expense_menu_edit("Диаграмма", cmid, "За этот месяц расходов пока нет.")
         self._expense_menu_edit("По категориям", cmid, "За этот месяц покупок нет.")
         self.assertEqual(list(self._visible_menu()), ["Назад", "Помощь"])
         self._expense_menu_edit("Назад", cmid, "За этот месяц расходов пока нет.")
 
+        self._expense_menu_edit("Назад", cmid, "История ·")
         shop = "Магазин с длинным одинаковым названием в отдельных покупках"
         with connect_database(self.database) as db:
             member = db.execute("SELECT * FROM family_members").fetchone()
@@ -1204,14 +1238,14 @@ class VkFamilyShoppingTest(unittest.TestCase):
                     date(2026, 11, day), ExpenseSource.MANUAL, items, f"{shop} {day}",
                 ))
 
-        self._expense_menu_edit("Выбрать период", cmid, "Период отчёта")
+        self._expense_menu_edit("Сменить месяц", cmid, "Период отчёта")
         self._expense_menu_edit("Другой месяц", cmid, "Введи месяц и год цифрами")
         self.assertEqual(list(self._visible_menu()), ["Отмена", "Помощь"])
-        self._single_reply(lambda: self._send("11.2026"), "Расходы семьи · ноябрь 2026\nВсего 1050 ₽",
-                           labels=home_actions)
+        self._single_reply(lambda: self._send("11.2026"), "История · ноябрь 2026",
+                           labels=history_actions)
         self.assertGreater(self.last_cmid, cmid)
         cmid = self.last_cmid
-        self._expense_menu_edit("История покупок", cmid, "Страница 1 из 3")
+        self._expense_menu_edit("Список", cmid, "Страница 1 из 3")
         self.assertNotIn("Ранее", self._visible_menu())
         second = self._expense_menu_edit("Далее", cmid, "Страница 2 из 3")
         self.assertIn(f"{shop} 5 — 100 ₽", second["message"])
@@ -1226,9 +1260,9 @@ class VkFamilyShoppingTest(unittest.TestCase):
         self._expense_menu_edit(receipt, cmid, f"{shop} 5 · 5 ноября 2026\nВсего 100 ₽")
         back = self._expense_menu_edit("Назад", cmid, "Страница 2 из 3")
         self.assertEqual(back["message"], second["message"])
-        self._expense_menu_edit("Назад", cmid, "Расходы семьи · ноябрь 2026")
+        self._expense_menu_edit("Назад", cmid, "История · ноябрь 2026")
 
-        for query, result in (("кофе", "Товаров с таким названием за этот месяц нет."),
+        for query, result in (("кофе", "В истории трат семьи нет товаров с таким названием."),
                               ("сгущённое", "По этой позиции 150 ₽"),
                               ("молоко", "По найденным товарам 1050 ₽")):
             self._expense_menu_edit("Найти товар", cmid, "Введи название товара")
@@ -1239,7 +1273,8 @@ class VkFamilyShoppingTest(unittest.TestCase):
                 item = next(label for label in self._visible_menu() if label.endswith("Молоко · 900 ₽"))
                 self._expense_menu_edit(item, cmid, "По этой позиции 900 ₽")
                 self._expense_menu_edit("Назад", cmid, result)
-            self._expense_menu_edit("Назад", cmid, "Расходы семьи · ноябрь 2026")
+            self._expense_menu_edit("Назад", cmid, "История · ноябрь 2026")
+        self._expense_menu_edit("Назад", cmid, "Расходы семьи")
         self._expense_menu_edit("Назад", cmid, "Семья «Дом»")
         self.assertEqual(list(self._visible_menu()), [
             "Покупки", "Расходы", "Участники", "Пригласить", "Помощь", "Выйти из режима",
@@ -1253,30 +1288,28 @@ class VkFamilyShoppingTest(unittest.TestCase):
         self._send("Дом")
         self._menu_press("Расходы")
         cmid = self.last_cmid
-        self._expense_menu_edit("Часовой пояс", cmid, "Часовой пояс семьи")
+        self._menu_press("История")
+        self._expense_menu_edit("Часовой пояс семьи", cmid, "Часовой пояс семьи")
         self._expense_menu_edit("Изменить пояс", cmid, "Введи часовой пояс IANA")
         self._single_reply(lambda: self._send("Wrong/Town"), "Пояс не найден.", labels=["Отмена", "Помощь"])
-        self._single_reply(lambda: self._menu_press("Отмена"), "Ввод отменён.", labels=["Вернуться", "Помощь"])
-        self.assertIn("token", json.loads(self._visible_menu()["Вернуться"]))
         before = len(self.calls)
-        self._single_reply(lambda: self._menu_press("Вернуться"), "Часовой пояс семьи",
+        self._single_reply(lambda: self._menu_press("Отмена"), "Часовой пояс семьи",
                            labels=["Изменить пояс", "Назад", "Помощь"])
         self.assertEqual([method for method, _ in self.calls[before:]],
                          ["messages.sendMessageEventAnswer", "messages.send"])
         cmid = self.last_cmid
         self._expense_menu_edit("Изменить пояс", cmid, "Введи часовой пояс IANA")
-        self._single_reply(lambda: self._send("Europe/Moscow"), "Расходы семьи")
+        self._single_reply(lambda: self._send("Europe/Moscow"), "История")
         self.assertGreater(self.last_cmid, cmid)
-        self._expense_menu_edit("Часовой пояс", self.last_cmid, "Europe/Moscow")
-        for buttons, expected in ((("Выбрать период", "Другой месяц"), "Период отчёта"),
-                                  (("Найти товар",), "Расходы семьи")):
+        self._expense_menu_edit("Часовой пояс семьи", self.last_cmid, "Europe/Moscow")
+        for buttons, expected in ((("Сменить месяц", "Другой месяц"), "Период отчёта"),
+                                  (("Найти товар",), "История")):
             self._send("/family_expenses")
+            self._menu_press("История")
             for button in buttons:
                 self._menu_press(button)
-            self._menu_press("Отмена")
-            self.assertIn("token", json.loads(self._visible_menu()["Вернуться"]))
             before = len(self.calls)
-            self._single_reply(lambda: self._menu_press("Вернуться"), expected)
+            self._single_reply(lambda: self._menu_press("Отмена"), expected)
             self.assertEqual([method for method, _ in self.calls[before:]],
                              ["messages.sendMessageEventAnswer", "messages.send"])
 
@@ -1296,7 +1329,7 @@ class VkFamilyShoppingTest(unittest.TestCase):
 
         self._menu_press("Расходы")
         cmid = self.last_cmid
-        self._expense_menu_edit("Настроить категории", cmid, "Страница 1 из 4")
+        self._expense_menu_edit("Категории", cmid, "Страница 1 из 4")
         for page in (2, 3, 4):
             catalog = self._expense_menu_edit("Далее", cmid, f"Страница {page} из 4")
         self.assertIn(f"13. {first}\n14. {second}\n15. Назад", catalog["message"])
@@ -1309,8 +1342,7 @@ class VkFamilyShoppingTest(unittest.TestCase):
         self._expense_menu_edit("Создать категорию", cmid, "Введи название новой категории.")
         self._single_reply(lambda: self._send(second), "Категория уже есть в скрытых.",
                            labels=["Отмена", "Помощь"])
-        self._single_reply(lambda: self._menu_press("Отмена"), "Ввод отменён.", labels=["Вернуться", "Помощь"])
-        self._single_reply(lambda: self._menu_press("Вернуться"), "Страница 4 из 4")
+        self._single_reply(lambda: self._menu_press("Отмена"), "Страница 4 из 4")
         cmid = self.last_cmid
         self._expense_menu_edit("Скрытые", cmid, f"1. {second}")
         selected = next(label for label in self._visible_menu() if label.startswith("1. "))
@@ -1361,11 +1393,12 @@ class VkFamilyShoppingTest(unittest.TestCase):
 
         self._menu_press("Расходы")
         cmid = self.last_cmid
-        self._expense_menu_edit("Выбрать период", cmid, "Период отчёта")
+        self._menu_press("История")
+        self._expense_menu_edit("Сменить месяц", cmid, "Период отчёта")
         self._expense_menu_edit("Другой месяц", cmid, "Введи месяц и год цифрами")
-        self._single_reply(lambda: self._send("11.2026"), "Всего 700 ₽")
+        self._single_reply(lambda: self._send("11.2026"), "История · ноябрь 2026")
         cmid = self.last_cmid
-        self._expense_menu_edit("История покупок", cmid, "История покупок · ноябрь 2026")
+        self._expense_menu_edit("Список", cmid, "История покупок · ноябрь 2026")
         self._expense_menu_edit("1. 23.11 Сохранённый чек · 700 ₽", cmid, "Итог чека — 700 ₽")
         self._expense_menu_edit("Изменить категорию", cmid, "Страница 1 из 2")
         positions = self._expense_menu_edit("Далее", cmid, "Страница 2 из 2")
@@ -1409,8 +1442,8 @@ class VkFamilyShoppingTest(unittest.TestCase):
         self._send("Дом")
         self._menu_press("Расходы")
         self._expense_menu_edit("Добавить расход", self.last_cmid, "одно фото чека")
-        self._single_reply(lambda: self._menu_press("Отмена"), "Ввод отменён")
-        self._single_reply(lambda: self._menu_press("Расходы"), "Расходы семьи")
+        self._single_reply(lambda: self._menu_press("Отмена"), "Расходы семьи",
+                           labels=["Добавить расход", "История", "Категории", "Назад", "Помощь"])
         cmid = self.last_cmid
         self._expense_menu_edit("Добавить расход", cmid, "одно фото чека")
         self.assertEqual(list(self._visible_menu()), ["Ввести пошагово", "Отмена", "Помощь"])
@@ -1431,16 +1464,14 @@ class VkFamilyShoppingTest(unittest.TestCase):
         self._expense_menu_edit("Ранее", category_id, "Страница 1 из")
         self._expense_menu_edit("Создать категорию", category_id, "Семья увидит её после сохранения расхода")
         self._single_reply(lambda: self._send("Без детализации"), "используется для разницы чека")
-        self._single_reply(lambda: self._menu_press("Отмена"), "Ввод отменён", labels=["Вернуться", "Помощь"])
-        self.assertIn("token", json.loads(self._visible_menu()["Вернуться"]))
-        self._single_reply(lambda: self._menu_press("Вернуться"), "Выбери категорию")
+        self._single_reply(lambda: self._menu_press("Отмена"), "Выбери категорию")
         category_id = self.last_cmid
         with connect_database(self.database) as db, db:
             db.execute("UPDATE family_expense_categories SET hidden=1, revision=revision+1 WHERE name='Транспорт'")
         self._expense_menu_edit("Транспорт", category_id, "Категорию скрыли. Выбери другую.")
         self.assertNotIn("Транспорт", self._visible_menu())
         self._expense_menu_edit("Дом и быт", category_id, "Такси — 450 ₽")
-        self.assertEqual(list(self._visible_menu()), ["Сохранить", "Исправить", "Отменить", "Помощь"])
+        self.assertEqual(list(self._visible_menu()), ["Сохранить", "Исправить", "Отменить", "Начать новый расход", "Помощь"])
         old_save = json.loads(self._visible_menu()["Сохранить"])["token"]
         with connect_database(self.database) as db, db:
             db.execute("UPDATE family_expense_categories SET hidden=1, revision=revision+1 WHERE name='Дом и быт'")
@@ -1524,9 +1555,11 @@ class VkFamilyShoppingTest(unittest.TestCase):
                     self.assertTrue(any("Овсянка" in str(call) for call in self.calls[before:]))
                     now += 599
                 self._send("/family_expenses")
-                self.assertEqual("Продолжить черновик" in self._visible_menu(), scenario == "late")
-        hint = self._single_reply(lambda: self._send("/help"), "Продолжить черновик")
-        self._send(_help_command(hint["message"], "Продолжить черновик"))
+                self._menu_press("Добавить расход")
+                self.assertEqual("Сохранить" in self._visible_menu(), scenario == "late")
+        self._send("/family_expenses")
+        hint = self._single_reply(lambda: self._send("/help"), "Добавить расход")
+        self._send(_help_command(hint["message"], "Добавить расход"))
         self.assertIn("Сохранить", self._visible_menu())
         now += 1
         self._send("/family_expenses")
@@ -1570,6 +1603,10 @@ class VkFamilyShoppingTest(unittest.TestCase):
         self.assertTrue(sent[1].startswith("Не удалось разобрать расход."))
         self.assertEqual(list(self._visible_menu()), ["Ввести пошагово", "Расходы", "Помощь"])
         self._expense_menu_edit("Ввести пошагово", self.last_cmid, "название покупки")
+        self._single_reply(lambda: self._send("/cancel"), "Не удалось разобрать расход.",
+                           labels=["Ввести пошагово", "Расходы", "Помощь"])
+        self._expense_menu_edit("Ввести пошагово", self.last_cmid, "название покупки")
+        self._single_reply(lambda: self._send("Чай"), "Введи сумму")
 
     def test_expense_review_uses_versioned_bottom_menu(self) -> None:
         """Фоновый чек и меню приходят вместе; старая кнопка не сохраняет новый чек."""
@@ -1602,7 +1639,7 @@ class VkFamilyShoppingTest(unittest.TestCase):
             pages = attempt + 2
             self.assertIn(f"Страница 1 из {pages}", sent[-1]["message"])
             self.assertFalse(json.loads(sent[-1]["keyboard"])["inline"])
-            base_menu = {"Сохранить", "Исправить", "Отменить", "Помощь"}
+            base_menu = {"Сохранить", "Исправить", "Отменить", "Начать новый расход", "Помощь"}
             self.assertEqual(set(self._visible_menu()), base_menu | {"Далее"})
             cmid = self.last_cmid
             route = [("Далее", i) for i in range(2, pages + 1)] + [("Ранее", i) for i in reversed(range(1, pages))]
@@ -1694,10 +1731,8 @@ class VkFamilyShoppingTest(unittest.TestCase):
         original_row = self._expense_menu_edit(first_button, cmid, "До скидки 125 ₽ · скидка 25 ₽")
         self._expense_menu_edit("Сумма", cmid, "Введи сумму за всю позицию")
         self._single_reply(lambda: self._send("-1"), "Введи сумму за всю позицию")
-        self._single_reply(lambda: self._menu_press("Отмена"), "Ввод отменён", labels=["Вернуться", "Помощь"])
-        self.assertIn("token", json.loads(self._visible_menu()["Вернуться"]))
         before = len(self.calls)
-        returned = self._single_reply(lambda: self._menu_press("Вернуться"), f"1. {first} — 100 ₽")
+        returned = self._single_reply(lambda: self._menu_press("Отмена"), f"1. {first} — 100 ₽")
         self.assertEqual([method for method, _ in self.calls[before:]],
                          ["messages.sendMessageEventAnswer", "messages.send"])
         self.assertEqual(returned["message"], original_row["message"])

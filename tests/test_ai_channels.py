@@ -23,8 +23,9 @@ from openai import OpenAI
 from compadre_assistant.bootstrap import create_channel_message_processor
 from compadre_assistant.capabilities.ai.data.configuration import AiConfig
 from compadre_assistant.capabilities.ai.domain.errors import (
-    AiModelTimeoutError, AiModelUnavailableError, InvalidAskAnswerError,
+    AiModelTimeoutError, AiModelUnavailableError, ContextOverflowError, InvalidAskAnswerError,
 )
+from compadre_assistant.capabilities.ai.domain.memory import AskHistory
 from compadre_assistant.capabilities.obsidian.data.configuration.config import ObsidianConfig
 from compadre_assistant.capabilities.obsidian.domain.pending import PendingOrigin
 from compadre_assistant.capabilities.obsidian.presentation.processing import ObsidianMessageHandler
@@ -56,7 +57,7 @@ class AiChannelsTest(unittest.TestCase):
         self.path = Path(directory.name) / "app.db"
         with connect_database(self.path) as connection:
             apply_migrations(connection)
-        self.config = AiConfig(base_url="https://example.com/v1", api_key="test", model="ask", max_question_chars=100)
+        self.config = AiConfig(base_url="https://example.com/v1", api_key="test", model="ask")
         self.logger = logging.getLogger("ai-channel-test")
         self.logger.disabled = True
         self.addCleanup(setattr, self.logger, "disabled", False)
@@ -200,7 +201,7 @@ class AiChannelsTest(unittest.TestCase):
             reply, actions = send("/ai")
             self.assertIn("Режим ИИ включён", reply)
             self.assertNotIn("/", reply)
-            self.assertEqual(set(actions), {"Задать вопрос", "Извлечь текст с фото", "Выйти из режима", "Помощь"})
+            self.assertEqual(set(actions), {"Задать вопрос", "Очистить историю", "Извлечь текст с фото", "Выйти из режима", "Помощь"})
             self.assertEqual(set(send("обычный вопрос")[1]), {"Задать вопрос", "Помощь"})
 
             for label, hint in (("Задать вопрос", "Введи один вопрос"),
@@ -359,7 +360,7 @@ class AiChannelsTest(unittest.TestCase):
                     self.assertFalse(keyboard["inline"])
                     self.assertEqual(
                         {button["action"]["label"] for row in keyboard["buttons"] for button in row},
-                        {"Задать вопрос", "Извлечь текст с фото", "Выйти из режима", "Помощь"},
+                        {"Задать вопрос", "Очистить историю", "Извлечь текст с фото", "Выйти из режима", "Помощь"},
                     )
 
     def test_vk_pending_expiry_yields_to_incoming_or_changed_profile(self) -> None:
@@ -410,7 +411,7 @@ class AiChannelsTest(unittest.TestCase):
             reconcile()
             self.assertEqual(client.messages[start:], [])
 
-    def test_registered_questions_require_ai_mode_and_remain_independent(self) -> None:
+    def test_registered_questions_require_ai_mode_and_share_history(self) -> None:
         """Оба канала требуют регистрацию и явный вход в режим ИИ."""
         for channel in ("telegram", "vk"):
             with self.subTest(channel=channel), patch("compadre_assistant.capabilities.ai.bootstrap.OpenAIModel") as model_type:
@@ -436,8 +437,8 @@ class AiChannelsTest(unittest.TestCase):
                         self.send(channel, processor, text)
                     self.assertEqual(model.answer.call_count, 2)
                     self.assertIn("Введи один вопрос", self.send(channel, processor, "/ask"))
-                    self.assertIn("100", self.send(channel, processor, "/ask " + "я" * 101))
-                    self.assertEqual(model.answer.call_count, 2)
+                    self.assertIn("Ответ", self.send(channel, processor, "/ask " + "я" * 101))
+                    self.assertEqual(model.answer.call_count, 3)
                     with connect_database(self.path) as connection:
                         self.assertEqual(connection.execute(
                             "SELECT capability_id FROM active_chat_modes WHERE channel = ?", (channel,)
@@ -446,8 +447,44 @@ class AiChannelsTest(unittest.TestCase):
                     denied = self.send(channel, processor, "/ask после выхода")
                     self.assertIn("Открой раздел", denied)
                     self.assertNotIn("/ai", denied)
-                    self.assertEqual(model.answer.call_count, 2)
+                    self.assertEqual(model.answer.call_count, 3)
                 model.close.assert_called_once_with()
+
+    def test_persistent_history_clear_and_overflow_through_both_channels(self):
+        """Проверяет реальную SQLite, два способа ввода, перезапуск, повтор и очистку."""
+        for channel in ("telegram", "vk"):
+            def run():
+                return create_channel_message_processor(database_path=self.path, enabled_capabilities=("ai",),
+                                                        ai_config=self.config)
+            with self.subTest(channel=channel), patch("compadre_assistant.capabilities.ai.bootstrap.OpenAIModel") as factory:
+                model = factory.return_value
+                model.answer.return_value = "Ответ"
+                model.summarize.return_value = "Резюме ранних вопросов"
+                with run() as processor:
+                    self.send(channel, processor, "/register")
+                    self.send(channel, processor, "Тест")
+                    self.assertIn("Открой раздел", self.send(channel, processor, "/ask_clear"))
+                    self.send(channel, processor, "/ai")
+                    self.send(channel, processor, "/ask Один")
+                    self.send(channel, processor, "/exit")
+                with run() as processor:
+                    self.send(channel, processor, "/ai")
+                    self.send(channel, processor, "/ask")
+                    self.assertEqual(self.send(channel, processor, "Два"), "Ответ")
+                    self.assertEqual(model.answer.call_args.kwargs["history"].turns[0].question, "Один")
+                    model.answer.side_effect = [ContextOverflowError(), ContextOverflowError(), "Отдельный ответ"]
+                    detached = self.send(channel, processor, "/ask Три")
+                    self.assertIn("Ответил без истории диалога", detached)
+                    self.assertIn("Отдельный ответ", detached)
+                    model.answer.side_effect = None
+                    self.assertIn("Чтобы очистить", self.send(channel, processor, "/ask_clear аргумент"))
+                    self.send(channel, processor, "/ask Четыре")
+                    history = model.answer.call_args.kwargs["history"]
+                    self.assertEqual(history.summary, "Резюме ранних вопросов")
+                    self.assertEqual(history.turns[-1].answer, "Отдельный ответ")
+                    self.assertIn("очищена", self.send(channel, processor, "/ask_clear"))
+                    self.send(channel, processor, "/ask Новый")
+                    self.assertEqual(model.answer.call_args.kwargs["history"], AskHistory())
 
     def test_pending_question_accepts_retry_from_both_channels(self) -> None:
         """Пробельный текст достигает владельца ввода, а пустой вне ввода не запускает Ask."""
@@ -462,9 +499,7 @@ class AiChannelsTest(unittest.TestCase):
                     self.send(channel, processor, "/ai")
                     self.send(channel, processor, "/ask")
                     self.assertIn("Вопрос пуст", self.send(channel, processor, "  "))
-                    self.assertIn("Сократи вопрос", self.send(channel, processor, "x" * 101))
-                    model.answer.assert_not_called()
-                    self.assertEqual(self.send(channel, processor, "вопрос"), "Ответ")
+                    self.assertEqual(self.send(channel, processor, "x" * 101), "Ответ")
                     self.assertEqual(model.answer.call_count, 1)
 
     def test_ai_can_be_disabled_and_enabled_without_restart(self) -> None:
@@ -1439,8 +1474,6 @@ class AiChannelsTest(unittest.TestCase):
                     self.send(channel, incoming_message_processor, "Тест")
                     self.send(channel, incoming_message_processor, "/ai")
                     self.send(channel, incoming_message_processor, "/ask")
-                    self.assertIn("Сократи вопрос", self.send(channel, incoming_message_processor, "x" * 101))
-                    self.assertEqual(requests, [])
                     self.assertEqual(self.send(channel, incoming_message_processor, "ожидаемый вопрос"), "Ответ")
                     self.assertIn("Не удалось получить ответ", self.send(channel, incoming_message_processor, "/ask пустой"))
                     self.assertIn("Не удалось получить ответ", self.send(channel, incoming_message_processor, "/ask сбой"))

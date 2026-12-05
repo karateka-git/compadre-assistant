@@ -2,6 +2,7 @@
 
 from base64 import b64decode
 from dataclasses import replace
+from pathlib import Path
 import json
 import traceback
 import unittest
@@ -14,14 +15,17 @@ from compadre_assistant.capabilities.ai.bootstrap import create_ai_runtime
 from compadre_assistant.capabilities.ai.data.configuration import AiConfig, AiConfigError, load_ai_config
 from compadre_assistant.capabilities.ai.data.llm.openai_model import OpenAIModel
 from compadre_assistant.capabilities.ai.domain.errors import (
-    AiModelTimeoutError, AiModelUnavailableError, InvalidAskAnswerError,
-    InvalidOcrAnswerError, InvalidOcrImageError, QuestionTooLongError,
+    AiModelTimeoutError, AiModelUnavailableError, QuestionTooLongError, InvalidAskAnswerError,
+    InvalidOcrAnswerError, InvalidOcrImageError,
 )
+from compadre_assistant.capabilities.ai.domain.memory import AskHistory, AskTurn
 from compadre_assistant.capabilities.ai.domain.ocr import OcrImage, OcrResult
 from compadre_assistant.capabilities.ai.domain.use_cases.ask_question import ASK_INSTRUCTION, AskQuestion
 from compadre_assistant.capabilities.ai.domain.use_cases.extract_image_text import (
     ExtractImageText, OCR_INSTRUCTION,
 )
+from compadre_assistant.core.domain.chat_modes import ChatModeKey
+from tests.ask_memory_helpers import MemoryAskRepository
 from compadre_assistant.capabilities.ai.presentation.handler import AiCapability
 
 
@@ -37,12 +41,12 @@ class AiConfigurationTest(unittest.TestCase):
         config = load_ai_config({
             "ASK_BASE_URL": "https://ask.example/v1", "ASK_API_KEY": "ask-secret",
             "ASK_MODEL": "ask-model", "ASK_TIMEOUT_SECONDS": "9.5",
-            "ASK_MAX_QUESTION_CHARS": "123", "ASK_MAX_RESPONSE_TOKENS": "45",
+            "ASK_MAX_RESPONSE_TOKENS": "45",
             "ASK_MAX_RESPONSE_CHARS": "678", "OPENAI_API_KEY": "other-secret",
             "OPENAI_MODEL": "other-model", "OBSIDIAN_EMBEDDING_DIMENSIONS": "broken",
         })
         self.assertEqual(config, replace(_config(), timeout_seconds=9.5,
-                         max_question_chars=123, max_response_tokens=45, max_response_chars=678))
+                         max_response_tokens=45, max_response_chars=678))
         self.assertNotIn("ask-secret", repr(config))
 
     def test_obsidian_credentials_cannot_supply_missing_ai_profile(self) -> None:
@@ -53,7 +57,7 @@ class AiConfigurationTest(unittest.TestCase):
     def test_invalid_limits_and_endpoints_are_rejected_without_values(self) -> None:
         """Нечисловые, бесконечные и отрицательные лимиты не доходят до SDK."""
         for field, value in (("timeout_seconds", float("nan")), ("timeout_seconds", float("inf")),
-                             ("timeout_seconds", 0), ("max_question_chars", True),
+                             ("timeout_seconds", 0),
                              ("max_response_tokens", -1), ("max_response_chars", 1.5),
                              ("base_url", "https://user:secret@example.com"),
                              ("base_url", "file:///secret"), ("model", " "), ("api_key", "")):
@@ -72,14 +76,16 @@ class AiApiTest(unittest.TestCase):
             with OpenAI(base_url=profile.base_url, api_key=profile.api_key, max_retries=0,
                         http_client=http_client) as client:
                 adapter = OpenAIModel(profile, client=client)
-                use_case = AskQuestion(model=adapter, max_question_chars=profile.max_question_chars)
-                answers = [use_case.execute(question) for question in questions]
+                use_case = AskQuestion(model=adapter, memory=MemoryAskRepository())
+                key = ChatModeKey(1, "telegram", "chat")
+                answers = [use_case.execute(use_case.prepare(key, question), lambda: False).text
+                           for question in questions]
                 if image is not None:
                     answers.append(ExtractImageText(model=adapter).execute(image))
                 return answers
 
-    def test_requests_are_independent_and_use_ai_profile(self) -> None:
-        """На проводе видны только инструкция и текущий вопрос, без tools."""
+    def test_requests_share_ordered_history_and_use_ai_profile(self) -> None:
+        """На проводе видны системная инструкция, предыдущие реплики и вопрос."""
         requests = []
 
         def handler(request):
@@ -89,13 +95,60 @@ class AiApiTest(unittest.TestCase):
         self.assertEqual(self._run(handler, questions=("Первый", "https://example.com/второй")),
                          ["Ответ", "Ответ"])
         self.assertEqual(len(requests), 2)
+        history = []
         for request, question in zip(requests, ("Первый", "https://example.com/второй")):
             body = json.loads(request.content)
             self.assertEqual(body, {"model": "ask-model", "max_tokens": 2000, "messages": [
-                {"role": "system", "content": ASK_INSTRUCTION}, {"role": "user", "content": question}]})
+                {"role": "system", "content": ASK_INSTRUCTION}, *history, {"role": "user", "content": question}]})
+            history.extend([{"role": "user", "content": question}, {"role": "assistant", "content": "Ответ"}])
             self.assertEqual(str(request.url), "https://ask.example/v1/chat/completions")
             self.assertEqual(request.headers["authorization"], "Bearer ask-secret")
             self.assertEqual(request.extensions["timeout"]["read"], 60)
+
+    def test_gateway_input_range_error_is_distinct_from_other_bad_requests(self) -> None:
+        """Реальный SDK декодирует вложенную ошибку Timeweb в безопасное исключение."""
+        for message, expected in (("Range of input length should be [1, 995904]", QuestionTooLongError),
+                                  ("Range of input length should be [1, 99]", QuestionTooLongError),
+                                  ("Range of output length should be [1, 99]", AiModelUnavailableError),
+                                  ("Invalid request", AiModelUnavailableError)):
+            with self.subTest(message=message), self.assertRaises(expected):
+                self._run(lambda _: httpx.Response(400, json={"error": {
+                    "message": message, "type": "None", "param": "None", "code": "400",
+                }}))
+
+    def test_answer_and_summary_use_ordered_history_as_conversation(self) -> None:
+        """Резюме и реплики остаются данными, запрос сжатия имеет отдельный лимит."""
+        requests = []
+        def handler(request):
+            requests.append(json.loads(request.content))
+            return httpx.Response(200, json={"choices": [{"message": {"content": "Текст"}, "finish_reason": "stop"}]})
+        config = _config()
+        history = AskHistory("Ранее", (AskTurn("Первый", "Ответ"),))
+        with httpx.Client(transport=httpx.MockTransport(handler)) as http_client, OpenAI(
+            base_url=config.base_url, api_key=config.api_key, http_client=http_client,
+        ) as client:
+            adapter = OpenAIModel(config, client=client)
+            adapter.answer(question="Дальше?", instruction=ASK_INSTRUCTION, history=history)
+            adapter.summarize(history)
+        for body in requests:
+            messages = body["messages"]
+            self.assertEqual([m["role"] for m in messages], ["system", "assistant", "user", "assistant", "user"])
+            self.assertIn("Ранее", messages[1]["content"])
+            self.assertEqual([m["content"] for m in messages[2:4]], ["Первый", "Ответ"])
+        self.assertEqual(requests[0]["messages"][-1]["content"], "Дальше?")
+        self.assertLess(requests[1]["max_tokens"], requests[0]["max_tokens"])
+
+    def test_truncated_summary_is_rejected(self) -> None:
+        """Обрезанное резюме не может заменить исходные реплики."""
+        config = _config()
+        def handler(request):
+            return httpx.Response(200, json={"choices": [{
+                "message": {"content": "Часть"}, "finish_reason": "length",
+            }]})
+        with httpx.Client(transport=httpx.MockTransport(handler)) as transport, OpenAI(
+            base_url=config.base_url, api_key=config.api_key, http_client=transport,
+        ) as client, self.assertRaises(InvalidAskAnswerError):
+            OpenAIModel(config, client=client).summarize(AskHistory("Ранее"))
 
     def test_timeout_and_api_errors_do_not_expose_provider_details_or_retry(self) -> None:
         """Тип ошибки сохранён, тело провайдера исключено из traceback."""
@@ -126,11 +179,13 @@ class AiApiTest(unittest.TestCase):
                 self._run(lambda request: httpx.Response(200, json=payload),
                           config=replace(_config(), max_response_chars=10))
 
-    def test_long_question_never_reaches_http(self) -> None:
-        """Настроенный лимит вопроса действует до сетевого обращения."""
-        with self.assertRaises(QuestionTooLongError):
-            self._run(lambda request: self.fail("Неожиданный HTTP запрос"),
-                      config=replace(_config(), max_question_chars=2))
+    def test_long_question_reaches_model_without_local_character_limit(self) -> None:
+        """Длинный вопрос принимает провайдер."""
+        text = "ю" * 14000
+        def handler(request):
+            self.assertEqual(json.loads(request.content)["messages"][-1]["content"], text)
+            return httpx.Response(200, json={"choices": [{"message": {"content": "Ответ"}}]})
+        self.assertEqual(self._run(handler, questions=[text]), ["Ответ"])
 
     def test_mixed_ask_and_ocr_share_sdk(self) -> None:
         """Вопрос и фото используют один SDK-клиент и профиль модели."""
@@ -222,7 +277,7 @@ class AiBootstrapTest(unittest.TestCase):
         """Отключённая возможность не обращается даже к loader настроек."""
         with patch("compadre_assistant.capabilities.ai.bootstrap.load_ai_config") as loader, \
                 patch("compadre_assistant.capabilities.ai.bootstrap.OpenAIModel") as model:
-            with create_ai_runtime(enabled=False) as runtime:
+            with create_ai_runtime(enabled=False, database_path=Path("unused.db")) as runtime:
                 self.assertIsNone(runtime)
             loader.assert_not_called()
             model.assert_not_called()
@@ -231,7 +286,7 @@ class AiBootstrapTest(unittest.TestCase):
         """SDK получает отдельные настройки, без повторов и с гарантированным close."""
         with patch("compadre_assistant.capabilities.ai.data.llm.openai_model.OpenAI") as sdk:
             with self.assertRaisesRegex(RuntimeError, "consumer"):
-                with create_ai_runtime(enabled=True, config=_config()) as runtime:
+                with create_ai_runtime(enabled=True, database_path=Path("unused.db"), config=_config()) as runtime:
                     self.assertIsInstance(runtime, AiCapability)
                     raise RuntimeError("consumer")
             sdk.assert_called_once_with(base_url="https://ask.example/v1", api_key="ask-secret",

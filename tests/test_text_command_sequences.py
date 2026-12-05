@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock
 
+from tests.ask_memory_helpers import MemoryAskRepository
 from compadre_assistant.core.presentation.incoming.ports import CallbackOutcome
 from compadre_assistant.bootstrap import ChannelMessageProcessor
 from compadre_assistant.capabilities.obsidian.domain.reviews.confirmation import ObsidianProposalConfirmationService
@@ -62,7 +63,7 @@ class TextCommandSequencesTest(unittest.TestCase):
         )
         self.model = Mock()
         self.model.answer.return_value = "Ответ модели"
-        self.ask = AiCapability(AskQuestion(model=self.model, max_question_chars=80), Mock())
+        self.ask = AiCapability(AskQuestion(model=self.model, memory=MemoryAskRepository()), Mock())
         self.now = datetime.now(timezone.utc)
         self.sequence = 0
         self.restart()
@@ -180,7 +181,6 @@ class TextCommandSequencesTest(unittest.TestCase):
         self.say("/ai")
         self.say("/ask")
         self.assertEqual(self.say("  "), "Вопрос пуст. Пришли непустой вопрос или нажми «Отмена».")
-        self.assertNotIn("/cancel", self.say("x" * 81))
         self.assertEqual(self.say("Вопрос"), "Ответ модели")
         self.assertEqual(self.say("/ask Второй"), "Ответ модели")
         self.assertEqual(self.model.answer.call_count, 2)
