@@ -471,7 +471,8 @@ class FamilyChannelsTest(unittest.TestCase):
                 self.assertTrue(chart.png_image.startswith(b"\x89PNG\r\n\x1a\n"))
                 self.assertIn("Всего 1139 ₽", response_text(chart))
                 self.assertIn("Продукты — 249 ₽", response_text(chart))
-                self.assertIn("Остальные — 0 ₽", response_text(chart))
+                for index in range(8):
+                    self.assertIn(f"Группа {index} — 0 ₽", response_text(chart))
                 if who.channel == "telegram":
                     self.assertFalse(chart.view_delivery.screen_actions_in_menu)
                     self.assertIsNone(chart.view_delivery.target_message_id)
@@ -523,6 +524,65 @@ class FamilyChannelsTest(unittest.TestCase):
             self._send(processor, self.guest, "Europe/Moscow")
             home = self._send(processor, self.owner_tg, "/family_expenses")
             self.assertIn("Europe/Moscow", response_text(choose(self.owner_tg, choose(self.owner_tg, home, "История"), "Часовой пояс семьи")))
+
+    def test_long_month_lists_all_categories_across_summary_and_chart(self) -> None:
+        """Оба канала показывают все строки длинного отчёта, а страницы PNG используют общую шкалу."""
+        from datetime import date
+        from compadre_assistant.capabilities.family.data.sqlite_expenses import SQLiteExpenseRepository
+        from compadre_assistant.capabilities.family.domain.expenses import ExpenseAccess, ExpenseItem, ExpensePurchase, ExpenseSource
+        from compadre_assistant.capabilities.family.presentation.expense_chart import render_chart
+        from compadre_assistant.presentation.telegram.rendering import render_telegram_content
+        from compadre_assistant.presentation.vk.rendering import render_vk_content
+
+        items = tuple(ExpenseItem(f"Категория {i} " + "длинное название " * 7, f"Товар {i}", i * 100)
+                      for i in range(1, 42))
+        total = sum(i.amount for i in items)
+        expected = [f"{i.category.rstrip()} — {i.amount // 100} ₽" for i in reversed(items)]
+        with self._runtime("family") as processor, patch(
+            "compadre_assistant.capabilities.family.presentation.expense_browser.render_chart", wraps=render_chart,
+        ) as draw:
+            self._joined_family(processor)
+            with connect_database(self.database_path) as db:
+                member = db.execute("SELECT * FROM family_members ORDER BY app_user_id LIMIT 1").fetchone()
+                access = ExpenseAccess(member["family_id"], member["app_user_id"], datetime.fromisoformat(member["joined_at"]))
+                SQLiteExpenseRepository(db).save(access, "long-chart", 1, ExpensePurchase(
+                    date(2026, 11, 12), ExpenseSource.MANUAL, items,
+                ))
+            for who in (self.owner_tg, self.guest):
+                with self.subTest(channel=who.channel):
+                    def press(screen, label):
+                        return self._choose(processor, who, screen, label)
+
+                    home = self._send(processor, who, "/family_expenses")
+                    press(press(press(home, "История"), "Сменить месяц"), "Другой месяц")
+                    history = self._send(processor, who, "11.2026")
+                    home = press(history, "Назад")
+                    self.assertEqual(response_text(home).splitlines()[3:], expected)
+                    render = render_telegram_content if who.channel == "telegram" else render_vk_content
+                    chunks = render(home.content)
+                    self.assertGreater(len(chunks), 1)
+                    self.assertEqual("".join(chunk.text for chunk in chunks), response_text(home))
+                    chart = press(press(home, "История"), "Диаграмма")
+                    seen = []
+                    for page in range(1, 4):
+                        lines = response_text(chart).splitlines()
+                        self.assertEqual(lines[1], f"Всего {total // 100} ₽")
+                        self.assertEqual(lines[-1], f"Страница {page} из 3")
+                        self.assertTrue(chart.png_image.startswith(b"\x89PNG"))
+                        png_rows = draw.call_args.args[2]
+                        self.assertEqual([f"{label} — {amount}" for label, _, amount in png_rows], lines[3:-2])
+                        self.assertEqual(draw.call_args.kwargs, {"minimum": 0, "maximum": 4100})
+                        seen.extend(lines[3:-2])
+                        commands = [a.command for a in chart.bound_actions if " page " in a.command]
+                        self.assertEqual(commands, [f"/family_expenses page {p}"
+                                                    for p in (page - 1, page + 1) if 1 <= p <= 3])
+                        if page < 3:
+                            chart = press(chart, "Далее →" if who.channel == "telegram" else "Далее")
+                    self.assertEqual(seen, expected)
+                    self._deliver(chart, chart.view_delivery.target_message_id or str(self._message_id))
+                    chart = self._send(processor, who, "/family_expenses page 2")
+                    self.assertIn("Страница 2 из 3", response_text(chart))
+                    self.assertIn("История · ноябрь 2026", response_text(press(chart, "Назад")))
 
     def test_long_receipt_rows_fit_channel_messages(self) -> None:
         """Длинные строки переходят целиком с заголовком группы; обе версии помещаются в канал."""

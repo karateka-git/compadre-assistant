@@ -16,6 +16,7 @@ from compadre_assistant.core.presentation.message_content import text_content
 
 _MONTH_TITLES = ("январь", "февраль", "март", "апрель", "май", "июнь",
                  "июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь")
+_CHART_PAGE_SIZE = 20  # Ограничивает высоту одного PNG при большом семейном каталоге.
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,10 +134,15 @@ class ExpenseBrowser:
         if screen.kind in ("home", "chart"):
             summary = repo.summary(access, self.period)
             lines = [f"Расходы семьи · {heading}"]
+            categories = summary.categories
+            if screen.kind == "chart":
+                last = max(1, (len(categories) + _CHART_PAGE_SIZE - 1) // _CHART_PAGE_SIZE)
+                if screen.page >= last:
+                    screen = self.stack[-1] = replace(screen, page=last - 1)
+                start = screen.page * _CHART_PAGE_SIZE
+                categories = categories[start:start + _CHART_PAGE_SIZE]
             rows = [(category_label(item.name) if item.id is not None else item.name, item.amount)
-                    for item in summary.categories[:4]]
-            if len(summary.categories) > 4:
-                rows.append(("Остальные", sum(x.amount for x in summary.categories[4:])))
+                    for item in categories]
             if rows:
                 lines.extend((f"Всего {money(summary.total)}", ""))
                 lines.extend(f"{name} — {money(amount)}" for name, amount in rows)
@@ -146,13 +152,19 @@ class ExpenseBrowser:
                 png = None
                 if rows:
                     try:
-                        png = render_chart(heading, money(summary.total), [
-                            (name, amount, money(amount)) for name, amount in rows
-                        ])
+                        chart_heading = heading if last == 1 else f"{heading} · {screen.page + 1}/{last}"
+                        png = render_chart(
+                            chart_heading, money(summary.total),
+                            [(name, amount, money(amount)) for name, amount in rows],
+                            minimum=min(0, summary.categories[-1].amount),
+                            maximum=max(0, summary.categories[0].amount),
+                        )
                     except OSError:
                         lines.append("Не удалось построить изображение.")
-                button("По категориям", ReportScreen("by-category"), 0)
-                button("Назад", ReportScreen("back"), 1)
+                if last > 1:
+                    lines.extend(("", pages(last, 0)))
+                button("По категориям", ReportScreen("by-category"), 1)
+                button("Назад", ReportScreen("back"), 2)
                 return IncomingResponse(text_content("\n".join(lines)), suggested_actions=tuple(actions), png_image=png)
             button("Добавить расход", ReportScreen("add"), 0)
             button("История", ReportScreen("history menu"), 1)

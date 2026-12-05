@@ -6,13 +6,22 @@ import os
 from PIL import Image, ImageDraw, ImageFont
 
 
-def render_chart(period: str, total: str, rows: list[tuple[str, int, str]]) -> bytes:
+def render_chart(period: str, total: str, rows: list[tuple[str, int, str]], *,
+                 minimum: int, maximum: int) -> bytes:
     """Возвращает PNG с общей шкалой для положительных и отрицательных сумм.
 
     Args:
         period: Подпись выбранного периода.
         total: Отформатированный общий итог.
         rows: Подпись категории, сумма в копейках и сумма в рублях для вывода.
+        minimum: Нижняя граница шкалы за весь месяц, включая ноль.
+        maximum: Верхняя граница шкалы за весь месяц, включая ноль.
+
+    Returns:
+        Байты изображения текущей страницы.
+
+    Raises:
+        OSError: Не удалось загрузить шрифт или записать изображение.
     """
     font_name = "arial.ttf" if os.name == "nt" else "DejaVuSans.ttf"
     body = ImageFont.truetype(font_name, 30)
@@ -22,10 +31,8 @@ def render_chart(period: str, total: str, rows: list[tuple[str, int, str]]) -> b
     draw = ImageDraw.Draw(image)
     draw.text((margin, 22), f"Расходы семьи · {period}", font=body, fill="#334744")
     draw.text((margin, 64), total, font=heading, fill="#152e2b")
-    values = [0, *(amount for _, amount, _ in rows)]
-    low, high = min(values), max(values)
-    scale = (width - 2 * margin) / max(1, high - low)
-    zero = margin + round(-low * scale)
+    scale = (width - 2 * margin) / max(1, maximum - minimum)
+    zero = margin + round(-minimum * scale)
     for index, (label, amount, display) in enumerate(rows):
         y = 143 + 94 * index
         available = width - 2 * margin - draw.textlength(display, font=body) - 24
