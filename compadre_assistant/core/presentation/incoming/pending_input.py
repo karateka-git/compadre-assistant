@@ -35,6 +35,7 @@ class PendingInput:
     menu_actions: tuple[ReplyAction, ...] = ()  # Альтернативы вводу на этом шаге.
     cancel_response: IncomingResponse | None = None  # Готовый ответ владельца после отмены.
     cancel_mode_revision: int | None = None  # Ревизия режима, к которой относится готовый ответ.
+    restore_on_cancel: bool = False  # Владелец восстанавливает родительский экран при отмене.
 
 
 class PendingInputStore:
@@ -69,6 +70,7 @@ class PendingInputStore:
         cancel_only_menu: bool = False, cancel_return_action: ReplyAction | None = None,
         external_user_id: str | None = None, menu_actions: tuple[ReplyAction, ...] = (),
         cancel_response: IncomingResponse | None = None, cancel_mode_revision: int | None = None,
+        restore_on_cancel: bool = False,
     ) -> PendingInput:
         """Заменяет ожидание новым ID и сроком ровно десять минут.
 
@@ -87,6 +89,7 @@ class PendingInputStore:
             menu_actions: Действия владельца в меню на время этого ожидания.
             cancel_response: Готовый ответ без повторного исполнения команды владельца.
             cancel_mode_revision: Ревизия режима, в которой допустим готовый ответ.
+            restore_on_cancel: Передать отмену владельцу после повторной проверки контекста.
 
         Returns:
             Новая неизменяемая запись.
@@ -104,7 +107,8 @@ class PendingInputStore:
                 pending = PendingInput(chat_key, owner_id, input_kind, uuid4().hex,
                                        now, now + timedelta(minutes=10), app_user_id, value_label, required_mode,
                                        retry_command, accepts_images, cancel_only_menu, cancel_return_action,
-                                       external_user_id, menu_actions, cancel_response, cancel_mode_revision)
+                                       external_user_id, menu_actions, cancel_response, cancel_mode_revision,
+                                       restore_on_cancel)
                 self._entries[chat_key] = pending
             return pending
 

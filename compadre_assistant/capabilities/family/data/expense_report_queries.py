@@ -26,17 +26,18 @@ _FROM = """
     JOIN family_expense_items i ON i.expense_id=e.id AND i.family_id=e.family_id
     LEFT JOIN family_expense_products p ON p.id=i.product_id
     LEFT JOIN family_expense_categories c ON c.id=i.category_id
-    WHERE e.family_id=:family AND e.purchase_date>=:start AND e.purchase_date<:end
+    WHERE e.family_id=:family
 """
 
 
-def query_rows(db: sqlite3.Connection, family_id: int, period: ExpensePeriod, *, group: str,
+def query_rows(db: sqlite3.Connection, family_id: int, period: ExpensePeriod | None, *, group: str,
                category_id: int | None = 0, search: str | None = None, product: ProductSelection | None = None,
                offset: int = 0, limit: int | None = None) -> ReportPage:
     """Возвращает отчёт по проверенным данным, включая полные итоги страницы.
 
     Вызывается внутри транзакции после проверки членства. Параметры выбора
     группы задаёт адаптер, пользовательские значения передаются через bindings.
+    При отсутствии периода учитываются все даты покупок этой семьи.
     """
     if offset < 0 or (limit is not None and limit < 1):
         raise ValueError("Недопустимая страница")
@@ -46,9 +47,11 @@ def query_rows(db: sqlite3.Connection, family_id: int, period: ExpensePeriod, *,
         "purchase": ("e.id", "coalesce(e.description, min(p.name), min(c.name), 'Покупка')", "e.purchase_date"),
     }
     id_field, title, day = fields[group]
-    params = {"family": family_id, "start": period.start.isoformat(), "end": period.end.isoformat(),
-              "limit": limit if limit is not None else -1, "offset": offset}
+    params = {"family": family_id, "limit": limit if limit is not None else -1, "offset": offset}
     filters = []
+    if period is not None:
+        filters.append("e.purchase_date >= :start AND e.purchase_date < :end")
+        params.update(start=period.start.isoformat(), end=period.end.isoformat())
     if product is not None:
         filters.append("i.product_id IS :product")
         params["product"] = product.product_id

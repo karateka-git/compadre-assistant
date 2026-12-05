@@ -22,7 +22,7 @@ from compadre_assistant.core.presentation.incoming.ports import (
     CANCEL_SECTION_ACTION, CONFIRMATIONS_PER_PAGE, BoundReplyAction, CallbackOutcome, CancellableAction, ConfirmationAction, BackgroundReply,
     CapabilityDescriptor, CapabilityMode, ChannelCompletionHandler,
     HandlerContext, IncomingResponse, ReplyDeliveryPort, IncomingCapabilityPort, NotificationEntryPort,
-    PendingInputContinuationPort, PendingInputOutcome, PendingInputResult,
+    PendingInputCancellationPort, PendingInputContinuationPort, PendingInputOutcome, PendingInputResult,
     PendingConfirmation, ConfirmationQueryResult, PendingConfirmationQueryPort, CommandMenu,
     CommandMenuUpdate, CommandMenuUpdateHandler, ReplyAction,
     CapabilityHelp, CommandSuggestion, ContextualCommandQueryPort, HelpSection,
@@ -1081,6 +1081,8 @@ class IncomingMessageDispatcher:
                 return IncomingResponse(text_content("Чтобы закончить ввод, выбери «Отмена»."),
                                         suggested_actions=(CANCEL_SECTION_ACTION, HELP_SECTION_ACTION))
             cleared = pending is not None and self._pending_inputs.clear(event.reply_address, pending.request_id)
+            if cleared and pending.restore_on_cancel:
+                return self._continue_input(pending, event, completion_handler, cancelled=True)
             if cleared and pending is not None and pending.cancel_response is not None:
                 context = self.action_context(event)
                 if (context.app_user_id == pending.app_user_id and context.mode_id == pending.required_mode
@@ -1391,7 +1393,7 @@ class IncomingMessageDispatcher:
 
     def _continue_input(
         self, pending: PendingInput, event: IncomingEvent,
-        completion_handler: ChannelCompletionHandler | None,
+        completion_handler: ChannelCompletionHandler | None, *, cancelled: bool = False,
     ) -> ProcessIncomingMessageResult | IncomingResponse | PendingInputResult:
         """Повторно проверяет допуск и передаёт исходное значение владельцу."""
         if pending.owner_id == "core" and pending.input_kind == "register_name":
@@ -1425,7 +1427,8 @@ class IncomingMessageDispatcher:
         user = self._user_identity_service.resolve(_incoming_identity_from_event(event))
         personal = self._personal_registry(user, event) if user is not None else None
         owner = personal.by_id(pending.owner_id) if personal is not None else None
-        if owner is None or not isinstance(owner, PendingInputContinuationPort):
+        if (owner is None or not isinstance(owner, PendingInputContinuationPort)
+                or (cancelled and not isinstance(owner, PendingInputCancellationPort))):
             self._pending_inputs.clear(event.reply_address, pending.request_id)
             access = personal.status(pending.owner_id) if personal is not None else None
             return self.resume_navigation(event, IncomingResponse(text_content(
@@ -1437,7 +1440,8 @@ class IncomingMessageDispatcher:
         mode = self._chat_mode_repository.get_state(ChatModeKey(user.id, event.channel, event.chat_id))
         if ((pending.app_user_id is not None and pending.app_user_id != user.id)
                 or (pending.required_mode is not None
-                    and mode.capability_id != pending.required_mode)):
+                    and mode.capability_id != pending.required_mode)
+                or (cancelled and mode.revision != pending.cancel_mode_revision)):
             self._pending_inputs.clear(event.reply_address, pending.request_id)
             return self.resume_navigation(event, IncomingResponse(text_content(
                 "Контекст ввода изменился. Ожидание отменено. Выбери действие в текущем разделе."
@@ -1449,6 +1453,8 @@ class IncomingMessageDispatcher:
             action_layout=event.action_layout,
         )
         try:
+            if cancelled:
+                return owner.cancel_input(context, pending, event)
             result = owner.continue_input(context, pending, event)
         except Exception as error:
             # При неизвестном исходе внешнего действия повтор опасен: закрываем ввод.

@@ -1000,7 +1000,7 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
 
                 for text in ("/family", "/family_create", "Дом", "/family_expenses"):
                     await self.send(channel, text)
-                await action("Настроить категории")
+                await action("Категории")
                 self.assertRegex(self.last(channel)[0], r"1\. [^\n]+")
                 await self.send(channel, "/family_expenses category 1")
                 await action("Назад")
@@ -1014,6 +1014,12 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertRegex(self.last(channel)[0], r"1\. [^\n]+")
                 await self.send(channel, "/family_expenses category 1")
                 self.assertIn("Такси — 450,50 ₽", self.last(channel)[0])
+                await action("Начать новый расход")
+                self.assertIn("одно фото чека", self.last(channel)[0])
+                await self.send(channel, "/help")
+                self.assertIn("/cancel", self.last(channel)[0])
+                await self.send(channel, "/cancel")
+                self.assertIn("Такси — 450,50 ₽", self.last(channel)[0])
                 await action("Исправить")
                 await action("Позиции")
                 self.assertIn("1. Такси — 450,50 ₽", self.last(channel)[0])
@@ -1023,11 +1029,75 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 await action("Сохранить")
                 self.assertIn("Расход сохранён", self.last(channel)[0])
                 await self.send(channel, "/family_expenses")
+                await action("История")
                 await action("Найти товар")
                 await self.send(channel, "Такси")
+                self.assertIn("Такси · за всё время", self.last(channel)[0])
                 self.assertIn("480 ₽", self.last(channel)[0])
-                await self.send(channel, "/family_expenses receipt 1")
+                await self.send(channel, "/help")
+                receipt_command = re.search(r"(/family_expenses receipt 1)(?:</code>)? — 1\.", self.last(channel)[0])
+                self.assertIsNotNone(receipt_command, self.last(channel)[0])
+                await self.send(channel, receipt_command[1])
                 self.assertIn("Такси — 480 ₽", self.last(channel)[0])
+                await action("Назад")
+                self.assertIn("По этой позиции 480 ₽", self.last(channel)[0])
+                await action("Назад")
+                self.assertIn("История ·", self.last(channel)[0])
+
+    async def test_expense_cancel_restores_input_and_checks_family_access(self):
+        """Оба канала восстанавливают ввод, отвергают старую отмену и скрывают чек после выхода."""
+        from compadre_assistant.capabilities.family.data.sqlite_family_repository import SQLiteFamilyRepository
+
+        self.open_channels({}, capabilities=(create_family_capability(self.path, lambda _: {}),))
+        for channel in ("telegram", "vk"):
+            with self.subTest(channel=channel):
+                async def choose(label):
+                    await self.choose_section(channel, label, "1001")
+
+                for value in ("/family", "/family_create", "Дом", "/family_expenses"):
+                    await self.send(channel, value)
+                await choose("Добавить расход")
+                await choose("Ввести пошагово")
+                name_prompt = self.last(channel)[0]
+                await self.send(channel, "Старое название")
+                old_token, old_message = self.inline_action(channel, "Отмена")
+                await self.send(channel, "/help")
+                self.assertIn("/cancel", self.last(channel)[0])
+                await self.press(channel, old_token, old_message)
+                self.assertEqual(self.last(channel)[0], name_prompt)
+                # Повтор старой отмены не должен закрыть восстановленный запрос названия.
+                await self.press(channel, old_token, old_message)
+                await self.send(channel, "Чай")
+                self.assertIn("Чай", self.last(channel)[0])
+                self.assertIn("сумму", self.last(channel)[0])
+                await self.send(channel, "/cancel")
+                self.assertEqual(self.last(channel)[0], name_prompt)
+                await choose("Отмена")
+                self.assertIn("одно фото чека", self.last(channel)[0])
+                await choose("Отмена")
+                self.assertIn("Расходы семьи", self.last(channel)[0])
+                await choose("Добавить расход")
+                await choose("Ввести пошагово")
+                await self.send(channel, "Чай")
+                await self.send(channel, "250")
+                await choose("Продукты")
+                draft_text = self.last(channel)[0]
+                await choose("Начать новый расход")
+                await choose("Отмена")
+                self.assertEqual(self.last(channel)[0], draft_text)
+                await choose("Исправить")
+                await choose("Дата")
+                with connect_database(self.path) as connection, connection:
+                    user = create_user_identity_service(connection).resolve_without_touch(
+                        IncomingIdentity(channel, "1001", "1001"),
+                    )
+                    families = SQLiteFamilyRepository(connection)
+                    family = families.find_for_member(user.id)
+                    member, = families.list_members(user.id, family.id)
+                    families.close(user.id, family.id, actor_joined_at=member.joined_at)
+                await self.send(channel, "/cancel")
+                self.assertIn("Доступ к семье завершён", self.last(channel)[0])
+                self.assertNotIn("Чай", self.last(channel)[0])
 
     async def test_family_buttons_help_and_membership_decisions_in_both_channels(self):
         """Проходит семью без команд, сохраняя исходные кнопки при открытии справки."""
@@ -2219,7 +2289,6 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(check_page(4), last_text)
                 await choose("Создать категорию")
                 await choose("Отмена")
-                await choose("Вернуться")
                 self.assertEqual(check_page(4), last_text)
                 await choose(f"14. {second_name}"[:40])
                 self.assertIn(second_name, unescape(self.last(channel)[0]))

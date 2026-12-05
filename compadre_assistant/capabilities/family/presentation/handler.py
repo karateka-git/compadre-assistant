@@ -39,7 +39,8 @@ from compadre_assistant.core.presentation.incoming.ports import (
     CANCEL_SECTION_ACTION, CapabilityCommand, CapabilityDescriptor, CapabilityHelp, CapabilityMode, CapabilityResult,
     CommandParameter, ConfirmationQueryResult, PendingConfirmation,
     ContextualCommandQueryPort, HandlerContext, HelpSection,
-    IncomingCapabilityPort, IncomingResponse, NotificationEntryPort, PendingConfirmationQueryPort, PendingInputContinuationPort,
+    IncomingCapabilityPort, IncomingResponse, NotificationEntryPort, PendingConfirmationQueryPort,
+    PendingInputCancellationPort, PendingInputContinuationPort,
     PendingInputOutcome, PendingInputResult, ReplyAction, ReplyActionRecoveryPort, ResponseView, SectionActionsQueryPort,
 )
 from compadre_assistant.core.presentation.message_content import code_span, compose_content, text_content
@@ -82,7 +83,7 @@ def _family_actions(family: Family | None, *, membership_revision: str | None = 
 
 class FamilyCapability(
     IncomingCapabilityPort, NotificationEntryPort, ContextualCommandQueryPort, SectionActionsQueryPort,
-    PendingInputContinuationPort, PendingConfirmationQueryPort, ReplyActionRecoveryPort,
+    PendingInputContinuationPort, PendingInputCancellationPort, PendingConfirmationQueryPort, ReplyActionRecoveryPort,
 ):
     """Открывает семейный режим и обрабатывает команды зарегистрированного профиля."""
 
@@ -332,11 +333,7 @@ class FamilyCapability(
                 return _family_actions(None)
             membership_revision = actor.joined_at.isoformat()
             if section is None:
-                if address.channel != "vk":
-                    return _family_actions(family, membership_revision=membership_revision)
-                expenses = self._expense_entry.section_menu(address, mode_revision,
-                                                            ExpenseAccess(family.id, app_user_id, actor.joined_at))
-                return expenses or _family_actions(family, membership_revision=membership_revision)
+                return _family_actions(family, membership_revision=membership_revision)
             if not section.matches(family.id, actor.joined_at):
                 return _family_actions(family, membership_revision=membership_revision)
         return shopping_section_actions(section, from_selection=section.selection_shown.is_set())
@@ -511,6 +508,25 @@ class FamilyCapability(
         return IncomingResponse(compose_content(
             "Подтверждение недоступно. Открой семью и начни действие заново.",
         ))
+
+    def cancel_input(self, context: HandlerContext, pending: PendingInput, event: IncomingEvent) -> IncomingResponse:
+        """Повторно проверяет членство и восстанавливает исходный шаг расходов.
+
+        Args:
+            context: Профиль в активном семейном режиме.
+            pending: Отменённый запрос значения.
+            event: Событие исходного личного чата.
+
+        Returns:
+            Родительский экран либо актуальный переход при потере доступа.
+        """
+        with self._open_scenarios() as (families, _, _):
+            user_id = context.app_user.id
+            try:
+                access = self._expense_access(families, families.find_for_member(user_id), user_id)
+                return self._expense_entry.cancel_input(context, event, access, pending)
+            except FamilyAccessEnded:
+                return self._expense_access_ended(event)
 
     def continue_input(
         self, context: HandlerContext, pending: PendingInput, event: IncomingEvent,
