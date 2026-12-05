@@ -18,11 +18,13 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import aiogram
 
+from tests.ask_memory_helpers import MemoryAskRepository
 from compadre_assistant.bootstrap import ChannelMessageProcessor, create_channel_message_processor, create_user_identity_service
 from compadre_assistant.capabilities.family.bootstrap import create_family_capability
 from compadre_assistant.capabilities.ai.domain.errors import AiModelError
 from compadre_assistant.capabilities.ai.domain.ocr import OcrResult
 from compadre_assistant.capabilities.ai.domain.use_cases.extract_image_text import ExtractImageText
+from compadre_assistant.capabilities.ai.data.sqlite_memory import SQLiteAskMemoryRepository
 from compadre_assistant.capabilities.ai.domain.use_cases.ask_question import AskQuestion
 from compadre_assistant.capabilities.ai.presentation.handler import AiCapability
 from compadre_assistant.capabilities.admin.domain.cost_report import CostSourceError, CostStatistics, GetGatewayCostReport
@@ -483,7 +485,7 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 reader = Mock()
                 reader.read_period.return_value = CostStatistics(Decimal("3.50"))
                 report = GetGatewayCostReport(reader, currency="RUB", clock=lambda: datetime(2026, 1, 2, tzinfo=UTC))
-                self.open_channels({}, capabilities=(AiCapability(AskQuestion(model=model, max_question_chars=100), Mock()),
+                self.open_channels({}, capabilities=(AiCapability(AskQuestion(model=model, memory=MemoryAskRepository()), Mock()),
                                                      AdminCapability(report)), profile_access={"admin": lambda _: True})
                 await self.send(channel, "/ai")
                 await self.send(channel, "/help")
@@ -1462,7 +1464,7 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(channel=channel):
                 model = Mock()
                 model.answer.return_value = "Ответ на групповой вопрос"
-                self.open_channels({}, capabilities=(AiCapability(AskQuestion(model=model, max_question_chars=100), Mock()),))
+                self.open_channels({}, capabilities=(AiCapability(AskQuestion(model=model, memory=MemoryAskRepository()), Mock()),))
 
                 async def press(label, *, author="1001"):
                     await self.press(channel, *self.inline_action(channel, label), chat=chat, author=author)
@@ -1495,6 +1497,33 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 model.answer.assert_called_once()
                 self.assertEqual(model.answer.call_args.kwargs["question"], "Мой вопрос")
 
+    async def test_clear_button_only_resets_its_author_in_group(self):
+        """Одна группа хранит два независимых диалога, чужая кнопка не очищает память."""
+        for channel, chat in (("telegram", "-1001"), ("vk", "2000000101")):
+            with self.subTest(channel=channel):
+                model = Mock()
+                model.answer.side_effect = lambda **kwargs: "Ответ " + kwargs["question"]
+                ask = AskQuestion(model=model, memory=SQLiteAskMemoryRepository(self.path))
+                self.open_channels({}, capabilities=(AiCapability(ask, Mock()),))
+
+                async def ask_as(author, question):
+                    await self.send(channel, "/ask " + question, chat=chat, author=author)
+                    async with asyncio.timeout(5):
+                        while "Ответ " + question not in self.last(channel)[0]:
+                            await asyncio.sleep(0.01)
+                    return model.answer.call_args.kwargs["history"]
+
+                for author in ("1001", "1002"):
+                    await self.send(channel, "/ai", chat=chat, author=author)
+                    await ask_as(author, author)
+                action = self.inline_action(channel, "Очистить историю")
+                await self.press(channel, *action, chat=chat, author="1001")
+                self.assertIn("больше недоступна", self.last(channel)[0])
+                await self.press(channel, *action, chat=chat, author="1002")
+                self.assertIn("очищена", self.last(channel)[0])
+                self.assertFalse((await ask_as("1002", "Новый")).turns)
+                self.assertEqual([turn.question for turn in (await ask_as("1001", "Продолжай")).turns], ["1001"])
+
     async def test_ai_photo_retry_cancellation_and_help_in_private_and_group_chats(self):
         """Фото проходит кнопочный ввод, повтор и отмену в обоих видах чата и каналах."""
         for channel, chat in (("telegram", "1001"), ("vk", "1001"),
@@ -1511,7 +1540,7 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                     return OcrResult("Текст фото с /ask как данными")
 
                 model.recognize_text.side_effect = recognize
-                self.open_channels({}, capabilities=(AiCapability(AskQuestion(model=Mock(), max_question_chars=100), ExtractImageText(model=model)),))
+                self.open_channels({}, capabilities=(AiCapability(AskQuestion(model=Mock(), memory=MemoryAskRepository()), ExtractImageText(model=model)),))
                 delivered = Event()
                 run = self.processor._deferred_actions._run
                 def deliver_and_signal(*args):
@@ -1609,7 +1638,7 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                     release.wait(5)
                     return "Ответ прежнему владельцу"
                 model.answer.side_effect = answer
-                self.open_channels({}, capabilities=(AiCapability(AskQuestion(model=model, max_question_chars=100), Mock()),))
+                self.open_channels({}, capabilities=(AiCapability(AskQuestion(model=model, memory=MemoryAskRepository()), Mock()),))
                 run = self.processor._deferred_actions._run
                 def observe(*args):
                     try:
@@ -1643,7 +1672,7 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                 entered_second, release_second = Event(), Event()
                 model = Mock()
 
-                def answer(question, instruction):
+                def answer(question, instruction, history):
                     if question == "Первый вопрос":
                         entered.set()
                         release.wait(5)
@@ -1656,7 +1685,7 @@ class ScreenActionsChannelsTest(unittest.IsolatedAsyncioTestCase):
                     return "Ответ модели с /ask как данными"
 
                 model.answer.side_effect = answer
-                use_case = AskQuestion(model=model, max_question_chars=100)
+                use_case = AskQuestion(model=model, memory=MemoryAskRepository())
                 self.open_channels({}, capabilities=(AiCapability(use_case, Mock()),))
 
                 async def wait_for_reply(fragment):

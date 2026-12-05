@@ -135,7 +135,7 @@ class CommandMenuTest(unittest.TestCase):
         self.assertEqual(self.commands(), ("/vault_status", "/vault_sync", "/vault_disconnect", "/reanalyze", "/help", "/exit"))
         self.assertEqual(fixture.modes.get(fixture.key).capability_id, "obsidian")
         fixture.send("/ai")
-        self.assertEqual(self.commands(), ("/ask", "/get_text_from_image", "/help", "/exit"))
+        self.assertEqual(self.commands(), ("/ask", "/get_text_from_image", "/ask_clear", "/help", "/exit"))
         fixture.send("/ask")
         self.assertIn("/cancel", self.commands())
         self.assertEqual(self.menu().pending_input_label, "вопрос для модели")
@@ -144,6 +144,7 @@ class CommandMenuTest(unittest.TestCase):
         fixture.preferences.rows[(23, "ai")] = False
         self.assertNotIn("/ask", self.commands())
         self.assertNotIn("/get_text_from_image", self.commands())
+        self.assertNotIn("/ask_clear", self.commands())
         self.assertNotIn("/cancel", self.commands())
 
     def test_unavailable_modes_only_offer_exit_and_alternatives(self):
@@ -276,7 +277,7 @@ class ContextualCommandProjectionTest(unittest.TestCase):
         self.assert_catalog("101", ("/exit", "/ai", "/help"))
         fixture.preferences.rows[(23, "section")] = True
         fixture.send("/ai")
-        self.assert_catalog("101", ("/ask", "/get_text_from_image", "/help", "/exit"))
+        self.assert_catalog("101", ("/ask", "/get_text_from_image", "/ask_clear", "/help", "/exit"))
         self.assertEqual(self.capability.reads, [])
 
     def test_query_error_preserves_exit_and_addressed_confirmation(self):
