@@ -326,13 +326,13 @@ class SystemdBootTests(unittest.TestCase):
 
     def test_selector_templates_and_dbus_require_safe_path(self) -> None:
         """Main и backup templates используют `-P`; D-Bus без него закрыт."""
-        self.assertEqual(prod.SELECTOR_EXEC[5:9], ["/usr/bin/python3", "-P", "-B", "-m"])
+        self.assertEqual(prod.SELECTOR_EXEC[5:9], ["/opt/compadre-controller-python/bin/python3.12", "-P", "-B", "-m"])
         for template, module in (("obs-chat-bot-selector.conf", "deploy_runtime"),
                                  ("obs-chat-bot-backup-selector.conf", "deploy_backup")):
             source = prod.SOURCE_ROOT / "deploy" / template
             text = source.read_text(encoding="utf-8")
-            self.assertIn(f"/usr/bin/python3 -P -B -m scripts.{module}", text)
-            self.assertNotIn(f"/usr/bin/python3 -B -m scripts.{module}", text)
+            self.assertIn(f"/opt/compadre-controller-python/bin/python3.12 -P -B -m scripts.{module}", text)
+            self.assertNotIn(f"/opt/compadre-controller-python/bin/python3.12 -B -m scripts.{module}", text)
         with TemporaryDirectory() as temporary:
             host, unit = self._host(Path(temporary), legacy=False)
             unit["pinned"].write_bytes(
