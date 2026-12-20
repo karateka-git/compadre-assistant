@@ -1,4 +1,5 @@
 .env
+production.env
 .git/
 .venv/
 __pycache__/
