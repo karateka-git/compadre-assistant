@@ -73,7 +73,9 @@ def publish_registration(
         except PublishingError:
             pass
     current_raw, current_status = records._latest_production(api)
-    if current_raw != raw:
+    # POST статуса меняет updated_at записи Deployments.
+    if (current_status.deployment_id != status.deployment_id
+            or not records._host_registration(current_raw) or current_raw.get("payload") != payload):
         raise DeploymentPublishError("Production изменилась перед подтверждением регистрации")
     base, _ = records._selected(api, current_raw, current_status)
     _require_same_receipt(read_fresh, receipt)
