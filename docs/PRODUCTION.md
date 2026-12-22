@@ -1,26 +1,16 @@
 # Production VPS
 
-Здесь находятся доступ, ограничения и **последний документированный снимок** VPS.
-Он зафиксирован 03.12.2026. Перед любой работой повторно проверьте факты на VPS.
-Установка, диагностика, backup и восстановление описаны в
-[OPERATIONS.md](OPERATIONS.md), допуск версии — в
-[RELEASES.md](RELEASES.md).
+Перед работой проверьте фактическое состояние production. Последняя
+проверенная выкладка приведена ниже. Диагностика, backup и восстановление
+описаны в [OPERATIONS.md](OPERATIONS.md), допуск версии — в [RELEASES.md](RELEASES.md).
 
 ## Доступ
 
-- VPS: `user@91.188.213.142`; приложение находится в `/opt/obs-chat-bot`.
-- Закрытый SSH-ключ на текущем рабочем компьютере:
-  `C:\Users\compadre\Downloads\SSH\H3LLO_CLOUD\karateka`.
-  Публичная часть ключа — тот же путь с суффиксом `.pub`.
-- Ключ не копировать в репозиторий, чат или логи. Для другого компьютера
-  создать или безопасно получить отдельный ключ и добавить его в H3LLO.
-- Для чтения кода на VPS используется отдельный GitHub deploy key
-  `/home/user/.ssh/obs-chat-bot_deploy` с доступом только на чтение к
-  `karateka-git/compadre-assistant`.
-
-```powershell
-ssh -i "C:\Users\compadre\Downloads\SSH\H3LLO_CLOUD\karateka" user@91.188.213.142
-```
+Production работает на Timeweb в `/opt/obs-chat-bot`. Адрес учётной записи
+выкладки указан в переменной `PRODUCTION_VPS_HOST` окружения
+`production-release`. Для эксплуатации используйте административный SSH-вход
+владельца и заранее проверенный ключ хоста. Закрытые ключи, настройки
+контейнеров и токены хранятся отдельно от Git.
 
 Для выпуска из GitHub Actions используется отдельная учётная запись
 `compadre-release` с выделенным ключом и заранее сверенным ключом VPS.
@@ -33,6 +23,27 @@ ssh -i "C:\Users\compadre\Downloads\SSH\H3LLO_CLOUD\karateka" user@91.188.213.14
 окружении. Перед изменением доступа сверяйте права файлов, правило sudo и
 SHA snapshot. [Допустимая SSH-команда](OPERATIONS.md#проверить-ограниченный-ssh-вход-runner) ·
 [Обновить controller snapshot](OPERATIONS.md#обновить-отдельно-установленный-controller-snapshot)
+
+## Снимок Timeweb 22.12.2026 после выпуска v5.1.1
+
+Timeweb зарегистрирован по фактически работающему v5.1.0. Регистрация
+`8748782557/25495108533` подтверждена отдельно от установки. Контроллер
+`826688573a8d3f2644b90926974dde23bd0533c2` прошёл
+[полный CI](https://github.com/karateka-git/compadre-assistant/actions/runs/50981008272).
+[Порядок регистрации](OPERATIONS.md#зарегистрировать-уже-работающий-выпуск-на-новом-vps)
+
+Полный CI v5.1.1 (`8fa901a2543fcaf455bd191fde40e73d5f252060`) использовал
+регистрацию Timeweb. Подписанный допуск проверен до запуска production.
+[CI](https://github.com/karateka-git/compadre-assistant/actions/runs/50982150364) ·
+[Подписант](https://github.com/karateka-git/compadre-assistant/actions/runs/50982985881)
+
+Выкладка завершилась со статусом `success` и очисткой прежнего поколения.
+Deployment `8748913429/25495654981` подтвердил миграцию
+`0016_ai_ask_memory.sql`. Повторный осмотр подтвердил оба здоровых контейнера,
+активный backup timer и успешную резервную копию. Доступ владельца проверен по
+рабочей привязке Telegram и ответу обработчика `/admin`.
+[Релиз](https://github.com/karateka-git/compadre-assistant/releases/tag/v5.1.1) ·
+[Журнал выкладки](https://github.com/karateka-git/compadre-assistant/actions/runs/50983123658)
 
 ## Снимок 03.12.2026 после выпуска v5.0.2
 
