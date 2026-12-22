@@ -5,6 +5,7 @@ import os
 import unittest
 from unittest.mock import patch
 
+from scripts import deployment_acceptance as records
 from scripts.ci_repository_compatibility import DeploymentReleaseTagEvidence, ReleaseTagEvidence
 from scripts.create_release_branch import EXPECTED_REPOSITORY
 from scripts.deployment_acceptance import (
@@ -97,6 +98,24 @@ class DeploymentAcceptanceTests(unittest.TestCase):
     def setUp(self) -> None:
         """Задаёт явный режим для REST-сценариев исторической приёмки."""
         self.enterContext(patch.dict(os.environ, COMPADRE_DEPLOYMENT_READER="v1"))
+
+    def test_latest_host_registration_accepts_legacy_only_with_registered_success(self) -> None:
+        """Новая запись той же версии принимается по собственному статусу и схеме."""
+        api = FakeGitHub()
+        raw = api.deployments[0]
+        raw["description"] = records.HOST_REGISTRATION
+        raw["payload"]["generation_id"] = "legacy"
+        status = records.DeploymentRecord(7, DeploymentState.SUCCESS, 8,
+                                          description=records.HOST_REGISTRATION)
+        base, receipt = records._resolve_observed_baseline(api, (raw, status))
+        self.assertEqual(base, AcceptedBaseline(SHA, VERSION, 41, 7, 8))
+        self.assertEqual(receipt.generation_id, "legacy")
+        for changed in (replace(status, state=DeploymentState.MISSING), replace(status, description=None)):
+            with self.assertRaises(DeploymentAcceptanceError):
+                records._resolve_observed_baseline(api, (raw, changed))
+        del raw["description"]
+        with self.assertRaises(DeploymentAcceptanceError):
+            records._selected(api, raw, status)
 
     def test_accepts_exact_current_success_and_counts_requests(self) -> None:
         """Шесть чтений достаточно для одной записи с аннотированным Release."""

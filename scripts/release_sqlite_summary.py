@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import InitVar, asdict, dataclass
 import json
 import re
 
@@ -98,25 +98,29 @@ class InstallationSchemaEvidence:
     run_attempt: int
     generation_id: str
     migration: str
+    registered_source: InitVar[bool] = False
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, registered_source: bool) -> None:
         """Отклоняет неполные или неканонические сведения о принятой схеме."""
         if any(type(value) is not int or value <= 0 for value in (
             self.release_id, self.run_id, self.run_attempt,
         )):
             raise ValueError("Некорректный Release или попытка CI в теге установки")
-        if not isinstance(self.generation_id, str) or not re.fullmatch(r"[0-9a-f]{32}", self.generation_id):
+        if not (registered_source and self.generation_id == "legacy") and (
+                not isinstance(self.generation_id, str) or not re.fullmatch(r"[0-9a-f]{32}", self.generation_id)):
             raise ValueError("Некорректное поколение SQLite в теге установки")
         _migration_version(self.migration)
 
     @classmethod
-    def from_receipt(cls, receipt: Mapping[str, object], version: str, sha: str) -> InstallationSchemaEvidence:
+    def from_receipt(cls, receipt: Mapping[str, object], version: str, sha: str, *,
+                     registered_source: bool = False) -> InstallationSchemaEvidence:
         """Выделяет сведения о SQLite из свежей подтверждённой приёмки.
 
         Args:
             receipt: Запись технической приёмки, прочитанная с доверенного VPS.
             version: Версия, подтверждённая опубликованным Release.
             sha: Полный SHA этого Release.
+            registered_source: Разрешает app.db для явно зарегистрированной исходной установки.
 
         Returns:
             Стабильные реквизиты принятой схемы без сведений о контейнерах.
@@ -132,7 +136,7 @@ class InstallationSchemaEvidence:
                 or not isinstance(runtime_id, str) or not re.fullmatch(r"[0-9a-f]{64}", runtime_id)):
             raise ValueError("Приёмка не соответствует опубликованному выпуску")
         return cls(receipt.get("release_id"), receipt.get("run_id"), receipt.get("run_attempt"),
-                   receipt.get("generation_id"), receipt.get("migration"))
+                   receipt.get("generation_id"), receipt.get("migration"), registered_source=registered_source)
 
     def message(self) -> str:
         """Сериализует аннотацию тега установки версии 1."""
