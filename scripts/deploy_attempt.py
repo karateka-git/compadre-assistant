@@ -43,11 +43,13 @@ def _read(host):
             or (value["started"] or value["closed"] and claims) and deployment_id is None):
         raise prod.DeployError("Повреждён журнал владения Deployment")
     records._attempt({"id": deployment_id or 0, "sha": value["attempt"]["sha"], "payload": value["attempt"]})
-    records._schema_evidence(InstallationReceipt(**value["base_receipt"]))
+    records._schema_evidence(InstallationReceipt(**value["base_receipt"]), registered_source=True)
     if "result" in value:
-        records._schema_evidence(InstallationReceipt(**value["result"]["receipt"]))
-        if value["result"]["outcome"] not in ("success", "restored"):
+        outcome = value["result"]["outcome"]
+        if outcome not in ("success", "restored"):
             raise prod.DeployError("Повреждён результат установки")
+        records._schema_evidence(InstallationReceipt(**value["result"]["receipt"]),
+                                 registered_source=outcome == "restored")
     return value
 
 
@@ -104,7 +106,7 @@ def _base(host, expected):
 
 def _current_base(api, expected):
     latest = records._latest_production(api)
-    if records._v1(latest[0]):
+    if records._v1(latest[0]) and not records._host_registration(latest[0]):
         baseline = compare_readers(api, latest)
         if baseline != expected:
             raise prod.DeployError("Текущая принятая база не совпадает с тегом выпуска")

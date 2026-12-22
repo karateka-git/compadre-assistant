@@ -82,7 +82,7 @@ def write_reserved_status(api: PublishingGitHub, attempt: DeploymentAttempt, bef
     if target is DeploymentState.IN_PROGRESS and completed is None:
         description = f"v1 attempt={attempt.attempt_key}"
     elif terminal and completed is not None:
-        records._schema_evidence(completed)
+        records._schema_evidence(completed, registered_source=target is DeploymentState.FAILURE)
         if target is DeploymentState.SUCCESS:
             if ((completed.version, completed.sha, completed.kind, completed.release_id, completed.run_id,
                  completed.run_attempt, completed.migration) != (attempt.version, attempt.sha, attempt.kind,
@@ -105,7 +105,7 @@ def write_reserved_status(api: PublishingGitHub, attempt: DeploymentAttempt, bef
     receipt = claim("finish" if terminal else "in_progress")
     expected_id = None
     if receipt is not None:
-        records._schema_evidence(receipt)
+        records._schema_evidence(receipt, registered_source=target is not DeploymentState.SUCCESS)
         if terminal and receipt != completed:
             raise DeploymentPublishError("Приёмка изменилась перед записью результата")
         base = attempt.baseline
@@ -241,7 +241,7 @@ def write_status(api: PublishingGitHub, attempt: DeploymentAttempt, deployment_i
     _require_trusted_author(api)
     before, base_receipt = current_attempt(api, attempt, deployment_id)
     if completed is not None:
-        records._schema_evidence(completed)
+        records._schema_evidence(completed, registered_source=state is DeploymentState.FAILURE)
     if state is DeploymentState.IN_PROGRESS:
         description = f"v1 attempt={attempt.attempt_key}"
     elif state is DeploymentState.SUCCESS and completed is not None:
@@ -271,7 +271,7 @@ def write_status(api: PublishingGitHub, attempt: DeploymentAttempt, deployment_i
         if receipt is None:
             return False
         if state is DeploymentState.IN_PROGRESS:
-            records._schema_evidence(receipt)
+            records._schema_evidence(receipt, registered_source=True)
             if replace(receipt, runtime_id=base_receipt.runtime_id) != base_receipt:
                 raise DeploymentPublishError("VPS не подтвердил прежнюю принятую установку")
         elif receipt != completed:

@@ -21,6 +21,8 @@ ENVIRONMENT = "production"
 TASK = "compadre:acceptance"
 OWNER_ID = 42288695
 OWNER_LOGIN = "karateka-git"
+# Отдельная приёмка уже установленного Release на новом сервере.
+HOST_REGISTRATION = "compadre:host-registration-v1"
 # Единственный выпуск, принятый до появления записи Deployments.
 LEGACY_INSTALLATION_VERSION = "v3.2.0"
 # REST нужен только для числовых ID и реквизитов записи с известным GraphQL ID.
@@ -119,11 +121,11 @@ def _owner(value: object, label: str) -> None:
         raise DeploymentAcceptanceError(f"Недоверенный автор {label}")
 
 
-def _expected_payload(api: GitHub, receipt: InstallationReceipt) -> dict[str, object]:
+def _expected_payload(api: GitHub, receipt: InstallationReceipt, *, registered_source: bool = False) -> dict[str, object]:
     """Сверяет свежую приёмку с immutable Release и миграцией коммита."""
     if api.repository != EXPECTED_REPOSITORY:
         raise DeploymentAcceptanceError("Репозиторий Deployment не совпадает с проектом")
-    evidence = _schema_evidence(receipt)
+    evidence = _schema_evidence(receipt, registered_source=registered_source)
     release_id, run_id, run_attempt = _published_release(api, receipt.version, receipt.sha, receipt.kind)
     if (release_id != evidence.release_id
             or (run_id is not None and (run_id, run_attempt) != (evidence.run_id, evidence.run_attempt))
@@ -132,10 +134,11 @@ def _expected_payload(api: GitHub, receipt: InstallationReceipt) -> dict[str, ob
     return {key: value for key, value in asdict(receipt).items() if key != "runtime_id"}
 
 
-def _schema_evidence(receipt: InstallationReceipt) -> InstallationSchemaEvidence:
+def _schema_evidence(receipt: InstallationReceipt, *, registered_source: bool = False) -> InstallationSchemaEvidence:
     """Проверяет каноническую форму реквизитов версии, CI и SQLite."""
     try:
-        return InstallationSchemaEvidence.from_receipt(asdict(receipt), receipt.version, receipt.sha)
+        return InstallationSchemaEvidence.from_receipt(
+            asdict(receipt), receipt.version, receipt.sha, registered_source=registered_source)
     except (TypeError, ValueError) as error:
         raise DeploymentAcceptanceError("Некорректная техническая приёмка") from error
 
@@ -352,7 +355,7 @@ def _baseline_claim(raw: dict, sha: str) -> InstallationReceipt:
     receipt = _claimed_receipt(raw)
     if receipt.sha != sha or receipt.version == LEGACY_INSTALLATION_VERSION:
         raise DeploymentAcceptanceError("Deployment и payload не подтверждают одну базу")
-    _schema_evidence(receipt)
+    _schema_evidence(receipt, registered_source=_host_registration(raw))
     return receipt
 
 
@@ -430,11 +433,21 @@ def _v2_receipt(api: GitHub, attempt: DeploymentAttempt, record: DeploymentRecor
     return result
 
 
+def _host_registration(raw: dict) -> bool:
+    """Распознаёт явную запись повторной приёмки Release на новом сервере."""
+    return raw.get("description") == HOST_REGISTRATION
+
+
 def _selected(api: GitHub, raw: dict, record: DeploymentRecord) -> tuple[AcceptedBaseline, InstallationReceipt]:
     """Подтверждает success указанной записи без следования по ссылкам."""
     if _v1(raw):
         receipt = _baseline_claim(raw, raw["sha"])
-        return _accepted_baseline(api, receipt, record), receipt
+        if _host_registration(raw) and (record.description != HOST_REGISTRATION
+                                        or receipt.generation_id != "legacy"):
+            raise DeploymentAcceptanceError("Запись регистрации сервера не подтверждена")
+        return _accepted_baseline(api, receipt, record, registered_source=_host_registration(raw)), receipt
+    if _host_registration(raw):
+        raise DeploymentAcceptanceError("Неизвестный формат регистрации сервера")
     receipt = _v2_receipt(api, _attempt(raw), record)
     baseline = AcceptedBaseline(receipt.sha, receipt.version, receipt.release_id, record.deployment_id, record.status_id)
     return baseline, receipt
@@ -461,12 +474,13 @@ def baseline_receipt(api: GitHub, baseline: AcceptedBaseline) -> InstallationRec
     return receipt
 
 
-def _accepted_baseline(api: GitHub, receipt: InstallationReceipt, record: DeploymentRecord) -> AcceptedBaseline:
+def _accepted_baseline(api: GitHub, receipt: InstallationReceipt, record: DeploymentRecord, *,
+                       registered_source: bool = False) -> AcceptedBaseline:
     """Сверяет принятую запись с Release, тегом и миграцией точного коммита."""
     if record.state is not DeploymentState.SUCCESS or record.status_id is None:
         raise DeploymentAcceptanceError("Текущий статус базы не подтверждает приёмку")
     try:
-        _expected_payload(api, receipt)
+        _expected_payload(api, receipt, registered_source=registered_source)
     except (DeploySelectionError, InstallationTagError, PublishError, ValueError) as error:
         raise DeploymentAcceptanceError("Release, тег или миграция базы не подтверждены") from error
     return AcceptedBaseline(receipt.sha, receipt.version, receipt.release_id, record.deployment_id, record.status_id)
@@ -499,6 +513,8 @@ def _resolve_observed_baseline(
     """Выбирает базу и её приёмку с уже прочитанной свежей записью v2."""
     if latest is not None:
         raw, record = latest
+        if _host_registration(raw):
+            return _selected(api, raw, record)
         if not _v1(raw):
             if record.state is not DeploymentState.FAILURE:
                 return _selected(api, raw, record)
@@ -612,7 +628,9 @@ def require_accepted_deployment(api: GitHub, receipt: InstallationReceipt) -> De
         if pair is None:
             raise DeploymentAcceptanceError("Запись приёмки отсутствует")
         raw, record = pair
-        if _v1(raw):
+        if _host_registration(raw):
+            _, observed = _selected(api, raw, record)
+        elif _v1(raw):
             observed = _baseline_claim(raw, receipt.sha)
             _expected_payload(api, observed)
         else:
@@ -657,7 +675,9 @@ def summarize_deployment(api: GitHub, version: str, sha: str, release_id: int,
         if pair is None:
             return summary | {"deployment_id": None, "deployment_status_id": None, "deployment_state": "absent"}
         raw, record = pair
-        if _v1(raw):
+        if _host_registration(raw):
+            _, record_claim = _selected(api, raw, record)
+        elif _v1(raw):
             record_claim = _baseline_claim(raw, sha)
             _expected_payload(api, record_claim)
         else:

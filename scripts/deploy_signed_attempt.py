@@ -63,6 +63,11 @@ def _baseline(host, api, previous, expected):
             raise prod.DeployError("Допуск получен для другой принятой установки")
         return attempts._base(host, InstallationReceipt(**saved["receipt"]))
     raw, status = records._latest_production(api)
+    if records._host_registration(raw) and previous is None:
+        baseline, receipt = records._selected(api, raw, status)
+        if baseline != expected:
+            raise prod.DeployError("Допуск получен для другой регистрации сервера")
+        return attempts._base(host, receipt)
     if records._v1(raw):
         raise prod.DeployError("Подписанный PATCH требует ранее принятой установки v2")
     if previous and previous["deployment_id"]:

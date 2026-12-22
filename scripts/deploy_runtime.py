@@ -5,8 +5,10 @@ from __future__ import annotations
 import os
 import sys
 
+from scripts import deploy_acceptance as acceptance
 from scripts import deploy_database_switch as switch
 from scripts import deploy_prepare as prep
+from scripts import deployment_acceptance as records
 from scripts.deploy_prod import DeployError, Host
 
 
@@ -106,9 +108,41 @@ def verify(host: Host, state: dict, *, require_running: bool, allow_marker: bool
     return boot
 
 
+def _start_registered(host: Host, state: dict) -> None:
+    """Запускает только проверенную пару исходной установки до первого обновления."""
+    acceptance._require_unblocked(host)
+    if (state.get("stage") != "success" or "protocol_version" in state
+            or any(os.path.lexists(host.state_dir / path) for path in ("active-db.json", "database-compose.yml"))):
+        raise DeployError("Состояние не разрешает запуск исходной установки")
+    good = state["last_good"]
+    prep.require_clean_checkout(host.checkout, good["sha"])
+    prep.require_exact_tag(host.checkout, good["version"], good["sha"],
+                           tag_object_sha=state["candidate"]["tag_object_sha"])
+    tag = prep.pinned_tag(good["sha"])
+    image = host.image(tag)
+    if (host.runtime_tag() != tag or good["tag"] != tag or image["Id"] != good["image_id"]
+            or image.get("Config", {}).get("Labels", {}).get(prep.OCI_REVISION) != good["sha"]):
+        raise DeployError("Запуск исходной установки не подтвердил pin образа")
+    acceptance._require_legacy_database(host, state["schema_after"])
+    host.require_no_duplicate_polling()
+    pair = host.containers()
+    if ({name: item["Id"] for name, item in pair.items()} != state["host_registration_containers"]
+            or any(item["Image"] != image["Id"] or item["State"]["Status"] not in ("running", "exited")
+                   or item["RestartCount"] != 0 for item in pair.values())):
+        raise DeployError("Запуск исходной установки требует зарегистрированную пару контейнеров")
+    stopped = [item["Id"] for item in pair.values() if not item["State"]["Running"]]
+    if stopped:
+        host.run("docker", "start", *stopped)
+    host.verify_both(image["Id"], good["sha"])
+    host.restart_policy("unless-stopped")
+
+
 def _start_locked(host: Host) -> None:
     state = prep.read_state(host.state_dir, host.checkout) or {}
     host.require_switch_rollout()
+    if state.get("host_registration") == records.HOST_REGISTRATION:
+        _start_registered(host, state)
+        return
     boot = verify(host, state, require_running=False)
     if boot["outcome"] == "rolled_back" and state["admission_may_have_started"]:
         host.require_recovery_evidence(state)
