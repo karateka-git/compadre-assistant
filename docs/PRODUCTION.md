@@ -19,8 +19,8 @@ Production работает на Timeweb в `/opt/obs-chat-bot`. Адрес уч
 `/usr/local/libexec/compadre-release-ssh`. Sudo разрешает учётной записи
 вызвать только этот dispatcher без аргументов. Dispatcher проверяет
 формат команды парсером установленного snapshot и вызывает
-`/usr/local/sbin/deploy-prod` с точными аргументами `--attempt` в очищенном
-окружении. Перед изменением доступа сверяйте права файлов, правило sudo и
+`/usr/local/sbin/deploy-prod` в очищенном окружении. Для подписанного PATCH
+применяется вход `--patch-attempt`. Перед изменением доступа сверяйте права файлов, правило sudo и
 SHA snapshot. [Допустимая SSH-команда](OPERATIONS.md#проверить-ограниченный-ssh-вход-runner) ·
 [Обновить controller snapshot](OPERATIONS.md#обновить-отдельно-установленный-controller-snapshot)
 
