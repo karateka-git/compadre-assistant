@@ -133,7 +133,9 @@ def _start_registered(host: Host, state: dict) -> None:
     stopped = [item["Id"] for item in pair.values() if not item["State"]["Running"]]
     if stopped:
         host.run("docker", "start", *stopped)
-    host.verify_both(image["Id"], good["sha"])
+        host.verify_both(image["Id"], good["sha"])
+    else:
+        acceptance._container_identity(host, image["Id"])
     host.restart_policy("unless-stopped")
 
 

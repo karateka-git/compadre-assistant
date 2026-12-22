@@ -24,7 +24,7 @@ from scripts import deploy_database_switch as database_switch
 from scripts import deploy_metrics as metrics
 from scripts import predeploy_compatibility as compatibility
 from scripts.create_release_branch import EXPECTED_REPOSITORY
-from scripts.deployment_acceptance import AcceptedBaseline
+from scripts.deployment_acceptance import AcceptedBaseline, HOST_REGISTRATION
 from scripts.full_ci_controller import GitHub, HttpLocation, HttpPhase, http_phase, immutable_git_reads
 from scripts.ci_repository_compatibility import ReleaseTagEvidence
 from scripts.select_deploy_release import SelectedRelease, select_emergency_release, select_release
@@ -1555,6 +1555,7 @@ def deploy(host: Host, version: str, *, emergency: bool = False,
         previous_stage = state.get("stage")
         _recover(host, state)
         switch_state = state.copy() if "protocol_version" in state else None
+        previous_boot = (state.copy() if state.get("host_registration") == HOST_REGISTRATION else switch_state)
         initial_switch = switch_state is None and host.uses_selector_runtime()
         if switch_state is not None or initial_switch:
             host.require_switch_rollout()
@@ -1586,7 +1587,7 @@ def deploy(host: Host, version: str, *, emergency: bool = False,
             host.installed(old_id, old_sha)
             host.require_no_duplicate_polling()
         except Exception as error:
-            _preflight_failed(host, state, switch_state, error)
+            _preflight_failed(host, state, previous_boot, error)
             raise DeployError("Исходное состояние production не прошло preflight") from error
         deployment = ({"kind": "emergency", "initiator": initiator,
                        "reason": reason.strip(), "version": version}
@@ -1609,7 +1610,7 @@ def deploy(host: Host, version: str, *, emergency: bool = False,
                 _state(host, state, "preparing", error=_error_reason(error))
                 raise DeployError(f"Checkout не возвращён после подготовки; "
                                   f"нужен recovery: {_error_reason(error)}") from error
-            _preflight_failed(host, state, switch_state, error, failed_version=version,
+            _preflight_failed(host, state, previous_boot, error, failed_version=version,
                               retry_after=(datetime.now(timezone.utc) + COOLDOWN).isoformat())
             raise
         database = host.selected_database()
@@ -1655,7 +1656,7 @@ def deploy(host: Host, version: str, *, emergency: bool = False,
                 _state(host, state, "ready")
         except Exception as error:
             host.restore_checkout(old_sha)
-            _preflight_failed(host, state, switch_state, error)
+            _preflight_failed(host, state, previous_boot, error)
             raise DeployError("Не удалось сохранить состояние подготовки") from error
         critical = False
         try:

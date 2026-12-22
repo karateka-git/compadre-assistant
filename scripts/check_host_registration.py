@@ -129,7 +129,7 @@ def register_local(host: prod.Host, version: str) -> dict:
             raise ValueError("Snapshot контроллера изменился")
         names = prod._schema_names(host.checkout)
         pair = acceptance._container_identity(host, image)
-        host.verify_both(image, selected.sha)
+        host.verify_installed({"tag": tag, "image_id": image})
         if acceptance._container_identity(host, image) != pair:
             raise ValueError("Пара контейнеров изменилась во время регистрации")
         good = {"version": version, "sha": selected.sha, "kind": selected.kind,
